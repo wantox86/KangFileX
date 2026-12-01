@@ -150,12 +150,13 @@ class TransferQueueManager(
                 jobToCancel = activeExecutionJob
                 conflictToCancel = pendingConflictDeferred
                 pendingConflictDeferred = null
+                // Di dalam lock: tidak menimpa konflik job berikutnya.
+                _state.update { it.copy(pendingConflict = null) }
             } else {
                 jobToCancel = null
                 conflictToCancel = null
             }
         }
-        _state.update { it.copy(pendingConflict = null) }
         conflictToCancel?.cancel()
         jobToCancel?.cancel()
     }
@@ -368,8 +369,8 @@ class TransferQueueManager(
                 throw CancellationException("Transfer dibatalkan oleh pengguna")
             }
             pendingConflictDeferred = deferred
+            _state.update { it.copy(pendingConflict = info) }
         }
-        _state.update { it.copy(pendingConflict = info) }
         return try {
             deferred.await()
         } finally {
