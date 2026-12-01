@@ -375,6 +375,36 @@ class LocalVfsProviderTest {
     }
 
     @Test
+    fun renameCaseOnlyDoesNotClaimRestoredWhenRestoreRenameLiesWithoutEffect() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val dir = tempFolder.newFolder("direct_case_only_restore_lies")
+        val source = File(dir, "alpha.txt").apply { writeText("restore-lies") }
+        val dest = File(dir, "ALPHA.txt")
+        val provider = LocalVfsProvider(
+            ioDispatcher = dispatcher,
+            renameOp = { from, to ->
+                when {
+                    to.name == dest.name -> true
+                    to == source -> true // klaim sukses tanpa memindahkan apa pun
+                    else -> from.renameTo(to)
+                }
+            }
+        )
+
+        val result = runCatching { provider.renameCaseOnly(source, dest) }
+        assertTrue(result.isFailure)
+        val ex = result.exceptionOrNull()
+        assertTrue(ex is IOException)
+
+        val tempNames = dir.list().orEmpty().filter { it.startsWith(".kfx-rename-") }
+        assertEquals(1, tempNames.size)
+        val message = ex?.message.orEmpty()
+        assertTrue(message.contains(tempNames.single()))
+        assertFalse(message.contains("restored original name"))
+        assertEquals("restore-lies", File(dir, tempNames.single()).readText())
+    }
+
+    @Test
     fun renameCaseOnlyFailsAndRestoresWhenDestinationIsHardLink() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val provider = LocalVfsProvider(ioDispatcher = dispatcher)

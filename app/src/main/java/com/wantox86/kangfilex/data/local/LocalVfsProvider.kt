@@ -225,7 +225,7 @@ class LocalVfsProvider(
         }
 
         if (!renameOp(tempFile, dest)) {
-            val restored = tryRename(tempFile, source)
+            val restored = restoreAndVerify(tempFile, source, parent)
             if (restored) {
                 throw IOException(
                     "Failed to rename ${source.path} to ${dest.path} (step 2), restored original name"
@@ -237,7 +237,7 @@ class LocalVfsProvider(
         }
 
         if (tempFile.exists()) {
-            val restored = tryRename(tempFile, source)
+            val restored = restoreAndVerify(tempFile, source, parent)
             if (restored) {
                 throw IOException(
                     "Failed to rename ${source.path} to ${dest.path}: temporary file '${tempFile.name}' remained after step 2, restored original name"
@@ -255,7 +255,7 @@ class LocalVfsProvider(
                 dest.exists() -> dest
                 else -> null
             }
-            val restored = currentFile != null && tryRename(currentFile, source)
+            val restored = currentFile != null && restoreAndVerify(currentFile, source, parent)
             if (restored) {
                 throw IOException(
                     "Rename succeeded but filesystem name did not change to '${dest.name}', restored original name"
@@ -266,6 +266,11 @@ class LocalVfsProvider(
                 "Rename succeeded but filesystem name did not change to '${dest.name}' and could not restore original name; file remains as '$remainingName' in ${parent.path}"
             )
         }
+    }
+
+    /** Rename balik dianggap berhasil hanya jika nama asal benar-benar muncul di listing parent. */
+    private fun restoreAndVerify(from: File, to: File, parent: File): Boolean {
+        return tryRename(from, to) && parent.list()?.contains(to.name) == true
     }
 
     private fun tryRename(from: File, to: File): Boolean {
