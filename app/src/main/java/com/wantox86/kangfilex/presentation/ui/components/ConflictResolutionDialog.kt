@@ -6,6 +6,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -47,6 +49,7 @@ import com.wantox86.kangfilex.domain.transfer.ConflictInfo
 import com.wantox86.kangfilex.presentation.ui.theme.KangColors
 import com.wantox86.kangfilex.util.Formatters
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ConflictResolutionDialog(
     info: ConflictInfo,
@@ -140,6 +143,7 @@ fun ConflictResolutionDialog(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
                         text = "Terapkan ke semua konflik berikutnya",
+                        modifier = Modifier.weight(1f),
                         style = MaterialTheme.typography.bodySmall,
                         color = KangColors.TextPrimary
                     )
@@ -148,10 +152,10 @@ fun ConflictResolutionDialog(
         },
         confirmButton = {
             if (isLandscape) {
-                Row(
+                FlowRow(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Button(
                         onClick = {
@@ -162,7 +166,6 @@ fun ConflictResolutionDialog(
                                 )
                             )
                         },
-                        modifier = Modifier.weight(1f),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = KangColors.AccentOrange,
@@ -171,9 +174,7 @@ fun ConflictResolutionDialog(
                     ) {
                         Text(
                             text = "Timpa",
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            fontWeight = FontWeight.SemiBold
                         )
                     }
 
@@ -186,7 +187,6 @@ fun ConflictResolutionDialog(
                                 )
                             )
                         },
-                        modifier = Modifier.weight(1f),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp),
                         border = BorderStroke(1.dp, KangColors.Divider),
                         colors = ButtonDefaults.outlinedButtonColors(
@@ -195,9 +195,7 @@ fun ConflictResolutionDialog(
                     ) {
                         Text(
                             text = "Keduanya",
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            fontWeight = FontWeight.Medium
                         )
                     }
 
@@ -210,14 +208,11 @@ fun ConflictResolutionDialog(
                                 )
                             )
                         },
-                        modifier = Modifier.weight(1f),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
                     ) {
                         Text(
                             text = "Lewati",
-                            color = KangColors.TextSecondary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            color = KangColors.TextSecondary
                         )
                     }
                 }
