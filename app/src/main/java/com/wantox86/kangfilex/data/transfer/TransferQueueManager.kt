@@ -191,9 +191,11 @@ class TransferQueueManager(
         val deferred = synchronized(lock) {
             val current = pendingConflictDeferred
             pendingConflictDeferred = null
+            if (current != null) {
+                _state.update { it.copy(pendingConflict = null) }
+            }
             current
         }
-        _state.update { it.copy(pendingConflict = null) }
         deferred?.complete(decision)
     }
 
@@ -327,14 +329,16 @@ class TransferQueueManager(
         try {
             executionJob.join()
         } finally {
-            synchronized(lock) {
+            val conflictToCancel = synchronized(lock) {
                 if (activeExecutionJob === executionJob) {
                     activeExecutionJob = null
                 }
-                pendingConflictDeferred?.cancel()
+                val pending = pendingConflictDeferred
                 pendingConflictDeferred = null
+                _state.update { it.copy(pendingConflict = null) }
+                pending
             }
-            _state.update { it.copy(pendingConflict = null) }
+            conflictToCancel?.cancel()
         }
 
         currentCoroutineContext().ensureActive()
@@ -377,13 +381,7 @@ class TransferQueueManager(
             synchronized(lock) {
                 if (pendingConflictDeferred === deferred) {
                     pendingConflictDeferred = null
-                }
-            }
-            _state.update { current ->
-                if (current.pendingConflict == info) {
-                    current.copy(pendingConflict = null)
-                } else {
-                    current
+                    _state.update { it.copy(pendingConflict = null) }
                 }
             }
         }
