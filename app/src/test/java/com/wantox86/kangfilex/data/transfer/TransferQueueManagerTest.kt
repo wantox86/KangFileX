@@ -1022,6 +1022,105 @@ class TransferQueueManagerTest {
         }
     }
 
+    @Test
+    fun resolveConflictOnlyClearsOwnPrompt() = runBlocking {
+        val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val provider = LocalVfsProvider(ioDispatcher = Dispatchers.IO)
+        val manager = TransferQueueManager(
+            vfsProvider = provider,
+            scope = managerScope,
+            ioDispatcher = Dispatchers.IO
+        )
+        val outcomes = collectOutcomes(managerScope, manager)
+
+        try {
+            val srcDir = tempFolder.newFolder("src_conflict_race")
+            val dstDir = tempFolder.newFolder("dst_conflict_race")
+            val srcFile = File(srcDir, "same.txt").apply { writeText("BARU") }
+            val existingDest = File(dstDir, "same.txt").apply { writeText("LAMA") }
+
+            manager.enqueue(
+                TransferRequest(
+                    jobId = "job-A",
+                    operation = TransferOperation.COPY,
+                    sources = listOf(toVfsFile(srcFile)),
+                    destDirPath = dstDir.absolutePath
+                )
+            )
+            val conflictStateA = withTimeout(5_000) {
+                manager.state.first { it.activeJob?.jobId == "job-A" && it.pendingConflict != null }
+            }
+            val conflictInfoA = conflictStateA.pendingConflict
+            assertNotNull(conflictInfoA)
+
+            manager.enqueue(
+                TransferRequest(
+                    jobId = "job-B",
+                    operation = TransferOperation.COPY,
+                    sources = listOf(toVfsFile(srcFile)),
+                    destDirPath = dstDir.absolutePath
+                )
+            )
+            withTimeout(5_000) {
+                manager.state.first { it.activeJob?.jobId == "job-A" && it.queuedCount == 1 }
+            }
+
+            manager.cancelActive()
+
+            val firstOutcome = withTimeout(5_000) { outcomes.receive() }
+            assertTrue(firstOutcome is TransferOutcome.Cancelled)
+            assertEquals("job-A", firstOutcome.jobId)
+
+            val conflictStateB = withTimeout(5_000) {
+                manager.state.first { it.activeJob?.jobId == "job-B" && it.pendingConflict != null }
+            }
+            val conflictInfoB = conflictStateB.pendingConflict
+            assertNotNull(conflictInfoB)
+            assertEquals(conflictInfoA, conflictInfoB)
+            assertEquals(conflictInfoB, manager.state.value.pendingConflict)
+
+            manager.resolveConflict(ConflictDecision(ConflictAction.SKIP))
+
+            val secondOutcome = withTimeout(5_000) { outcomes.receive() }
+            assertTrue(secondOutcome is TransferOutcome.Completed)
+            val completedB = secondOutcome as TransferOutcome.Completed
+            assertEquals("job-B", completedB.jobId)
+            assertEquals(1, completedB.result.filesSkipped)
+            assertEquals(0, completedB.result.filesTransferred)
+
+            val idleState = withTimeout(5_000) { manager.state.first { !it.isBusy } }
+            assertNull(idleState.activeJob)
+            assertEquals(0, idleState.queuedCount)
+            assertNull(idleState.pendingConflict)
+            assertEquals("LAMA", existingDest.readText())
+        } finally {
+            managerScope.cancel()
+        }
+    }
+
+    @Test
+    fun resolveConflictWhenIdleIsNoOpAndPreservesState() = runBlocking {
+        val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val provider = LocalVfsProvider(ioDispatcher = Dispatchers.IO)
+        val manager = TransferQueueManager(
+            vfsProvider = provider,
+            scope = managerScope,
+            ioDispatcher = Dispatchers.IO
+        )
+
+        try {
+            val initialState = manager.state.value
+            assertFalse(initialState.isBusy)
+            assertNull(initialState.pendingConflict)
+
+            manager.resolveConflict(ConflictDecision(ConflictAction.SKIP))
+
+            assertEquals(initialState, manager.state.value)
+        } finally {
+            managerScope.cancel()
+        }
+    }
+
     private fun collectOutcomes(
         scope: CoroutineScope,
         manager: TransferQueueManager
