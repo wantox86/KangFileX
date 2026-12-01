@@ -77,7 +77,12 @@ class TransferQueueManager(
 
     private var workerJob: Job? = null
     private var activeExecutionJob: Job? = null
-    private var activeCancelRequested: Boolean = false
+    // ID job yang sedang dijalankan worker (di-set saat poll non-null, di-reset setelah job selesai).
+    private var activeJobId: String? = null
+    // ID job yang menjadi target pembatalan, agar batal untuk job lama tidak mengenai job berikutnya.
+    private var cancelRequestedJobId: String? = null
+    // True pada celah antar-job (setelah satu job selesai hingga worker poll job berikutnya).
+    private var betweenJobs: Boolean = false
     private var pendingConflictDeferred: CompletableDeferred<ConflictDecision>? = null
 
     private val _state = MutableStateFlow(TransferUiState())
@@ -122,6 +127,7 @@ class TransferQueueManager(
                 current.copy(queuedCount = queue.size)
             }
             if (shouldStartWorker) {
+                betweenJobs = false
                 workerJob = scope.launch {
                     processQueue()
                 }
@@ -133,13 +139,21 @@ class TransferQueueManager(
         val jobToCancel: Job?
         val conflictToCancel: CompletableDeferred<ConflictDecision>?
         synchronized(lock) {
-            if (workerJob == null && activeExecutionJob == null && _state.value.activeJob == null) {
+            // Target pembatalan adalah job aktif saat ini, atau job terdepan di antrean
+            // jika worker belum sempat poll (bukan saat idle maupun celah antar-job).
+            val target = activeJobId ?: (if (!betweenJobs) queue.firstOrNull()?.jobId else null)
+            if (target == null) {
                 return
             }
-            activeCancelRequested = true
-            jobToCancel = activeExecutionJob
-            conflictToCancel = pendingConflictDeferred
-            pendingConflictDeferred = null
+            cancelRequestedJobId = target
+            if (activeJobId == target) {
+                jobToCancel = activeExecutionJob
+                conflictToCancel = pendingConflictDeferred
+                pendingConflictDeferred = null
+            } else {
+                jobToCancel = null
+                conflictToCancel = null
+            }
         }
         _state.update { it.copy(pendingConflict = null) }
         conflictToCancel?.cancel()
@@ -151,13 +165,16 @@ class TransferQueueManager(
         val conflictToCancel: CompletableDeferred<ConflictDecision>?
         synchronized(lock) {
             queue.clear()
-            val hasActive = workerJob != null || activeExecutionJob != null || _state.value.activeJob != null
-            if (hasActive) {
-                activeCancelRequested = true
+            val currentActiveId = activeJobId
+            if (currentActiveId != null) {
+                cancelRequestedJobId = currentActiveId
+                jobToCancel = activeExecutionJob
+                conflictToCancel = pendingConflictDeferred
+                pendingConflictDeferred = null
+            } else {
+                jobToCancel = null
+                conflictToCancel = null
             }
-            jobToCancel = activeExecutionJob
-            conflictToCancel = pendingConflictDeferred
-            pendingConflictDeferred = null
             _state.update { current ->
                 current.copy(
                     queuedCount = 0,
@@ -184,6 +201,7 @@ class TransferQueueManager(
     }
 
     private suspend fun processQueue() {
+        val me = currentCoroutineContext()[Job]
         try {
             while (true) {
                 currentCoroutineContext().ensureActive()
@@ -192,7 +210,9 @@ class TransferQueueManager(
                     if (polled == null) {
                         workerJob = null
                         activeExecutionJob = null
-                        activeCancelRequested = false
+                        activeJobId = null
+                        cancelRequestedJobId = null
+                        betweenJobs = false
                         _state.update {
                             it.copy(
                                 activeJob = null,
@@ -203,9 +223,11 @@ class TransferQueueManager(
                         }
                         return
                     }
-                    // Jangan reset activeCancelRequested saat poll: cancelActive() yang masuk
+                    // Jangan reset cancelRequestedJobId saat poll: cancelActive() yang masuk
                     // sebelum worker sempat mengambil request harus tetap membatalkan job ini
-                    // melalui cancelImmediately di runSingleJob(). Flag di-reset di akhir runSingleJob().
+                    // melalui cancelImmediately di runSingleJob().
+                    activeJobId = polled.jobId
+                    betweenJobs = false
                     _state.update { current ->
                         current.copy(
                             activeJob = TransferJobUi(
@@ -225,13 +247,20 @@ class TransferQueueManager(
             }
         } finally {
             synchronized(lock) {
-                if (workerJob?.isActive != true) {
-                    workerJob = null
+                // Bersihkan state hanya bila worker ini masih pemilik workerJob,
+                // agar worker lama yang baru keluar tidak menimpa state milik worker baru.
+                val owns = workerJob == null || workerJob === me
+                if (owns) {
+                    if (workerJob === me) {
+                        workerJob = null
+                    }
+                    activeExecutionJob = null
+                    activeJobId = null
+                    cancelRequestedJobId = null
+                    betweenJobs = false
+                    pendingConflictDeferred?.cancel()
+                    pendingConflictDeferred = null
                 }
-                activeExecutionJob = null
-                activeCancelRequested = false
-                pendingConflictDeferred?.cancel()
-                pendingConflictDeferred = null
             }
         }
     }
@@ -261,7 +290,7 @@ class TransferQueueManager(
                         }
                     },
                     onConflict = { info ->
-                        awaitConflictDecision(info)
+                        awaitConflictDecision(request.jobId, info)
                     }
                 )
                 outcome = TransferOutcome.Completed(
@@ -270,7 +299,7 @@ class TransferQueueManager(
                     result = result
                 )
             } catch (ce: CancellationException) {
-                val userCancelled = synchronized(lock) { activeCancelRequested }
+                val userCancelled = synchronized(lock) { cancelRequestedJobId == request.jobId }
                 if (userCancelled && scope.isActive) {
                     outcome = TransferOutcome.Cancelled(request.jobId)
                 } else {
@@ -288,7 +317,7 @@ class TransferQueueManager(
 
         val cancelImmediately = synchronized(lock) {
             activeExecutionJob = executionJob
-            activeCancelRequested
+            cancelRequestedJobId == request.jobId
         }
         if (cancelImmediately) {
             executionJob.cancel()
@@ -310,8 +339,14 @@ class TransferQueueManager(
         currentCoroutineContext().ensureActive()
 
         val finalOutcome = synchronized(lock) {
-            val wasCancelled = activeCancelRequested
-            activeCancelRequested = false
+            val wasCancelled = cancelRequestedJobId == request.jobId
+            if (wasCancelled) {
+                cancelRequestedJobId = null
+            }
+            if (activeJobId == request.jobId) {
+                activeJobId = null
+            }
+            betweenJobs = true
             outcome ?: if (wasCancelled) {
                 TransferOutcome.Cancelled(request.jobId)
             } else {
@@ -326,10 +361,10 @@ class TransferQueueManager(
         }
     }
 
-    private suspend fun awaitConflictDecision(info: ConflictInfo): ConflictDecision {
+    private suspend fun awaitConflictDecision(jobId: String, info: ConflictInfo): ConflictDecision {
         val deferred = CompletableDeferred<ConflictDecision>()
         synchronized(lock) {
-            if (activeCancelRequested) {
+            if (cancelRequestedJobId == jobId) {
                 throw CancellationException("Transfer dibatalkan oleh pengguna")
             }
             pendingConflictDeferred = deferred

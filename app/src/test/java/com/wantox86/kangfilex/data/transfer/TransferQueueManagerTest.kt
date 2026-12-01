@@ -809,6 +809,219 @@ class TransferQueueManagerTest {
         }
     }
 
+    @Test
+    fun cancelWithoutActiveJobDoesNotCancelNextJob() = runBlocking {
+        val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val provider = LocalVfsProvider(ioDispatcher = Dispatchers.IO)
+        val manager = TransferQueueManager(
+            vfsProvider = provider,
+            scope = managerScope,
+            ioDispatcher = Dispatchers.IO
+        )
+        val outcomes = collectOutcomes(managerScope, manager)
+
+        try {
+            val srcDir = tempFolder.newFolder("src_cancel_idle")
+            val dstDir = tempFolder.newFolder("dst_cancel_idle")
+            val srcFile = File(srcDir, "idle_next.txt").apply { writeText("tetap-jalan") }
+
+            manager.cancelActive()
+
+            manager.enqueue(
+                TransferRequest(
+                    jobId = "job-after-idle-cancel",
+                    operation = TransferOperation.COPY,
+                    sources = listOf(toVfsFile(srcFile)),
+                    destDirPath = dstDir.absolutePath
+                )
+            )
+
+            val outcome = withTimeout(5_000) { outcomes.receive() }
+            assertTrue(outcome is TransferOutcome.Completed)
+            assertEquals("job-after-idle-cancel", outcome.jobId)
+
+            withTimeout(5_000) { manager.state.first { !it.isBusy } }
+            assertTrue(File(dstDir, "idle_next.txt").exists())
+            assertEquals("tetap-jalan", File(dstDir, "idle_next.txt").readText())
+        } finally {
+            managerScope.cancel()
+        }
+    }
+
+    @Test
+    fun cancelAllWithoutActiveJobDoesNotCancelNextJob() = runBlocking {
+        val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val provider = LocalVfsProvider(ioDispatcher = Dispatchers.IO)
+        val manager = TransferQueueManager(
+            vfsProvider = provider,
+            scope = managerScope,
+            ioDispatcher = Dispatchers.IO
+        )
+        val outcomes = collectOutcomes(managerScope, manager)
+
+        try {
+            val srcDir = tempFolder.newFolder("src_cancel_all_idle")
+            val dstDir = tempFolder.newFolder("dst_cancel_all_idle")
+            val srcFile = File(srcDir, "idle_all_next.txt").apply { writeText("tetap-sukses") }
+
+            manager.cancelAll()
+
+            manager.enqueue(
+                TransferRequest(
+                    jobId = "job-after-idle-cancel-all",
+                    operation = TransferOperation.COPY,
+                    sources = listOf(toVfsFile(srcFile)),
+                    destDirPath = dstDir.absolutePath
+                )
+            )
+
+            val outcome = withTimeout(5_000) { outcomes.receive() }
+            assertTrue(outcome is TransferOutcome.Completed)
+            assertEquals("job-after-idle-cancel-all", outcome.jobId)
+
+            withTimeout(5_000) { manager.state.first { !it.isBusy } }
+            assertTrue(File(dstDir, "idle_all_next.txt").exists())
+            assertEquals("tetap-sukses", File(dstDir, "idle_all_next.txt").readText())
+        } finally {
+            managerScope.cancel()
+        }
+    }
+
+    @Test
+    fun cancelInGapBetweenJobsDoesNotCancelNextJob() = runBlocking {
+        val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val local = LocalVfsProvider(ioDispatcher = Dispatchers.IO)
+        val firstChunkWritten = CountDownLatch(1)
+        val releaseWrite = CountDownLatch(1)
+        val gatedProvider = GatedWriteVfsProvider(
+            delegate = local,
+            targetFileName = "job_a.bin",
+            onWriteChunk = { chunkIndex ->
+                if (chunkIndex == 1) {
+                    firstChunkWritten.countDown()
+                    releaseWrite.await(5, TimeUnit.SECONDS)
+                }
+            }
+        )
+        val manager = TransferQueueManager(
+            vfsProvider = gatedProvider,
+            scope = managerScope,
+            ioDispatcher = Dispatchers.IO,
+            engineBufferSize = 1024
+        )
+        // Kolektor Unconfined berjalan inline di thread worker saat _outcomes.emit(A),
+        // sehingga cancelActive() terpanggil tepat di celah antar-job sebelum B di-poll.
+        val outcomes = Channel<TransferOutcome>(Channel.UNLIMITED)
+        managerScope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+            manager.outcomes.collect { o ->
+                if (o.jobId == "A") {
+                    manager.cancelActive()
+                }
+                outcomes.send(o)
+            }
+        }
+
+        try {
+            val srcDir = tempFolder.newFolder("src_gap_cancel")
+            val dstDir = tempFolder.newFolder("dst_gap_cancel")
+            val fileA = File(srcDir, "job_a.bin").apply { writeBytes(ByteArray(4096) { 2 }) }
+            val fileB = File(srcDir, "job_b.txt").apply { writeText("harus-selesai") }
+
+            manager.enqueue(
+                TransferRequest(
+                    jobId = "A",
+                    operation = TransferOperation.COPY,
+                    sources = listOf(toVfsFile(fileA)),
+                    destDirPath = dstDir.absolutePath
+                )
+            )
+            assertTrue(firstChunkWritten.await(5, TimeUnit.SECONDS))
+
+            manager.enqueue(
+                TransferRequest(
+                    jobId = "B",
+                    operation = TransferOperation.COPY,
+                    sources = listOf(toVfsFile(fileB)),
+                    destDirPath = dstDir.absolutePath
+                )
+            )
+
+            releaseWrite.countDown()
+
+            val firstOutcome = withTimeout(5_000) { outcomes.receive() }
+            val secondOutcome = withTimeout(5_000) { outcomes.receive() }
+
+            assertTrue(firstOutcome is TransferOutcome.Completed)
+            assertEquals("A", firstOutcome.jobId)
+
+            assertTrue(secondOutcome is TransferOutcome.Completed)
+            assertEquals("B", secondOutcome.jobId)
+
+            withTimeout(5_000) { manager.state.first { !it.isBusy } }
+            assertTrue(File(dstDir, "job_b.txt").exists())
+            assertEquals("harus-selesai", File(dstDir, "job_b.txt").readText())
+        } finally {
+            releaseWrite.countDown()
+            managerScope.cancel()
+        }
+    }
+
+    @Test
+    fun staleCancelFromFinishedJobDoesNotAffectLaterJobs() = runBlocking {
+        val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val provider = LocalVfsProvider(ioDispatcher = Dispatchers.IO)
+        val manager = TransferQueueManager(
+            vfsProvider = provider,
+            scope = managerScope,
+            ioDispatcher = Dispatchers.IO
+        )
+        val outcomes = collectOutcomes(managerScope, manager)
+
+        try {
+            val srcDir = tempFolder.newFolder("src_stale_cancel")
+            val dstDir = tempFolder.newFolder("dst_stale_cancel")
+
+            for (i in 1..50) {
+                val firstFile = File(srcDir, "first_$i.txt").apply { writeText("first-$i") }
+                val nextFile = File(srcDir, "next_$i.txt").apply { writeText("next-$i") }
+
+                manager.enqueue(
+                    TransferRequest(
+                        jobId = "job-first-$i",
+                        operation = TransferOperation.COPY,
+                        sources = listOf(toVfsFile(firstFile)),
+                        destDirPath = dstDir.absolutePath
+                    )
+                )
+                val firstOutcome = withTimeout(5_000) { outcomes.receive() }
+                assertTrue(firstOutcome is TransferOutcome.Completed)
+                assertEquals("job-first-$i", firstOutcome.jobId)
+
+                withTimeout(5_000) { manager.state.first { !it.isBusy } }
+
+                // Panggil cancelActive() saat idle (no-op) sebelum enqueue job berikutnya
+                manager.cancelActive()
+
+                manager.enqueue(
+                    TransferRequest(
+                        jobId = "job-next-$i",
+                        operation = TransferOperation.COPY,
+                        sources = listOf(toVfsFile(nextFile)),
+                        destDirPath = dstDir.absolutePath
+                    )
+                )
+                val nextOutcome = withTimeout(5_000) { outcomes.receive() }
+                assertTrue(nextOutcome is TransferOutcome.Completed)
+                assertEquals("job-next-$i", nextOutcome.jobId)
+
+                withTimeout(5_000) { manager.state.first { !it.isBusy } }
+                assertTrue(File(dstDir, "next_$i.txt").exists())
+            }
+        } finally {
+            managerScope.cancel()
+        }
+    }
+
     private fun collectOutcomes(
         scope: CoroutineScope,
         manager: TransferQueueManager
