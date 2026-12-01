@@ -180,7 +180,7 @@ private fun LandscapeDualPaneContent(
             onNodeClick = { viewModel.onNodeClick(PaneId.LEFT, it) },
             onNodeCheckboxToggle = { viewModel.onNodeCheckboxToggle(PaneId.LEFT, it) },
             onNetworkSectionClick = { viewModel.onNetworkSectionClick(it) },
-            modifier = Modifier.weight(0.45f)
+            modifier = Modifier.weight(0.42f)
         )
 
         VerticalDivider(color = KangColors.Divider, thickness = 1.dp)
@@ -200,7 +200,8 @@ private fun LandscapeDualPaneContent(
             onRenameClick = { viewModel.onRenameClick() },
             onDeleteClick = { viewModel.onDeleteClick() },
             onNewFolderClick = { viewModel.onNewFolderClick() },
-            modifier = Modifier.weight(0.10f)
+            twoColumns = true,
+            modifier = Modifier.weight(0.16f)
         )
 
         VerticalDivider(color = KangColors.Divider, thickness = 1.dp)
@@ -216,7 +217,7 @@ private fun LandscapeDualPaneContent(
             onNodeClick = { viewModel.onNodeClick(PaneId.RIGHT, it) },
             onNodeCheckboxToggle = { viewModel.onNodeCheckboxToggle(PaneId.RIGHT, it) },
             onNetworkSectionClick = { viewModel.onNetworkSectionClick(it) },
-            modifier = Modifier.weight(0.45f)
+            modifier = Modifier.weight(0.42f)
         )
     }
 }

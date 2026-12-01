@@ -5,6 +5,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -40,6 +41,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.wantox86.kangfilex.presentation.model.PaneId
 import com.wantox86.kangfilex.presentation.ui.theme.KangColors
@@ -60,18 +62,89 @@ fun CenterActionBar(
     onRenameClick: () -> Unit,
     onDeleteClick: () -> Unit,
     onNewFolderClick: () -> Unit,
+    twoColumns: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val scrollState = rememberScrollState()
+
+    val primaryButtons = listOf(
+        // Phase 1 active: Up Dir
+        ActionButtonSpec(
+            icon = Icons.Default.KeyboardArrowUp,
+            label = "Up Dir",
+            enabled = true,
+            highlight = false,
+            onClick = onUpDirClick
+        ),
+        // Phase 2 actions
+        ActionButtonSpec(
+            icon = Icons.Default.FileCopy,
+            label = "Copy",
+            enabled = true,
+            muted = !hasSelection,
+            onClick = onCopyClick
+        ),
+        ActionButtonSpec(
+            icon = Icons.AutoMirrored.Filled.DriveFileMove,
+            label = "Move",
+            enabled = true,
+            muted = !hasSelection,
+            onClick = onMoveClick
+        ),
+        ActionButtonSpec(
+            icon = Icons.Default.ContentCopy,
+            label = "Clip",
+            enabled = true,
+            muted = !hasSelection,
+            onClick = onClipClick
+        ),
+        ActionButtonSpec(
+            icon = Icons.Default.ContentPaste,
+            label = "Paste",
+            enabled = hasClipboardItems,
+            muted = !hasClipboardItems,
+            onClick = onPasteClick
+        ),
+        ActionButtonSpec(
+            icon = Icons.Default.DriveFileRenameOutline,
+            label = "Rename",
+            enabled = true,
+            muted = !hasSelection,
+            onClick = onRenameClick
+        ),
+        ActionButtonSpec(
+            icon = Icons.Default.Delete,
+            label = "Delete",
+            enabled = true,
+            muted = !hasSelection,
+            tintOverride = if (hasSelection) KangColors.ErrorRed else null,
+            onClick = onDeleteClick
+        ),
+        ActionButtonSpec(
+            icon = Icons.Default.CreateNewFolder,
+            label = "New Dir",
+            enabled = true,
+            onClick = onNewFolderClick
+        )
+    )
+
+    // Phase 1 active: Select All / Clear
+    val selectAllOrClearButton = ActionButtonSpec(
+        icon = if (isClearActionMode) Icons.Default.Deselect else Icons.Default.SelectAll,
+        label = if (isClearActionMode) "Clear" else "Sel All",
+        enabled = true,
+        highlight = isClearActionMode,
+        onClick = onSelectAllOrClearClick
+    )
 
     Column(
         modifier = modifier
             .fillMaxHeight()
             .background(KangColors.ActionBarBackground)
             .verticalScroll(scrollState)
-            .padding(vertical = 6.dp, horizontal = 3.dp),
+            .padding(vertical = if (twoColumns) 4.dp else 6.dp, horizontal = 3.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(4.dp)
+        verticalArrangement = Arrangement.spacedBy(if (twoColumns) 2.dp else 4.dp)
     ) {
         // Direction indicator (shows target pane for Copy/Move; also taps to switch pane)
         Box(
@@ -80,7 +153,7 @@ fun CenterActionBar(
                 .clip(RoundedCornerShape(6.dp))
                 .background(KangColors.AccentOrangeSubtle)
                 .clickable(onClick = onDirectionClick)
-                .padding(vertical = 8.dp),
+                .padding(vertical = if (twoColumns) 5.dp else 8.dp),
             contentAlignment = Alignment.Center
         ) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -105,123 +178,85 @@ fun CenterActionBar(
 
         HorizontalDivider(color = KangColors.Divider, thickness = 1.dp)
 
-        // Phase 1 active: Up Dir
-        ActionBarButton(
-            icon = Icons.Default.KeyboardArrowUp,
-            label = "Up Dir",
-            enabled = true,
-            highlight = false,
-            onClick = onUpDirClick
-        )
+        if (twoColumns) {
+            val allButtons = primaryButtons + selectAllOrClearButton
+            allButtons.chunked(2).forEach { rowButtons ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    ActionBarButton(
+                        spec = rowButtons[0],
+                        verticalPadding = 4.dp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (rowButtons.size > 1) {
+                        ActionBarButton(
+                            spec = rowButtons[1],
+                            verticalPadding = 4.dp,
+                            modifier = Modifier.weight(1f)
+                        )
+                    } else {
+                        Spacer(modifier = Modifier.weight(1f))
+                    }
+                }
+            }
+        } else {
+            primaryButtons.forEach { spec ->
+                ActionBarButton(spec = spec)
+            }
 
-        // Phase 2 actions
-        ActionBarButton(
-            icon = Icons.Default.FileCopy,
-            label = "Copy",
-            enabled = true,
-            muted = !hasSelection,
-            onClick = onCopyClick
-        )
+            HorizontalDivider(color = KangColors.Divider, thickness = 1.dp)
 
-        ActionBarButton(
-            icon = Icons.AutoMirrored.Filled.DriveFileMove,
-            label = "Move",
-            enabled = true,
-            muted = !hasSelection,
-            onClick = onMoveClick
-        )
+            ActionBarButton(spec = selectAllOrClearButton)
+        }
 
-        ActionBarButton(
-            icon = Icons.Default.ContentCopy,
-            label = "Clip",
-            enabled = true,
-            muted = !hasSelection,
-            onClick = onClipClick
-        )
-
-        ActionBarButton(
-            icon = Icons.Default.ContentPaste,
-            label = "Paste",
-            enabled = hasClipboardItems,
-            muted = !hasClipboardItems,
-            onClick = onPasteClick
-        )
-
-        ActionBarButton(
-            icon = Icons.Default.DriveFileRenameOutline,
-            label = "Rename",
-            enabled = true,
-            muted = !hasSelection,
-            onClick = onRenameClick
-        )
-
-        ActionBarButton(
-            icon = Icons.Default.Delete,
-            label = "Delete",
-            enabled = true,
-            muted = !hasSelection,
-            tintOverride = if (hasSelection) KangColors.ErrorRed else null,
-            onClick = onDeleteClick
-        )
-
-        ActionBarButton(
-            icon = Icons.Default.CreateNewFolder,
-            label = "New Dir",
-            enabled = true,
-            onClick = onNewFolderClick
-        )
-
-        HorizontalDivider(color = KangColors.Divider, thickness = 1.dp)
-
-        // Phase 1 active: Select All / Clear
-        ActionBarButton(
-            icon = if (isClearActionMode) Icons.Default.Deselect else Icons.Default.SelectAll,
-            label = if (isClearActionMode) "Clear" else "Sel All",
-            enabled = true,
-            highlight = isClearActionMode,
-            onClick = onSelectAllOrClearClick
-        )
-
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(if (twoColumns) 4.dp else 8.dp))
     }
 }
 
+private data class ActionButtonSpec(
+    val icon: ImageVector,
+    val label: String,
+    val enabled: Boolean,
+    val highlight: Boolean = false,
+    val muted: Boolean = false,
+    val tintOverride: Color? = null,
+    val onClick: () -> Unit
+)
+
 @Composable
 private fun ActionBarButton(
-    icon: ImageVector,
-    label: String,
-    enabled: Boolean,
-    highlight: Boolean = false,
-    muted: Boolean = false,
-    tintOverride: Color? = null,
-    onClick: () -> Unit
+    spec: ActionButtonSpec,
+    modifier: Modifier = Modifier,
+    verticalPadding: Dp = 7.dp
 ) {
     val contentColor = when {
-        !enabled -> KangColors.TextMuted.copy(alpha = 0.45f)
-        tintOverride != null -> tintOverride
-        highlight -> KangColors.AccentOrange
-        muted -> KangColors.TextSecondary
+        !spec.enabled -> KangColors.TextMuted.copy(alpha = 0.45f)
+        spec.tintOverride != null -> spec.tintOverride
+        spec.highlight -> KangColors.AccentOrange
+        spec.muted -> KangColors.TextSecondary
         else -> KangColors.TextPrimary
     }
 
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(6.dp))
-            .background(if (highlight) KangColors.AccentOrangeSubtle else Color.Transparent)
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(vertical = 7.dp, horizontal = 2.dp),
+            .background(if (spec.highlight) KangColors.AccentOrangeSubtle else Color.Transparent)
+            .clickable(enabled = spec.enabled, onClick = spec.onClick)
+            .padding(vertical = verticalPadding, horizontal = 2.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Icon(
-            imageVector = icon,
-            contentDescription = label,
+            imageVector = spec.icon,
+            contentDescription = spec.label,
             tint = contentColor,
             modifier = Modifier.size(19.dp)
         )
         Spacer(modifier = Modifier.height(2.dp))
         Text(
-            text = label,
+            text = spec.label,
             style = MaterialTheme.typography.labelSmall,
             color = contentColor,
             maxLines = 1,
