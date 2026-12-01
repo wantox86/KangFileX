@@ -1,0 +1,128 @@
+package com.wantox86.kangfilex.data.ftp
+
+import java.io.FilterInputStream
+import java.io.FilterOutputStream
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.util.concurrent.atomic.AtomicBoolean
+
+class FtpInputStream(
+    delegate: InputStream,
+    private val connection: FtpConnection,
+    private val ownsConnection: Boolean
+) : FilterInputStream(delegate) {
+
+    private val closed = AtomicBoolean(false)
+
+    @Volatile
+    private var reachedEof = false
+
+    override fun read(): Int {
+        val result = `in`.read()
+        if (result == -1) reachedEof = true
+        return result
+    }
+
+    override fun read(b: ByteArray): Int {
+        val result = `in`.read(b)
+        if (result == -1) reachedEof = true
+        return result
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        val result = `in`.read(b, off, len)
+        if (result == -1) reachedEof = true
+        return result
+    }
+
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        var firstError: Throwable? = null
+        try {
+            try {
+                super.close()
+            } catch (t: Throwable) {
+                firstError = t
+            }
+            val completedOk = try {
+                connection.completePendingCommand()
+            } catch (t: Throwable) {
+                if (firstError == null) firstError = t else firstError.addSuppressed(t)
+                true
+            }
+            if (!completedOk && reachedEof) {
+                val err = IOException("Download FTP gagal diselesaikan server")
+                if (firstError == null) firstError = err else firstError.addSuppressed(err)
+            }
+        } finally {
+            if (ownsConnection) {
+                try {
+                    connection.close()
+                } catch (t: Throwable) {
+                    if (firstError == null) firstError = t else firstError.addSuppressed(t)
+                }
+            }
+        }
+        if (firstError != null) {
+            if (firstError is IOException) throw firstError
+            throw IOException("Gagal menutup stream baca FTP", firstError)
+        }
+    }
+}
+
+class FtpOutputStream(
+    delegate: OutputStream,
+    private val connection: FtpConnection,
+    private val ownsConnection: Boolean
+) : FilterOutputStream(delegate) {
+
+    private val closed = AtomicBoolean(false)
+
+    override fun write(b: ByteArray) {
+        out.write(b)
+    }
+
+    override fun write(b: ByteArray, off: Int, len: Int) {
+        out.write(b, off, len)
+    }
+
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        var firstError: Throwable? = null
+        try {
+            try {
+                out.flush()
+            } catch (t: Throwable) {
+                firstError = t
+            }
+            try {
+                out.close()
+            } catch (t: Throwable) {
+                if (firstError == null) firstError = t else firstError.addSuppressed(t)
+            }
+            val completedOk = try {
+                connection.completePendingCommand()
+            } catch (t: Throwable) {
+                if (firstError == null) firstError = t else firstError.addSuppressed(t)
+                true
+            }
+            if (!completedOk) {
+                val err = IOException("Upload FTP gagal diselesaikan server")
+                if (firstError == null) firstError = err else firstError.addSuppressed(err)
+            }
+        } finally {
+            if (ownsConnection) {
+                try {
+                    connection.close()
+                } catch (t: Throwable) {
+                    if (firstError == null) firstError = t else firstError.addSuppressed(t)
+                }
+            }
+        }
+        if (firstError != null) {
+            if (firstError is IOException) throw firstError
+            throw IOException("Gagal menutup stream tulis FTP", firstError)
+        }
+    }
+}

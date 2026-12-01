@@ -1,6 +1,7 @@
 package com.wantox86.kangfilex.di
 
 import android.content.Context
+import com.wantox86.kangfilex.data.DefaultVfsProviderFactory
 import com.wantox86.kangfilex.data.db.AppDatabase
 import com.wantox86.kangfilex.data.local.LocalVfsProvider
 import com.wantox86.kangfilex.data.repository.ServerRepository
@@ -30,9 +31,7 @@ class AppContainer(context: Context) {
 
     val providerRegistry: VfsProviderRegistry = VfsProviderRegistry(LocalVfsProvider())
 
-    var providerFactory: VfsProviderFactory = VfsProviderFactory { _, _ ->
-        throw UnsupportedOperationException("Protokol belum didukung")
-    }
+    var providerFactory: VfsProviderFactory = DefaultVfsProviderFactory()
 
     companion object {
         @Volatile

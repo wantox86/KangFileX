@@ -1,0 +1,313 @@
+package com.wantox86.kangfilex.data.ftp
+
+import com.wantox86.kangfilex.domain.model.ProtocolType
+import com.wantox86.kangfilex.domain.model.ServerConfig
+import com.wantox86.kangfilex.domain.vfs.ConnectionErrorKind
+import com.wantox86.kangfilex.domain.vfs.VfsConnectionException
+import org.apache.commons.net.ftp.FTP
+import org.apache.commons.net.ftp.FTPClient
+import org.apache.commons.net.ftp.FTPCmd
+import org.apache.commons.net.ftp.FTPConnectionClosedException
+import org.apache.commons.net.ftp.FTPFile
+import org.apache.commons.net.ftp.FTPReply
+import org.apache.commons.net.ftp.FTPSClient
+import java.io.EOFException
+import java.io.FileNotFoundException
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.ConnectException
+import java.net.NoRouteToHostException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
+import java.nio.file.FileAlreadyExistsException
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.ssl.SSLException
+
+object FtpClientFactory {
+    private const val CONNECT_TIMEOUT_MS = 15_000
+    private const val DEFAULT_TIMEOUT_MS = 30_000
+
+    fun create(config: ServerConfig): FTPClient {
+        val client: FTPClient = when (config.protocol) {
+            ProtocolType.FTP -> FTPClient()
+            ProtocolType.FTPES -> FTPSClient(false).apply {
+                setEndpointCheckingEnabled(true)
+            }
+            ProtocolType.FTPS -> FTPSClient(true).apply {
+                setEndpointCheckingEnabled(true)
+            }
+            else -> throw IllegalArgumentException("Protokol ${config.protocol} tidak didukung untuk FTP")
+        }
+        client.controlEncoding = "UTF-8"
+        client.connectTimeout = CONNECT_TIMEOUT_MS
+        client.defaultTimeout = DEFAULT_TIMEOUT_MS
+        if (config.passiveMode) {
+            client.enterLocalPassiveMode()
+        } else {
+            client.enterLocalActiveMode()
+        }
+        return client
+    }
+}
+
+fun FTPFile.toFtpEntry(): FtpEntry? {
+    val entryName = name ?: return null
+    if (entryName.isEmpty() || entryName == "." || entryName == "..") return null
+    val normalizedSize = size.coerceAtLeast(0L)
+    val lastMod = timestamp?.timeInMillis ?: 0L
+    return FtpEntry(
+        name = entryName,
+        isDirectory = isDirectory,
+        isSymlink = isSymbolicLink,
+        size = normalizedSize,
+        lastModified = lastMod
+    )
+}
+
+class CommonsNetFtpConnector : FtpConnector {
+
+    override fun open(config: ServerConfig, secret: String?): FtpConnection {
+        val host = config.host.trim()
+        if (host.isEmpty()) {
+            throw VfsConnectionException(
+                ConnectionErrorKind.CONFIG_INVALID,
+                "Host server belum diisi"
+            )
+        }
+        val client = try {
+            FtpClientFactory.create(config)
+        } catch (e: IllegalArgumentException) {
+            throw VfsConnectionException(
+                ConnectionErrorKind.CONFIG_INVALID,
+                e.message ?: VfsConnectionException.defaultMessage(ConnectionErrorKind.CONFIG_INVALID),
+                e
+            )
+        }
+        val port = if (config.port > 0) config.port else config.protocol.defaultPort
+
+        try {
+            client.connect(host, port)
+            if (!FTPReply.isPositiveCompletion(client.replyCode)) {
+                throw VfsConnectionException(
+                    ConnectionErrorKind.UNREACHABLE,
+                    "Server FTP menolak koneksi (${client.replyCode})"
+                )
+            }
+
+            val username = if (config.anonymous) "anonymous" else config.username.orEmpty()
+            val password = if (config.anonymous) "anonymous@" else secret.orEmpty()
+            if (!client.login(username, password)) {
+                throw VfsConnectionException(ConnectionErrorKind.AUTH_FAILED)
+            }
+
+            // Urutan sesuai contoh commons-net: login dulu (kanal kontrol sudah TLS), lalu PBSZ/PROT untuk kanal data.
+            if (client is FTPSClient) {
+                client.execPBSZ(0L)
+                client.execPROT("P")
+            }
+
+            client.setFileType(FTP.BINARY_FILE_TYPE)
+            runCatching { client.sendCommand("OPTS", "UTF8 ON") }
+            if (config.passiveMode) {
+                client.enterLocalPassiveMode()
+            } else {
+                client.enterLocalActiveMode()
+            }
+
+            return CommonsNetFtpConnection(client)
+        } catch (e: Throwable) {
+            runCatching {
+                if (client.isConnected) {
+                    client.disconnect()
+                }
+            }
+            if (e is VfsConnectionException) throw e
+            throw mapConnectException(e, secret)
+        }
+    }
+
+    private fun mapConnectException(error: Throwable, secret: String?): VfsConnectionException {
+        val causes = collectCauses(error)
+        val kind = when {
+            causes.any { it is SSLException } -> ConnectionErrorKind.TLS_ERROR
+            causes.any { isTimeoutCause(it) } -> ConnectionErrorKind.TIMEOUT
+            causes.any { isUnreachableCause(it) } -> ConnectionErrorKind.UNREACHABLE
+            else -> ConnectionErrorKind.UNKNOWN
+        }
+        return VfsConnectionException(
+            kind = kind,
+            message = VfsConnectionException.defaultMessage(kind),
+            cause = sanitizeCause(error, secret)
+        )
+    }
+
+    private fun collectCauses(root: Throwable): List<Throwable> {
+        val result = ArrayList<Throwable>(4)
+        var current: Throwable? = root
+        var depth = 0
+        while (current != null && depth < MAX_CAUSE_DEPTH && !result.contains(current)) {
+            result.add(current)
+            current = current.cause
+            depth++
+        }
+        return result
+    }
+
+    private fun isTimeoutCause(t: Throwable): Boolean {
+        if (t is SocketTimeoutException) return true
+        return t.javaClass.simpleName.contains("Timeout", ignoreCase = true)
+    }
+
+    private fun isUnreachableCause(t: Throwable): Boolean {
+        return t is ConnectException ||
+            t is UnknownHostException ||
+            t is NoRouteToHostException ||
+            t is SocketException
+    }
+
+    private fun sanitizeCause(error: Throwable, secret: String?): Throwable? {
+        if (!secret.isNullOrEmpty() && error.message?.contains(secret) == true) {
+            return null
+        }
+        return error
+    }
+
+    private companion object {
+        const val MAX_CAUSE_DEPTH = 16
+    }
+}
+
+class CommonsNetFtpConnection(
+    private val client: FTPClient
+) : FtpConnection {
+
+    private val closed = AtomicBoolean(false)
+    private var mlstSupportedCache: Boolean? = null
+
+    override fun isAlive(): Boolean {
+        if (closed.get() || !client.isConnected) return false
+        return runCatching { client.sendNoOp() }.getOrDefault(false)
+    }
+
+    override fun list(path: String): List<FtpEntry> {
+        val rawFiles: Array<out FTPFile?> = if (supportsMlst()) {
+            val mlistResult: Array<out FTPFile?>? = try {
+                client.mlistDir(path)
+            } catch (e: IOException) {
+                if (isConnectionException(e)) throw e
+                null
+            }
+            mlistResult ?: client.listFiles(path) ?: emptyArray()
+        } else {
+            client.listFiles(path) ?: emptyArray()
+        }
+
+        return rawFiles.mapNotNull { it?.toFtpEntry() }
+    }
+
+    override fun exists(path: String): Boolean {
+        val trimmed = path.trimEnd('/')
+        if (trimmed.isEmpty()) return true
+
+        if (supportsMlst()) {
+            val single = try {
+                client.mlistFile(trimmed)
+            } catch (e: IOException) {
+                if (isConnectionException(e)) throw e
+                null
+            }
+            if (single != null && single.toFtpEntry() != null) {
+                return true
+            }
+        }
+
+        val lastSlash = trimmed.lastIndexOf('/')
+        val parent = if (lastSlash <= 0) "/" else trimmed.substring(0, lastSlash)
+        val name = trimmed.substring(lastSlash + 1)
+        return list(parent).any { it.name == name }
+    }
+
+    override fun mkdir(path: String) {
+        if (!client.makeDirectory(path)) {
+            throw IOException("Gagal membuat folder di server (${client.replyCode})")
+        }
+    }
+
+    override fun deleteFile(path: String) {
+        if (!client.deleteFile(path)) {
+            if (client.replyCode == FTPReply.FILE_UNAVAILABLE) {
+                throw FileNotFoundException("File tidak ditemukan: $path")
+            }
+            throw IOException("Gagal menghapus file di server (${client.replyCode})")
+        }
+    }
+
+    override fun removeDir(path: String) {
+        if (!client.removeDirectory(path)) {
+            throw IOException("Gagal menghapus folder di server (${client.replyCode})")
+        }
+    }
+
+    override fun rename(oldPath: String, newPath: String) {
+        if (!client.rename(oldPath, newPath)) {
+            if (client.replyCode == FTPReply.FILE_UNAVAILABLE) {
+                throw FileNotFoundException("Sumber tidak ditemukan atau tujuan tidak valid: $oldPath")
+            }
+            throw IOException("Gagal mengganti nama di server (${client.replyCode})")
+        }
+    }
+
+    override fun retrieveStream(path: String): InputStream {
+        val stream = client.retrieveFileStream(path)
+        if (stream == null) {
+            if (client.replyCode == FTPReply.FILE_UNAVAILABLE) {
+                throw FileNotFoundException("File tidak ditemukan di server: $path")
+            }
+            throw IOException("Tidak bisa membuka file di server (${client.replyCode})")
+        }
+        return stream
+    }
+
+    override fun storeStream(path: String, overwrite: Boolean): OutputStream {
+        if (!overwrite && exists(path)) {
+            throw FileAlreadyExistsException(path)
+        }
+        return client.storeFileStream(path)
+            ?: throw IOException("Tidak bisa menulis file ke server (${client.replyCode})")
+    }
+
+    override fun completePendingCommand(): Boolean {
+        return client.completePendingCommand()
+    }
+
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        runCatching {
+            if (client.isConnected) {
+                client.logout()
+            }
+        }
+        runCatching {
+            if (client.isConnected) {
+                client.disconnect()
+            }
+        }
+    }
+
+    private fun supportsMlst(): Boolean {
+        val cached = mlstSupportedCache
+        if (cached != null) return cached
+        val supported = runCatching { client.hasFeature(FTPCmd.MLST) }.getOrDefault(false)
+        mlstSupportedCache = supported
+        return supported
+    }
+
+    private fun isConnectionException(e: IOException): Boolean {
+        return e is SocketException ||
+            e is EOFException ||
+            e is SocketTimeoutException ||
+            e is FTPConnectionClosedException
+    }
+}
