@@ -463,6 +463,64 @@ class TransferEngineTest {
     }
 
     @Test
+    fun cancelStopsWithinOneBlock() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val local = LocalVfsProvider(ioDispatcher = dispatcher)
+
+        val srcDir = tempFolder.newFolder("src_cancel_block")
+        val dstDir = tempFolder.newFolder("dst_cancel_block")
+        val bufferSize = 1024
+        val totalBlocks = 32
+        val cancelAtBlock = 3
+        val payload = Random(99).nextBytes(bufferSize * totalBlocks)
+        val srcFile = File(srcDir, "multi_block.bin").apply { writeBytes(payload) }
+
+        var transferJob: Job? = null
+        val cancelingDestProvider = CancelingOnWriteVfsProvider(
+            delegate = local,
+            targetFileName = "multi_block.bin",
+            cancelAfterWrites = cancelAtBlock,
+            onTriggerCancel = { transferJob?.cancel() }
+        )
+
+        val engine = TransferEngine(
+            sourceProvider = local,
+            destProvider = cancelingDestProvider,
+            bufferSize = bufferSize,
+            ioDispatcher = dispatcher
+        )
+
+        var caughtCancellation = false
+        transferJob = launch(dispatcher) {
+            try {
+                engine.execute(
+                    request = TransferRequest(
+                        jobId = "job-cancel-block",
+                        operation = TransferOperation.COPY,
+                        sources = listOf(toVfsFile(srcFile)),
+                        destDirPath = dstDir.absolutePath
+                    ),
+                    onConflict = { ConflictDecision(ConflictAction.OVERWRITE) }
+                )
+            } catch (ce: CancellationException) {
+                caughtCancellation = true
+                throw ce
+            }
+        }
+
+        transferJob.join()
+
+        assertTrue(caughtCancellation)
+        assertTrue(transferJob.isCancelled)
+        assertTrue(cancelingDestProvider.totalWrites >= cancelAtBlock)
+        assertTrue(
+            "Expected at most 1 block written after cancel, but was ${cancelingDestProvider.writesAfterCancel}",
+            cancelingDestProvider.writesAfterCancel <= 1
+        )
+        assertFalse(File(dstDir, "multi_block.bin").exists())
+    }
+
+    @Test
     fun emptySourcesThrowsTransferException() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val provider = LocalVfsProvider(ioDispatcher = dispatcher)
@@ -773,6 +831,14 @@ class TransferEngineTest {
         private val cancelAfterWrites: Int,
         private val onTriggerCancel: () -> Unit
     ) : VfsProvider by delegate {
+        @Volatile
+        var totalWrites: Int = 0
+            private set
+
+        @Volatile
+        var writesAfterCancel: Int = 0
+            private set
+
         override suspend fun openOutputStream(path: String, overwrite: Boolean): OutputStream {
             val raw = delegate.openOutputStream(path, overwrite)
             if (!path.endsWith("/$targetFileName")) {
@@ -780,11 +846,16 @@ class TransferEngineTest {
             }
             return object : FilterOutputStream(raw) {
                 private var writeCount = 0
+                private var cancelTriggered = false
 
                 override fun write(b: ByteArray, off: Int, len: Int) {
                     out.write(b, off, len)
                     writeCount++
-                    if (writeCount == cancelAfterWrites) {
+                    totalWrites = writeCount
+                    if (cancelTriggered) {
+                        writesAfterCancel++
+                    } else if (writeCount == cancelAfterWrites) {
+                        cancelTriggered = true
                         onTriggerCancel()
                     }
                 }

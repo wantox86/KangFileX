@@ -280,6 +280,180 @@ class TransferQueueManagerTest {
     }
 
     @Test
+    fun cancelRightAfterEnqueueStillCancelsJob() = runBlocking {
+        val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val local = LocalVfsProvider(ioDispatcher = Dispatchers.IO)
+        val releaseWrite = CountDownLatch(1)
+        val gatedProvider = GatedWriteVfsProvider(
+            delegate = local,
+            targetFileName = "slow_immediate.bin",
+            onWriteChunk = { chunkIndex ->
+                if (chunkIndex == 1) {
+                    releaseWrite.await(5, TimeUnit.SECONDS)
+                }
+            }
+        )
+        val manager = TransferQueueManager(
+            vfsProvider = gatedProvider,
+            scope = managerScope,
+            ioDispatcher = Dispatchers.IO,
+            engineBufferSize = 1024
+        )
+        val outcomes = collectOutcomes(managerScope, manager)
+
+        try {
+            val srcDir = tempFolder.newFolder("src_cancel_immediate")
+            val dstDir = tempFolder.newFolder("dst_cancel_immediate")
+            val slowFile = File(srcDir, "slow_immediate.bin").apply {
+                writeBytes(ByteArray(16 * 1024) { 5 })
+            }
+
+            manager.enqueue(
+                TransferRequest(
+                    jobId = "job-cancel-immediate",
+                    operation = TransferOperation.COPY,
+                    sources = listOf(toVfsFile(slowFile)),
+                    destDirPath = dstDir.absolutePath
+                )
+            )
+            // Panggil cancelActive() segera tanpa menunggu worker/job mulai
+            manager.cancelActive()
+            releaseWrite.countDown()
+
+            val outcome = withTimeout(5_000) { outcomes.receive() }
+            assertTrue(outcome is TransferOutcome.Cancelled)
+            assertEquals("job-cancel-immediate", outcome.jobId)
+
+            withTimeout(5_000) { manager.state.first { !it.isBusy } }
+            assertFalse(File(dstDir, "slow_immediate.bin").exists())
+        } finally {
+            releaseWrite.countDown()
+            managerScope.cancel()
+        }
+    }
+
+    @Test
+    fun cancelActiveTwiceIsIdempotent() = runBlocking {
+        val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val local = LocalVfsProvider(ioDispatcher = Dispatchers.IO)
+        val firstChunkWritten = CountDownLatch(1)
+        val releaseWrite = CountDownLatch(1)
+        val gatedProvider = GatedWriteVfsProvider(
+            delegate = local,
+            targetFileName = "slow_idem.bin",
+            onWriteChunk = { chunkIndex ->
+                if (chunkIndex == 1) {
+                    firstChunkWritten.countDown()
+                    releaseWrite.await(5, TimeUnit.SECONDS)
+                }
+            }
+        )
+        val manager = TransferQueueManager(
+            vfsProvider = gatedProvider,
+            scope = managerScope,
+            ioDispatcher = Dispatchers.IO,
+            engineBufferSize = 1024
+        )
+        val outcomes = collectOutcomes(managerScope, manager)
+
+        try {
+            val srcDir = tempFolder.newFolder("src_cancel_idem")
+            val dstDir = tempFolder.newFolder("dst_cancel_idem")
+            val slowFile = File(srcDir, "slow_idem.bin").apply { writeBytes(ByteArray(8 * 1024) { 6 }) }
+            val nextFile = File(srcDir, "next_idem.txt").apply { writeText("tetap-sukses") }
+
+            manager.enqueue(
+                TransferRequest(
+                    jobId = "job-cancel-idem",
+                    operation = TransferOperation.COPY,
+                    sources = listOf(toVfsFile(slowFile)),
+                    destDirPath = dstDir.absolutePath
+                )
+            )
+            assertTrue(firstChunkWritten.await(5, TimeUnit.SECONDS))
+
+            manager.enqueue(
+                TransferRequest(
+                    jobId = "job-next-idem",
+                    operation = TransferOperation.COPY,
+                    sources = listOf(toVfsFile(nextFile)),
+                    destDirPath = dstDir.absolutePath
+                )
+            )
+
+            manager.cancelActive()
+            manager.cancelActive()
+            releaseWrite.countDown()
+
+            val firstOutcome = withTimeout(5_000) { outcomes.receive() }
+            val secondOutcome = withTimeout(5_000) { outcomes.receive() }
+
+            assertTrue(firstOutcome is TransferOutcome.Cancelled)
+            assertEquals("job-cancel-idem", firstOutcome.jobId)
+
+            assertTrue(secondOutcome is TransferOutcome.Completed)
+            assertEquals("job-next-idem", secondOutcome.jobId)
+
+            withTimeout(5_000) { manager.state.first { !it.isBusy } }
+            assertNull(outcomes.tryReceive().getOrNull())
+            assertFalse(File(dstDir, "slow_idem.bin").exists())
+            assertEquals("tetap-sukses", File(dstDir, "next_idem.txt").readText())
+
+            // Panggilan saat idle juga aman dan tidak melempar
+            manager.cancelActive()
+        } finally {
+            releaseWrite.countDown()
+            managerScope.cancel()
+        }
+    }
+
+    @Test
+    fun cancelWhilePendingConflictCancelsJob() = runBlocking {
+        val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val provider = LocalVfsProvider(ioDispatcher = Dispatchers.IO)
+        val manager = TransferQueueManager(
+            vfsProvider = provider,
+            scope = managerScope,
+            ioDispatcher = Dispatchers.IO
+        )
+        val outcomes = collectOutcomes(managerScope, manager)
+
+        try {
+            val srcDir = tempFolder.newFolder("src_cancel_conflict")
+            val dstDir = tempFolder.newFolder("dst_cancel_conflict")
+            val srcFile = File(srcDir, "conflict_cancel.txt").apply { writeText("BARU") }
+            val existingDest = File(dstDir, "conflict_cancel.txt").apply { writeText("LAMA") }
+
+            manager.enqueue(
+                TransferRequest(
+                    jobId = "job-cancel-conflict",
+                    operation = TransferOperation.COPY,
+                    sources = listOf(toVfsFile(srcFile)),
+                    destDirPath = dstDir.absolutePath
+                )
+            )
+
+            val conflictState = withTimeout(5_000) {
+                manager.state.first { it.pendingConflict != null }
+            }
+            assertNotNull(conflictState.pendingConflict)
+
+            manager.cancelActive()
+
+            val outcome = withTimeout(5_000) { outcomes.receive() }
+            assertTrue(outcome is TransferOutcome.Cancelled)
+            assertEquals("job-cancel-conflict", outcome.jobId)
+
+            val idleState = withTimeout(5_000) { manager.state.first { !it.isBusy } }
+            assertNull(idleState.pendingConflict)
+            assertTrue(existingDest.exists())
+            assertEquals("LAMA", existingDest.readText())
+        } finally {
+            managerScope.cancel()
+        }
+    }
+
+    @Test
     fun failedJobEmitsFailedAndQueueContinues() = runBlocking {
         val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val provider = LocalVfsProvider(ioDispatcher = Dispatchers.IO)

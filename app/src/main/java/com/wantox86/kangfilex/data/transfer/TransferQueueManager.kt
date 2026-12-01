@@ -203,7 +203,9 @@ class TransferQueueManager(
                         }
                         return
                     }
-                    activeCancelRequested = false
+                    // Jangan reset activeCancelRequested saat poll: cancelActive() yang masuk
+                    // sebelum worker sempat mengambil request harus tetap membatalkan job ini
+                    // melalui cancelImmediately di runSingleJob(). Flag di-reset di akhir runSingleJob().
                     _state.update { current ->
                         current.copy(
                             activeJob = TransferJobUi(
@@ -227,6 +229,7 @@ class TransferQueueManager(
                     workerJob = null
                 }
                 activeExecutionJob = null
+                activeCancelRequested = false
                 pendingConflictDeferred?.cancel()
                 pendingConflictDeferred = null
             }
@@ -306,10 +309,14 @@ class TransferQueueManager(
 
         currentCoroutineContext().ensureActive()
 
-        val finalOutcome = outcome ?: if (synchronized(lock) { activeCancelRequested }) {
-            TransferOutcome.Cancelled(request.jobId)
-        } else {
-            null
+        val finalOutcome = synchronized(lock) {
+            val wasCancelled = activeCancelRequested
+            activeCancelRequested = false
+            outcome ?: if (wasCancelled) {
+                TransferOutcome.Cancelled(request.jobId)
+            } else {
+                null
+            }
         }
 
         if (finalOutcome != null) {
