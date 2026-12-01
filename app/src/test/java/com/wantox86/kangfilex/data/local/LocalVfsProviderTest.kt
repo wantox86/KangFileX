@@ -173,7 +173,7 @@ class LocalVfsProviderTest {
         val dir = tempFolder.newFolder("case_only_rollback")
         val source = File(dir, "a").apply { writeText("x") }
         val dest = File(dir, "A")
-        Assume.assumeTrue("Filesystem is case-sensitive", dest.exists())
+        Assume.assumeTrue("Filesystem is case-insensitive", dest.exists())
 
         val result = provider.rename(source.absolutePath, dest.absolutePath)
         assertTrue(result.isFailure)
@@ -200,7 +200,7 @@ class LocalVfsProviderTest {
         val dir = tempFolder.newFolder("case_only_two_step_success")
         val source = File(dir, "a").apply { writeText("two-step") }
         val dest = File(dir, "A")
-        Assume.assumeTrue("Filesystem is case-sensitive", dest.exists())
+        Assume.assumeTrue("Filesystem is case-insensitive", dest.exists())
 
         val result = provider.rename(source.absolutePath, dest.absolutePath)
         assertTrue(result.isSuccess)
@@ -230,7 +230,7 @@ class LocalVfsProviderTest {
         val dir = tempFolder.newFolder("case_only_verify_fail")
         val source = File(dir, "a").apply { writeText("verify-content") }
         val dest = File(dir, "A")
-        Assume.assumeTrue("Filesystem is case-sensitive", dest.exists())
+        Assume.assumeTrue("Filesystem is case-insensitive", dest.exists())
 
         val result = provider.rename(source.absolutePath, dest.absolutePath)
         assertTrue(result.isFailure)
@@ -262,5 +262,178 @@ class LocalVfsProviderTest {
         assertTrue(source.exists())
         assertEquals("t", source.readText())
         assertTrue(Files.isSymbolicLink(dest.toPath()))
+    }
+
+    @Test
+    fun renameCaseOnlyDirectRollbackSucceedsWhenStep2Fails() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val dir = tempFolder.newFolder("direct_case_only_rollback_success")
+        val source = File(dir, "alpha.txt").apply { writeText("rollback-ok") }
+        val dest = File(dir, "ALPHA.txt")
+        val provider = LocalVfsProvider(
+            ioDispatcher = dispatcher,
+            renameOp = { from, to ->
+                if (to.name == dest.name) false else from.renameTo(to)
+            }
+        )
+
+        val result = runCatching { provider.renameCaseOnly(source, dest) }
+        assertTrue(result.isFailure)
+        val ex = result.exceptionOrNull()
+        assertTrue(ex is IOException)
+        assertTrue(ex?.message.orEmpty().contains("restored"))
+
+        val names = dir.list().orEmpty().toList()
+        assertTrue(names.contains("alpha.txt"))
+        assertFalse(names.any { it.startsWith(".kfx-rename-") })
+        assertEquals("rollback-ok", source.readText())
+    }
+
+    @Test
+    fun renameCaseOnlyDirectReportsTempNameWhenRollbackFails() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val dir = tempFolder.newFolder("direct_case_only_rollback_fail")
+        val source = File(dir, "alpha.txt").apply { writeText("rollback-fail") }
+        val dest = File(dir, "ALPHA.txt")
+        val provider = LocalVfsProvider(
+            ioDispatcher = dispatcher,
+            renameOp = { from, to ->
+                if (to.name == dest.name || to == source) false else from.renameTo(to)
+            }
+        )
+
+        val result = runCatching { provider.renameCaseOnly(source, dest) }
+        assertTrue(result.isFailure)
+        val ex = result.exceptionOrNull()
+        assertTrue(ex is IOException)
+
+        val names = dir.list().orEmpty().toList()
+        val tempNames = names.filter { it.startsWith(".kfx-rename-") }
+        assertEquals(1, tempNames.size)
+        val tempName = tempNames.single()
+
+        val message = ex?.message.orEmpty()
+        assertTrue(message.contains(tempName))
+        assertFalse(message.contains("restored original name"))
+        assertEquals("rollback-fail", File(dir, tempName).readText())
+    }
+
+    @Test
+    fun renameCaseOnlyDirectRestoresSourceWhenStep2IsNoOp() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val dir = tempFolder.newFolder("direct_case_only_verify_fail_restore")
+        val source = File(dir, "alpha.txt").apply { writeText("noop-restore") }
+        val dest = File(dir, "ALPHA.txt")
+        val provider = LocalVfsProvider(
+            ioDispatcher = dispatcher,
+            renameOp = { from, to ->
+                if (to.name == dest.name) true else from.renameTo(to)
+            }
+        )
+
+        val result = runCatching { provider.renameCaseOnly(source, dest) }
+        assertTrue(result.isFailure)
+        assertTrue(result.exceptionOrNull() is IOException)
+
+        val names = dir.list().orEmpty().toList()
+        assertTrue(names.contains("alpha.txt"))
+        assertFalse(names.any { it.startsWith(".kfx-rename-") })
+        assertEquals("noop-restore", source.readText())
+    }
+
+    @Test
+    fun renameCaseOnlyDirectReportsTempNameWhenStep2IsNoOpAndRestoreFails() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val dir = tempFolder.newFolder("direct_case_only_verify_fail_restore_fail")
+        val source = File(dir, "alpha.txt").apply { writeText("noop-restore-fail") }
+        val dest = File(dir, "ALPHA.txt")
+        val provider = LocalVfsProvider(
+            ioDispatcher = dispatcher,
+            renameOp = { from, to ->
+                when {
+                    to.name == dest.name -> true
+                    to == source -> false
+                    else -> from.renameTo(to)
+                }
+            }
+        )
+
+        val result = runCatching { provider.renameCaseOnly(source, dest) }
+        assertTrue(result.isFailure)
+        val ex = result.exceptionOrNull()
+        assertTrue(ex is IOException)
+
+        val names = dir.list().orEmpty().toList()
+        val tempNames = names.filter { it.startsWith(".kfx-rename-") }
+        assertEquals(1, tempNames.size)
+        val tempName = tempNames.single()
+
+        val message = ex?.message.orEmpty()
+        assertTrue(message.contains(tempName))
+        assertFalse(message.contains("restored original name"))
+        assertEquals("noop-restore-fail", File(dir, tempName).readText())
+    }
+
+    @Test
+    fun renameCaseOnlyFailsAndRestoresWhenDestinationIsHardLink() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val provider = LocalVfsProvider(ioDispatcher = dispatcher)
+
+        val dir = tempFolder.newFolder("case_only_hardlink")
+        val source = File(dir, "alpha.txt").apply { writeText("hardlink-data") }
+        val dest = File(dir, "ALPHA.txt")
+
+        Assume.assumeTrue("Filesystem supports distinct case names", !dest.exists())
+        try {
+            Files.createLink(dest.toPath(), source.toPath())
+        } catch (e: Throwable) {
+            Assume.assumeNoException("Hard links are not supported", e)
+        }
+
+        val result = provider.rename(source.absolutePath, dest.absolutePath)
+        assertTrue(result.isFailure)
+        assertTrue(result.exceptionOrNull() is IOException)
+
+        val names = dir.list().orEmpty().toList()
+        assertTrue(names.contains("alpha.txt"))
+        assertTrue(names.contains("ALPHA.txt"))
+        assertFalse(names.any { it.startsWith(".kfx-rename-") })
+        assertEquals("hardlink-data", source.readText())
+        assertEquals("hardlink-data", dest.readText())
+    }
+
+    @Test
+    fun renameCaseOnlyDirectDirectoryPreservesContents() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val recordedSteps = mutableListOf<Pair<String, String>>()
+        val provider = LocalVfsProvider(
+            ioDispatcher = dispatcher,
+            renameOp = { from, to ->
+                recordedSteps += from.name to to.name
+                from.renameTo(to)
+            }
+        )
+
+        val dir = tempFolder.newFolder("direct_case_only_dir")
+        val sourceDir = File(dir, "folder").apply { mkdir() }
+        File(sourceDir, "inside.txt").writeText("inside-content")
+        val destDir = File(dir, "FOLDER")
+
+        provider.renameCaseOnly(sourceDir, destDir)
+
+        assertEquals(2, recordedSteps.size)
+        assertEquals("folder", recordedSteps[0].first)
+        assertTrue(recordedSteps[0].second.startsWith(".kfx-rename-"))
+        assertEquals(recordedSteps[0].second, recordedSteps[1].first)
+        assertEquals("FOLDER", recordedSteps[1].second)
+
+        val names = dir.list().orEmpty().toList()
+        assertTrue(names.contains("FOLDER"))
+        assertFalse(names.contains("folder"))
+        assertFalse(names.any { it.startsWith(".kfx-rename-") })
+        assertTrue(destDir.isDirectory)
+        val innerFile = File(destDir, "inside.txt")
+        assertTrue(innerFile.exists())
+        assertEquals("inside-content", innerFile.readText())
     }
 }

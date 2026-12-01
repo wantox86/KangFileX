@@ -196,7 +196,15 @@ class LocalVfsProvider(
         return dir.delete()
     }
 
-    private fun renameCaseOnly(source: File, dest: File) {
+    /**
+     * Performs a two-step case-only rename (`source -> .kfx-rename-<uuid> -> dest`).
+     *
+     * Note on crash recovery: if the process terminates between step 1 and step 2, the file
+     * remains in the same directory named `.kfx-rename-<uuid>`. Such leftover files are
+     * intentionally kept visible in directory listings and are never automatically deleted so
+     * the user can recover them manually.
+     */
+    internal fun renameCaseOnly(source: File, dest: File) {
         val parent = source.absoluteFile.parentFile
             ?: throw IOException("Cannot determine parent directory for ${source.path}")
 
@@ -217,21 +225,54 @@ class LocalVfsProvider(
         }
 
         if (!renameOp(tempFile, dest)) {
-            try {
-                renameOp(tempFile, source)
-            } catch (_: Throwable) {
-                // Best-effort rollback; always report step 2 failure below.
+            val restored = tryRename(tempFile, source)
+            if (restored) {
+                throw IOException(
+                    "Failed to rename ${source.path} to ${dest.path} (step 2), restored original name"
+                )
             }
             throw IOException(
-                "Failed to rename ${source.path} to ${dest.path} (step 2), restored original name"
+                "Failed to rename ${source.path} to ${dest.path} (step 2) and could not restore original name; file remains as '${tempFile.name}' in ${parent.path}"
+            )
+        }
+
+        if (tempFile.exists()) {
+            val restored = tryRename(tempFile, source)
+            if (restored) {
+                throw IOException(
+                    "Failed to rename ${source.path} to ${dest.path}: temporary file '${tempFile.name}' remained after step 2, restored original name"
+                )
+            }
+            throw IOException(
+                "Failed to rename ${source.path} to ${dest.path}: temporary file '${tempFile.name}' remained after step 2 and could not restore original name; file remains as '${tempFile.name}' in ${parent.path}"
             )
         }
 
         val actualNames = parent.list()
         if (actualNames == null || !actualNames.contains(dest.name)) {
+            val currentFile = when {
+                tempFile.exists() -> tempFile
+                dest.exists() -> dest
+                else -> null
+            }
+            val restored = currentFile != null && tryRename(currentFile, source)
+            if (restored) {
+                throw IOException(
+                    "Rename succeeded but filesystem name did not change to '${dest.name}', restored original name"
+                )
+            }
+            val remainingName = currentFile?.name ?: tempFile.name
             throw IOException(
-                "Rename succeeded but filesystem name did not change to '${dest.name}'"
+                "Rename succeeded but filesystem name did not change to '${dest.name}' and could not restore original name; file remains as '$remainingName' in ${parent.path}"
             )
+        }
+    }
+
+    private fun tryRename(from: File, to: File): Boolean {
+        return try {
+            renameOp(from, to)
+        } catch (_: Throwable) {
+            false
         }
     }
 
