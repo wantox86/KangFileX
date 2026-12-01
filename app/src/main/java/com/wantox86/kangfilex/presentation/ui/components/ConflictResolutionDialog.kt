@@ -194,7 +194,7 @@ fun ConflictResolutionDialog(
                         )
                     ) {
                         Text(
-                            text = "Rename",
+                            text = "Keduanya",
                             fontWeight = FontWeight.Medium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
