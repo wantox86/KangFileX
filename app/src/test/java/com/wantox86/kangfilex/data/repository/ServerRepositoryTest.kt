@@ -9,6 +9,8 @@ import com.wantox86.kangfilex.data.db.ServerEntity
 import com.wantox86.kangfilex.data.db.toConfig
 import com.wantox86.kangfilex.data.db.toEntity
 import com.wantox86.kangfilex.data.security.AeadCredentialVault
+import com.wantox86.kangfilex.data.security.CredentialUnavailableException
+import com.wantox86.kangfilex.data.security.CredentialVault
 import com.wantox86.kangfilex.data.security.SecretBlobStore
 import com.wantox86.kangfilex.domain.model.AuthType
 import com.wantox86.kangfilex.domain.model.ProtocolType
@@ -23,6 +25,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 
@@ -180,6 +183,64 @@ class ServerRepositoryTest {
         assertNull(repository.getServer("srv-bad"))
         assertEquals(listOf("srv-ok"), repository.getServers().map { it.id })
         assertEquals(listOf("srv-ok"), repository.observeServers().first().map { it.id })
+    }
+
+    @Test
+    fun saveThrowsAndDoesNotWriteDaoRowWhenVaultPutSecretFails() = runTest {
+        val failingVault = FailingCredentialVault(failPut = true)
+        val repoWithFailingVault = ServerRepository(
+            dao = dao,
+            vault = failingVault,
+            nowMillis = { currentTime }
+        )
+        val config = sampleSmbConfig(id = "srv-fail-put", label = "Vault Gagal")
+
+        try {
+            repoWithFailingVault.save(config, password = "uji-password-gagal")
+            fail("Diharapkan melempar CredentialUnavailableException")
+        } catch (_: CredentialUnavailableException) {
+            // Sesuai harapan
+        }
+
+        assertNull(repoWithFailingVault.getServer("srv-fail-put"))
+        assertTrue(repoWithFailingVault.getServers().isEmpty())
+    }
+
+    @Test
+    fun deleteSucceedsEvenWhenVaultDeleteSecretThrows() = runTest {
+        val failingVault = FailingCredentialVault(failDelete = true)
+        val repoWithFailingVault = ServerRepository(
+            dao = dao,
+            vault = failingVault,
+            nowMillis = { currentTime }
+        )
+        val config = sampleSmbConfig(id = "srv-fail-del", label = "Tetap Terhapus")
+        repoWithFailingVault.save(config, password = "uji-password-hapus")
+        assertNotNull(repoWithFailingVault.getServer("srv-fail-del"))
+
+        repoWithFailingVault.delete("srv-fail-del")
+
+        assertNull(repoWithFailingVault.getServer("srv-fail-del"))
+        assertTrue(repoWithFailingVault.getServers().isEmpty())
+    }
+
+    private class FailingCredentialVault(
+        private val failPut: Boolean = false,
+        private val failDelete: Boolean = false
+    ) : CredentialVault {
+        private val secrets = mutableMapOf<String, String>()
+
+        override fun putSecret(serverId: String, secret: String) {
+            if (failPut) throw CredentialUnavailableException()
+            secrets[serverId] = secret
+        }
+
+        override fun getSecret(serverId: String): String? = secrets[serverId]
+
+        override fun deleteSecret(serverId: String) {
+            if (failDelete) throw CredentialUnavailableException()
+            secrets.remove(serverId)
+        }
     }
 
     private fun sampleSmbConfig(id: String, label: String): ServerConfig = ServerConfig(

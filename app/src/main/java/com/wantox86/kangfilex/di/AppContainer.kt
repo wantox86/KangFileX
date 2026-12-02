@@ -7,6 +7,7 @@ import com.wantox86.kangfilex.data.local.LocalVfsProvider
 import com.wantox86.kangfilex.data.repository.ServerRepository
 import com.wantox86.kangfilex.data.security.AeadCredentialVault
 import com.wantox86.kangfilex.data.security.CredentialVault
+import com.wantox86.kangfilex.data.security.LazyCredentialVault
 import com.wantox86.kangfilex.data.security.SharedPrefsSecretBlobStore
 import com.wantox86.kangfilex.data.security.TinkAeadProvider
 import com.wantox86.kangfilex.domain.vfs.VfsProviderFactory
@@ -19,10 +20,12 @@ class AppContainer(context: Context) {
     val database: AppDatabase by lazy { AppDatabase.create(appContext) }
 
     val credentialVault: CredentialVault by lazy {
-        AeadCredentialVault(
-            aead = TinkAeadProvider.create(appContext),
-            store = SharedPrefsSecretBlobStore(appContext)
-        )
+        LazyCredentialVault {
+            AeadCredentialVault(
+                aead = TinkAeadProvider.create(appContext),
+                store = SharedPrefsSecretBlobStore(appContext)
+            )
+        }
     }
 
     val serverRepository: ServerRepository by lazy {

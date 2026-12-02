@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import com.wantox86.kangfilex.data.local.LocalVfsProvider
 import com.wantox86.kangfilex.data.local.StorageVolumeProvider
 import com.wantox86.kangfilex.data.repository.ServerRepository
+import com.wantox86.kangfilex.data.security.CredentialUnavailableException
 import com.wantox86.kangfilex.data.transfer.TransferOutcome
 import com.wantox86.kangfilex.data.transfer.TransferQueueManager
 import com.wantox86.kangfilex.data.transfer.TransferUiState
@@ -533,7 +534,16 @@ class DualPaneViewModel(
             config.anonymous -> null
             !password.isNullOrBlank() -> password
             else -> serverRepository?.let { repo ->
-                withContext(ioDispatcher) { repo.getPassword(config.id) }
+                try {
+                    withContext(ioDispatcher) { repo.getPassword(config.id) }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: CredentialUnavailableException) {
+                    return ServerTestResult.Failure(
+                        kind = ConnectionErrorKind.CONFIG_INVALID,
+                        message = "Kunci enkripsi tidak bisa dibuka, masukkan ulang password"
+                    )
+                }
             }
         }
         return ServerConnectionTester(factory, ioDispatcher).test(config, secret)
@@ -565,7 +575,16 @@ class DualPaneViewModel(
                 val secret = if (config.anonymous) {
                     null
                 } else {
-                    withContext(ioDispatcher) { repo.getPassword(serverId) }
+                    try {
+                        withContext(ioDispatcher) { repo.getPassword(serverId) }
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (_: CredentialUnavailableException) {
+                        _events.tryEmit(
+                            UiEvent.ShowSnackbar("Kunci enkripsi tidak bisa dibuka, masukkan ulang password")
+                        )
+                        return@launch
+                    }
                 }
                 val factory = providerFactory
                 val result = if (factory == null) {
@@ -592,6 +611,10 @@ class DualPaneViewModel(
                         _events.tryEmit(UiEvent.ShowSnackbar(safeMessage))
                     }
                 )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                _events.tryEmit(UiEvent.ShowSnackbar("Gagal terhubung"))
             } finally {
                 connectingIds.update { it - serverId }
             }
@@ -626,6 +649,10 @@ class DualPaneViewModel(
                 onSaved()
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (_: CredentialUnavailableException) {
+                _events.tryEmit(
+                    UiEvent.ShowSnackbar("Kunci enkripsi tidak bisa dibuka, password tidak bisa disimpan")
+                )
             } catch (_: Throwable) {
                 _events.tryEmit(UiEvent.ShowSnackbar("Gagal menyimpan server"))
             }
@@ -636,15 +663,21 @@ class DualPaneViewModel(
         val repo = serverRepository ?: return
         val registry = providerRegistry ?: return
         viewModelScope.launch(mainDispatcher) {
-            val label = withContext(ioDispatcher) { repo.getServer(serverId)?.label }
-                ?: _uiState.value.servers.firstOrNull { it.config.id == serverId }?.config?.label
-            if (registry.isServerConnected(serverId)) {
-                withContext(ioDispatcher) { registry.disconnectServer(serverId) }
+            try {
+                val label = withContext(ioDispatcher) { repo.getServer(serverId)?.label }
+                    ?: _uiState.value.servers.firstOrNull { it.config.id == serverId }?.config?.label
+                if (registry.isServerConnected(serverId)) {
+                    withContext(ioDispatcher) { registry.disconnectServer(serverId) }
+                }
+                withContext(ioDispatcher) { repo.delete(serverId) }
+                rebuildServerState()
+                val message = if (label != null) "Server '$label' dihapus" else "Server dihapus"
+                _events.tryEmit(UiEvent.ShowSnackbar(message))
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                _events.tryEmit(UiEvent.ShowSnackbar("Gagal menghapus server"))
             }
-            withContext(ioDispatcher) { repo.delete(serverId) }
-            rebuildServerState()
-            val message = if (label != null) "Server '$label' dihapus" else "Server dihapus"
-            _events.tryEmit(UiEvent.ShowSnackbar(message))
         }
     }
 

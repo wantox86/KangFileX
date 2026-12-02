@@ -3,6 +3,7 @@ package com.wantox86.kangfilex.data.repository
 import com.wantox86.kangfilex.data.db.ServerDao
 import com.wantox86.kangfilex.data.db.toConfig
 import com.wantox86.kangfilex.data.db.toEntity
+import com.wantox86.kangfilex.data.security.CredentialUnavailableException
 import com.wantox86.kangfilex.data.security.CredentialVault
 import com.wantox86.kangfilex.domain.model.ServerConfig
 import kotlinx.coroutines.flow.Flow
@@ -43,21 +44,32 @@ class ServerRepository(
             createdAt = resolvedCreatedAt,
             updatedAt = now
         )
-        dao.upsert(finalConfig.toEntity())
         if (finalConfig.anonymous) {
-            vault.deleteSecret(finalConfig.id)
+            try {
+                vault.deleteSecret(finalConfig.id)
+            } catch (_: CredentialUnavailableException) {
+                // Mode anonymous tidak menggunakan secret; lanjut simpan metadata server.
+            }
         } else if (password != null) {
             vault.putSecret(finalConfig.id, password)
         }
+        dao.upsert(finalConfig.toEntity())
         return finalConfig
     }
 
-    /** Mengembalikan secret tersimpan, atau null bila anonymous / tidak ada. */
+    /**
+     * Mengembalikan secret tersimpan, atau `null` bila memang tidak ada secret tersimpan.
+     * Melempar [CredentialUnavailableException] bila secret ada tapi tidak bisa dibuka.
+     */
     fun getPassword(serverId: String): String? = vault.getSecret(serverId)
 
     suspend fun delete(serverId: String) {
         dao.deleteById(serverId)
-        vault.deleteSecret(serverId)
+        try {
+            vault.deleteSecret(serverId)
+        } catch (_: CredentialUnavailableException) {
+            // Abaikan kegagalan vault agar penghapusan server tetap berhasil.
+        }
     }
 
     companion object {

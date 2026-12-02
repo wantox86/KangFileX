@@ -9,8 +9,10 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
+import java.security.GeneralSecurityException
 import java.util.Base64
 
 /**
@@ -67,7 +69,7 @@ class CredentialVaultTest {
     }
 
     @Test
-    fun swappedBlobBetweenServersReturnsNullDueToAssociatedData() {
+    fun swappedBlobBetweenServersThrowsCredentialUnavailableDueToAssociatedData() {
         vault.putSecret("srv-a", "rahasia-milik-a")
         val blobA = store.get("secret_srv-a")
         assertNotNull(blobA)
@@ -75,7 +77,9 @@ class CredentialVaultTest {
         // Salin ciphertext server A ke key server B
         store.put("secret_srv-b", blobA!!)
 
-        assertNull(vault.getSecret("srv-b"))
+        assertThrowsCredentialUnavailable {
+            vault.getSecret("srv-b")
+        }
     }
 
     @Test
@@ -95,13 +99,72 @@ class CredentialVaultTest {
     }
 
     @Test
-    fun corruptedBlobReturnsNullWithoutThrowing() {
+    fun corruptedBlobThrowsCredentialUnavailable() {
         store.put("secret_srv-bad-b64", "!!!bukan-base64-valid!!!")
-        assertNull(vault.getSecret("srv-bad-b64"))
+        assertThrowsCredentialUnavailable {
+            vault.getSecret("srv-bad-b64")
+        }
 
         val invalidCiphertext = Base64.getEncoder().encodeToString(byteArrayOf(1, 2, 3, 4, 5))
         store.put("secret_srv-bad-ct", invalidCiphertext)
-        assertNull(vault.getSecret("srv-bad-ct"))
+        assertThrowsCredentialUnavailable {
+            vault.getSecret("srv-bad-ct")
+        }
+    }
+
+    @Test
+    fun lazyCredentialVaultWrapsFactoryFailureAndRecoversWhenFactorySucceeds() {
+        var attempts = 0
+        var shouldFail = true
+        val lazyVault = LazyCredentialVault {
+            attempts++
+            if (shouldFail) {
+                throw GeneralSecurityException("Keystore tidak tersedia")
+            }
+            vault
+        }
+
+        assertThrowsCredentialUnavailable {
+            lazyVault.getSecret("srv-lazy")
+        }
+        assertThrowsCredentialUnavailable {
+            lazyVault.putSecret("srv-lazy", "uji-rahasia-lazy")
+        }
+        assertThrowsCredentialUnavailable {
+            lazyVault.deleteSecret("srv-lazy")
+        }
+        assertEquals(3, attempts)
+
+        shouldFail = false
+        lazyVault.putSecret("srv-lazy", "uji-rahasia-lazy")
+        assertEquals("uji-rahasia-lazy", lazyVault.getSecret("srv-lazy"))
+        lazyVault.deleteSecret("srv-lazy")
+        assertNull(lazyVault.getSecret("srv-lazy"))
+        assertEquals(4, attempts)
+    }
+
+    @Test
+    fun lazyCredentialVaultCallsFactoryOnlyOnceOnSuccess() {
+        var factoryCalls = 0
+        val lazyVault = LazyCredentialVault {
+            factoryCalls++
+            vault
+        }
+
+        assertEquals(0, factoryCalls)
+        lazyVault.putSecret("srv-once", "uji-rahasia-sekali")
+        assertEquals("uji-rahasia-sekali", lazyVault.getSecret("srv-once"))
+        lazyVault.deleteSecret("srv-once")
+        assertEquals(1, factoryCalls)
+    }
+
+    private fun assertThrowsCredentialUnavailable(block: () -> Unit) {
+        try {
+            block()
+            fail("Diharapkan melempar CredentialUnavailableException")
+        } catch (_: CredentialUnavailableException) {
+            // Sesuai harapan
+        }
     }
 
     private class InMemorySecretBlobStore : SecretBlobStore {

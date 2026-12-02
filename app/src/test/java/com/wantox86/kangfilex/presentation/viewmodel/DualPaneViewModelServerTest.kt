@@ -4,6 +4,7 @@ import com.wantox86.kangfilex.data.db.ServerDao
 import com.wantox86.kangfilex.data.db.ServerEntity
 import com.wantox86.kangfilex.data.local.StorageVolumeProvider
 import com.wantox86.kangfilex.data.repository.ServerRepository
+import com.wantox86.kangfilex.data.security.CredentialUnavailableException
 import com.wantox86.kangfilex.data.security.CredentialVault
 import com.wantox86.kangfilex.data.transfer.TransferQueueManager
 import com.wantox86.kangfilex.domain.model.ProtocolType
@@ -11,12 +12,14 @@ import com.wantox86.kangfilex.domain.model.ServerConfig
 import com.wantox86.kangfilex.domain.model.StorageVolumeInfo
 import com.wantox86.kangfilex.domain.model.VfsFile
 import com.wantox86.kangfilex.domain.vfs.ConnectionErrorKind
+import com.wantox86.kangfilex.domain.vfs.ServerTestResult
 import com.wantox86.kangfilex.domain.vfs.VfsConnectionException
 import com.wantox86.kangfilex.domain.vfs.VfsProvider
 import com.wantox86.kangfilex.domain.vfs.VfsProviderFactory
 import com.wantox86.kangfilex.domain.vfs.VfsProviderRegistry
 import com.wantox86.kangfilex.presentation.model.FileOpDialogState
 import com.wantox86.kangfilex.presentation.model.PaneId
+import com.wantox86.kangfilex.presentation.model.RootNetworkSection
 import com.wantox86.kangfilex.presentation.model.ServerConnectionStatus
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -158,12 +161,18 @@ class DualPaneViewModelServerTest {
 
     private class FakeCredentialVault : CredentialVault {
         private val secrets = mutableMapOf<String, String>()
+        var getFailure: Throwable? = null
+        var putFailure: Throwable? = null
 
         override fun putSecret(serverId: String, secret: String) {
+            putFailure?.let { throw it }
             secrets[serverId] = secret
         }
 
-        override fun getSecret(serverId: String): String? = secrets[serverId]
+        override fun getSecret(serverId: String): String? {
+            getFailure?.let { throw it }
+            return secrets[serverId]
+        }
 
         override fun deleteSecret(serverId: String) {
             secrets.remove(serverId)
@@ -555,5 +564,88 @@ class DualPaneViewModelServerTest {
         advanceUntilIdle()
 
         assertTrue(vm.uiState.value.servers.isEmpty())
+    }
+
+    @Test
+    fun onServerConnectHandlesCredentialUnavailableWithoutConnectingOrCrashing() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val env = createEnv(dispatcher)
+        val vm = env.viewModel
+
+        vm.onPermissionChanged(true)
+        advanceUntilIdle()
+        vm.saveServer(smbConfig, "uji-password-awal")
+        advanceUntilIdle()
+
+        env.vault.getFailure = CredentialUnavailableException()
+
+        val events = mutableListOf<UiEvent>()
+        val eventJob = backgroundScope.launch(dispatcher) {
+            vm.events.collect { events.add(it) }
+        }
+        advanceUntilIdle()
+
+        vm.onServerConnect(smbConfig.id)
+        advanceUntilIdle()
+        eventJob.cancel()
+
+        assertFalse(env.registry.isServerConnected(smbConfig.id))
+        assertTrue(env.serverProviders.isEmpty())
+        assertEquals(ServerConnectionStatus.DISCONNECTED, vm.uiState.value.servers.first().status)
+        assertTrue(vm.uiState.value.servers.first().status != ServerConnectionStatus.CONNECTING)
+
+        val snackbars = events.filterIsInstance<UiEvent.ShowSnackbar>()
+        assertTrue(snackbars.any { it.message.contains("Kunci enkripsi tidak bisa dibuka") })
+    }
+
+    @Test
+    fun testServerConnectionReturnsConfigInvalidWhenVaultUnavailableWithoutCallingFactory() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val env = createEnv(dispatcher)
+        val vm = env.viewModel
+
+        env.vault.getFailure = CredentialUnavailableException()
+
+        val result = vm.testServerConnection(smbConfig, null)
+
+        assertTrue(result is ServerTestResult.Failure)
+        val failure = result as ServerTestResult.Failure
+        assertEquals(ConnectionErrorKind.CONFIG_INVALID, failure.kind)
+        assertTrue(failure.message.contains("Kunci enkripsi tidak bisa dibuka"))
+        assertTrue(env.serverProviders.isEmpty())
+    }
+
+    @Test
+    fun saveServerShowsSnackbarAndKeepsFormOpenWhenVaultPutFails() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val env = createEnv(dispatcher)
+        val vm = env.viewModel
+
+        vm.onPermissionChanged(true)
+        advanceUntilIdle()
+
+        vm.onAddServerClick(RootNetworkSection.SMB)
+        assertNotNull(vm.uiState.value.serverForm)
+
+        env.vault.putFailure = CredentialUnavailableException()
+
+        val events = mutableListOf<UiEvent>()
+        val eventJob = backgroundScope.launch(kotlinx.coroutines.test.UnconfinedTestDispatcher(testScheduler)) {
+            vm.events.collect { events.add(it) }
+        }
+        advanceUntilIdle()
+
+        var onSavedCalled = false
+        vm.saveServer(smbConfig, "uji-password-simpan") { onSavedCalled = true }
+        advanceUntilIdle()
+        eventJob.cancel()
+
+        assertFalse(onSavedCalled)
+        assertNotNull(vm.uiState.value.serverForm)
+        assertNull(env.repository.getServer(smbConfig.id))
+        assertTrue(vm.uiState.value.servers.isEmpty())
+
+        val snackbars = events.filterIsInstance<UiEvent.ShowSnackbar>()
+        assertTrue("events=$events", snackbars.any { it.message.contains("password tidak bisa disimpan") })
     }
 }
