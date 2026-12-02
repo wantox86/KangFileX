@@ -5,12 +5,15 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.ConcurrentHashMap
 
 class VfsProviderRegistry(localProvider: VfsProvider) {
 
     private val localProviderId: String = localProvider.providerId
     private val lock = Any()
+    private val connectMutexes = ConcurrentHashMap<String, Mutex>()
     private val providers = ConcurrentHashMap<String, VfsProvider>().apply {
         put(localProviderId, localProvider)
     }
@@ -20,10 +23,20 @@ class VfsProviderRegistry(localProvider: VfsProvider) {
     /** providerId yang sedang terdaftar & terhubung sebagai server (tidak termasuk lokal), untuk UI. */
     val connectedServerIds: StateFlow<Set<String>> = _connectedServerIds.asStateFlow()
 
-    fun register(provider: VfsProvider) {
-        synchronized(lock) {
+    /**
+     * Daftarkan [provider] ke registry.
+     * Mengembalikan provider lama yang tertimpa bila ada dan berbeda instance, atau `null`
+     * jika belum ada provider untuk id tersebut atau instance yang sama didaftarkan ulang.
+     */
+    fun register(provider: VfsProvider): VfsProvider? {
+        return synchronized(lock) {
+            val existing = providers[provider.providerId]
+            if (existing === provider) {
+                return@synchronized null
+            }
             providers[provider.providerId] = provider
             updateConnectedServerIdsLocked()
+            existing
         }
     }
 
@@ -45,6 +58,7 @@ class VfsProviderRegistry(localProvider: VfsProvider) {
 
     /**
      * Buat provider via [factory], jalankan `connect()`, lalu daftarkan jika berhasil.
+     * Pemanggilan untuk `config.id` yang sama diserialkan agar tidak terjadi balapan pendaftaran.
      * Bila gagal, panggil `disconnect()` secara best-effort dan provider tidak didaftarkan.
      * Bila `serverId` sudah terdaftar, provider lama diputus dan dihapus dulu.
      */
@@ -53,35 +67,41 @@ class VfsProviderRegistry(localProvider: VfsProvider) {
         secret: String?,
         factory: VfsProviderFactory
     ): Result<VfsProvider> {
-        if (config.id != localProviderId && providers.containsKey(config.id)) {
-            disconnectServer(config.id)
-        }
+        val mutex = connectMutexes.getOrPut(config.id) { Mutex() }
+        return mutex.withLock {
+            if (config.id != localProviderId && providers.containsKey(config.id)) {
+                disconnectServer(config.id)
+            }
 
-        val provider = try {
-            factory.create(config, secret)
-        } catch (ce: CancellationException) {
-            throw ce
-        } catch (t: Throwable) {
-            return Result.failure(sanitizeError(t, secret))
-        }
+            val provider = try {
+                factory.create(config, secret)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                return@withLock Result.failure(sanitizeError(t, secret))
+            }
 
-        val connectResult = try {
-            provider.connect()
-        } catch (ce: CancellationException) {
-            disconnectBestEffort(provider)
-            throw ce
-        } catch (t: Throwable) {
-            Result.failure(t)
-        }
+            val connectResult = try {
+                provider.connect()
+            } catch (ce: CancellationException) {
+                disconnectBestEffort(provider)
+                throw ce
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
 
-        return if (connectResult.isSuccess) {
-            register(provider)
-            Result.success(provider)
-        } else {
-            disconnectBestEffort(provider)
-            val failure = connectResult.exceptionOrNull()
-                ?: IllegalStateException("Gagal terhubung ke server")
-            Result.failure(sanitizeError(failure, secret))
+            if (connectResult.isSuccess) {
+                val replaced = register(provider)
+                if (replaced != null && replaced !== provider) {
+                    disconnectBestEffort(replaced)
+                }
+                Result.success(provider)
+            } else {
+                disconnectBestEffort(provider)
+                val failure = connectResult.exceptionOrNull()
+                    ?: IllegalStateException("Gagal terhubung ke server")
+                Result.failure(sanitizeError(failure, secret))
+            }
         }
     }
 

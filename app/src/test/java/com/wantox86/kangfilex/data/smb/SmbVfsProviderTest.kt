@@ -415,6 +415,82 @@ class SmbVfsProviderTest {
         assertFalse(provider.isConnected())
     }
 
+    @Test
+    fun listFilesAfterDisconnectFailsWithoutReconnecting() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val session = FakeSmbShareSession()
+        val connector = FakeConnector(mutableListOf(session))
+        val provider = SmbVfsProvider(
+            config = testConfig(),
+            secret = "pw-uji",
+            connector = connector,
+            ioDispatcher = dispatcher
+        )
+
+        assertTrue(provider.connect().isSuccess)
+        provider.disconnect()
+        val connectCountBefore = connector.connectCount
+
+        val result = provider.listFiles("/")
+        assertTrue(result.isFailure)
+        val error = result.exceptionOrNull()
+        assertTrue(error is IOException)
+        assertEquals("Provider sudah ditutup", error?.message)
+        assertEquals(connectCountBefore, connector.connectCount)
+    }
+
+    @Test
+    fun openInputStreamAfterDisconnectThrowsWithoutReconnecting() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val session = FakeSmbShareSession().apply {
+            files["data.txt"] = "isi".toByteArray()
+        }
+        val connector = FakeConnector(mutableListOf(session))
+        val provider = SmbVfsProvider(
+            config = testConfig(),
+            secret = "pw-uji",
+            connector = connector,
+            ioDispatcher = dispatcher
+        )
+
+        assertTrue(provider.connect().isSuccess)
+        provider.disconnect()
+        val connectCountBefore = connector.connectCount
+
+        var inputError: IOException? = null
+        try {
+            provider.openInputStream("/data.txt")
+        } catch (e: IOException) {
+            inputError = e
+        }
+        assertEquals("Provider sudah ditutup", inputError?.message)
+        assertEquals(connectCountBefore, connector.connectCount)
+    }
+
+    @Test
+    fun connectAfterDisconnectReturnsFailure() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val session = FakeSmbShareSession()
+        val connector = FakeConnector(mutableListOf(session))
+        val provider = SmbVfsProvider(
+            config = testConfig(),
+            secret = "pw-uji",
+            connector = connector,
+            ioDispatcher = dispatcher
+        )
+
+        assertTrue(provider.connect().isSuccess)
+        provider.disconnect()
+        val connectCountBefore = connector.connectCount
+
+        val result = provider.connect()
+        assertTrue(result.isFailure)
+        val error = result.exceptionOrNull()
+        assertTrue(error is IOException)
+        assertEquals("Provider sudah ditutup", error?.message)
+        assertEquals(connectCountBefore, connector.connectCount)
+    }
+
     private class FakeConnector(
         private val sessions: MutableList<FakeSmbShareSession> = mutableListOf(),
         private val errorFactory: (() -> Throwable)? = null

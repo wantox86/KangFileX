@@ -414,6 +414,117 @@ class FtpVfsProviderTest {
         assertFalse(provider.isConnected())
     }
 
+    @Test
+    fun listFilesAfterDisconnectFailsWithoutReconnecting() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val state = FakeFtpServerState()
+        val connector = FakeFtpConnector(state)
+        val provider = FtpVfsProvider(
+            config = testConfig(),
+            secret = "pw-uji",
+            connector = connector,
+            ioDispatcher = dispatcher
+        )
+
+        assertTrue(provider.connect().isSuccess)
+        provider.disconnect()
+        val openCountBefore = connector.openCount
+
+        val result = provider.listFiles("/")
+        assertTrue(result.isFailure)
+        val error = result.exceptionOrNull()
+        assertTrue(error is IOException)
+        assertEquals("Provider sudah ditutup", error?.message)
+        assertEquals(openCountBefore, connector.openCount)
+    }
+
+    @Test
+    fun openStreamsAfterDisconnectThrowWithoutReconnecting() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val state = FakeFtpServerState().apply {
+            files["/data.txt"] = "isi".toByteArray()
+        }
+        val connector = FakeFtpConnector(state)
+        val provider = FtpVfsProvider(
+            config = testConfig(),
+            secret = "pw-uji",
+            connector = connector,
+            ioDispatcher = dispatcher
+        )
+
+        assertTrue(provider.connect().isSuccess)
+        provider.disconnect()
+        val openCountBefore = connector.openCount
+
+        var inputError: IOException? = null
+        try {
+            provider.openInputStream("/data.txt")
+        } catch (e: IOException) {
+            inputError = e
+        }
+        assertEquals("Provider sudah ditutup", inputError?.message)
+
+        var outputError: IOException? = null
+        try {
+            provider.openOutputStream("/baru.txt", overwrite = true)
+        } catch (e: IOException) {
+            outputError = e
+        }
+        assertEquals("Provider sudah ditutup", outputError?.message)
+        assertEquals(openCountBefore, connector.openCount)
+    }
+
+    @Test
+    fun disconnectClosesActiveDedicatedConnections() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val state = FakeFtpServerState()
+        val controlConn = FakeFtpConnection(state)
+        val dedicatedConn = FakeFtpConnection(state)
+        val connector = FakeFtpConnector(state, queued = mutableListOf(controlConn, dedicatedConn))
+        val provider = FtpVfsProvider(
+            config = testConfig(),
+            secret = "pw-uji",
+            connector = connector,
+            ioDispatcher = dispatcher
+        )
+
+        assertTrue(provider.connect().isSuccess)
+        val out = provider.openOutputStream("/sedang-upload.bin", overwrite = true)
+        assertFalse(dedicatedConn.closed)
+        assertEquals(2, state.activeConnections.get())
+
+        provider.disconnect()
+
+        assertTrue(controlConn.closed)
+        assertTrue(dedicatedConn.closed)
+        assertEquals(0, state.activeConnections.get())
+        runCatching { out.close() }
+    }
+
+    @Test
+    fun connectAfterDisconnectReturnsFailure() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val state = FakeFtpServerState()
+        val connector = FakeFtpConnector(state)
+        val provider = FtpVfsProvider(
+            config = testConfig(),
+            secret = "pw-uji",
+            connector = connector,
+            ioDispatcher = dispatcher
+        )
+
+        assertTrue(provider.connect().isSuccess)
+        provider.disconnect()
+        val openCountBefore = connector.openCount
+
+        val result = provider.connect()
+        assertTrue(result.isFailure)
+        val error = result.exceptionOrNull()
+        assertTrue(error is IOException)
+        assertEquals("Provider sudah ditutup", error?.message)
+        assertEquals(openCountBefore, connector.openCount)
+    }
+
     private class FakeFtpServerState {
         val directories = linkedSetOf("/")
         val files = linkedMapOf<String, ByteArray>()

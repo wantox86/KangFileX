@@ -21,21 +21,26 @@ import java.io.OutputStream
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.nio.file.FileAlreadyExistsException
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 class FtpVfsProvider(
     private val config: ServerConfig,
-    private val secret: String?,
+    @Volatile private var secret: String?,
     private val connector: FtpConnector = CommonsNetFtpConnector(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : VfsProvider {
 
     override val providerId: String = config.id
 
+    private val closed = AtomicBoolean(false)
     private val controlMutex = Mutex()
     private var control: FtpConnection? = null
+    private val dedicatedConnections = ConcurrentHashMap.newKeySet<FtpConnection>()
 
     override suspend fun connect(): Result<Unit> = withContext(ioDispatcher) {
         runCatchingSafe {
+            ensureOpen()
             controlMutex.withLock {
                 connectLocked()
             }
@@ -43,24 +48,39 @@ class FtpVfsProvider(
         }
     }
 
-    override suspend fun disconnect() = withContext(ioDispatcher) {
-        controlMutex.withLock {
-            val old = control
-            control = null
-            if (old != null) {
-                runCatching { old.close() }
+    override suspend fun disconnect() {
+        closed.set(true)
+        withContext(ioDispatcher) {
+            controlMutex.withLock {
+                val old = control
+                control = null
+                if (old != null) {
+                    runCatching { old.close() }
+                }
+            }
+            val remainingDedicated = dedicatedConnections.toList()
+            dedicatedConnections.clear()
+            for (conn in remainingDedicated) {
+                runCatching { conn.close() }
+            }
+            secret = null
+        }
+    }
+
+    override suspend fun isConnected(): Boolean {
+        if (closed.get()) return false
+        return withContext(ioDispatcher) {
+            if (closed.get()) return@withContext false
+            controlMutex.withLock {
+                if (closed.get()) return@withLock false
+                val conn = control ?: return@withLock false
+                runCatching { conn.isAlive() }.getOrDefault(false)
             }
         }
     }
 
-    override suspend fun isConnected(): Boolean = withContext(ioDispatcher) {
-        controlMutex.withLock {
-            val conn = control ?: return@withLock false
-            runCatching { conn.isAlive() }.getOrDefault(false)
-        }
-    }
-
     override suspend fun listFiles(path: String): Result<List<VfsFile>> = runCatchingSafe {
+        ensureOpen()
         val normalized = normalizePath(path)
         withControl { conn ->
             conn.list(normalized).map { entry ->
@@ -80,6 +100,7 @@ class FtpVfsProvider(
     }
 
     override suspend fun openInputStream(path: String): InputStream {
+        ensureOpen()
         val normalized = normalizePath(path)
         if (normalized == "/") {
             throw IOException("Tidak dapat membuka root sebagai file")
@@ -97,6 +118,7 @@ class FtpVfsProvider(
     }
 
     override suspend fun openOutputStream(path: String, overwrite: Boolean): OutputStream {
+        ensureOpen()
         val normalized = normalizePath(path)
         if (normalized == "/") {
             throw IOException("Tidak dapat menulis ke root sebagai file")
@@ -114,6 +136,7 @@ class FtpVfsProvider(
     }
 
     override suspend fun createDirectory(path: String): Result<Unit> = runCatchingSafe {
+        ensureOpen()
         val normalized = normalizePath(path)
         if (normalized == "/") {
             throw IllegalArgumentException("Path tidak valid")
@@ -127,6 +150,7 @@ class FtpVfsProvider(
     }
 
     override suspend fun delete(path: String, recursive: Boolean): Result<Unit> = runCatchingSafe {
+        ensureOpen()
         val normalized = normalizePath(path)
         if (normalized == "/") {
             throw IllegalArgumentException("Root tidak dapat dihapus")
@@ -151,6 +175,7 @@ class FtpVfsProvider(
     }
 
     override suspend fun rename(oldPath: String, newPath: String): Result<Unit> = runCatchingSafe {
+        ensureOpen()
         val oldNorm = normalizePath(oldPath)
         val newNorm = normalizePath(newPath)
         if (oldNorm == "/" || newNorm == "/") {
@@ -162,6 +187,7 @@ class FtpVfsProvider(
     }
 
     override suspend fun exists(path: String): Boolean {
+        if (closed.get()) return false
         val normalized = normalizePath(path)
         if (normalized == "/") return true
         return try {
@@ -192,7 +218,9 @@ class FtpVfsProvider(
     }
 
     private suspend fun <T> withControl(block: (FtpConnection) -> T): T = withContext(ioDispatcher) {
+        ensureOpen()
         controlMutex.withLock {
+            ensureOpen()
             var justReconnected = false
             val existing = control
             val active = if (existing != null && runCatching { existing.isAlive() }.getOrDefault(false)) {
@@ -206,7 +234,7 @@ class FtpVfsProvider(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: IOException) {
-                if (!justReconnected && isConnectionDrop(e)) {
+                if (!justReconnected && !closed.get() && isConnectionDrop(e)) {
                     val fresh = connectLocked()
                     block(fresh)
                 } else {
@@ -217,19 +245,39 @@ class FtpVfsProvider(
     }
 
     private fun connectLocked(): FtpConnection {
+        ensureOpen()
         val old = control
         control = null
         if (old != null) {
             runCatching { old.close() }
         }
-        val fresh = openDedicatedConnection()
+        val fresh = openRawConnection()
+        if (closed.get()) {
+            runCatching { fresh.close() }
+            throw IOException(CLOSED_MESSAGE)
+        }
         control = fresh
         return fresh
     }
 
     private fun openDedicatedConnection(): FtpConnection {
+        ensureOpen()
+        val raw = openRawConnection()
+        val tracked = TrackedFtpConnection(raw) { conn ->
+            dedicatedConnections.remove(conn)
+        }
+        dedicatedConnections.add(tracked)
+        if (closed.get()) {
+            runCatching { tracked.close() }
+            throw IOException(CLOSED_MESSAGE)
+        }
+        return tracked
+    }
+
+    private fun openRawConnection(): FtpConnection {
+        ensureOpen()
         validateConfig()
-        return try {
+        val conn = try {
             connector.open(config, secret)
         } catch (e: VfsConnectionException) {
             throw e
@@ -242,6 +290,34 @@ class FtpVfsProvider(
                 cause = sanitizeCause(e)
             )
         }
+        if (closed.get()) {
+            runCatching { conn.close() }
+            throw IOException(CLOSED_MESSAGE)
+        }
+        return conn
+    }
+
+    private fun ensureOpen() {
+        if (closed.get()) {
+            throw IOException(CLOSED_MESSAGE)
+        }
+    }
+
+    private class TrackedFtpConnection(
+        private val inner: FtpConnection,
+        private val onClose: (FtpConnection) -> Unit
+    ) : FtpConnection by inner {
+        override fun close() {
+            try {
+                inner.close()
+            } finally {
+                onClose(this)
+            }
+        }
+    }
+
+    private companion object {
+        private const val CLOSED_MESSAGE = "Provider sudah ditutup"
     }
 
     private fun validateConfig() {

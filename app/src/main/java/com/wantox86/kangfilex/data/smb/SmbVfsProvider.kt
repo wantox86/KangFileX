@@ -20,16 +20,18 @@ import java.io.OutputStream
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.nio.file.FileAlreadyExistsException
+import java.util.concurrent.atomic.AtomicBoolean
 
 class SmbVfsProvider(
     private val config: ServerConfig,
-    private val secret: String?,
+    @Volatile private var secret: String?,
     private val connector: SmbSessionConnector = SmbjSessionConnector(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : VfsProvider {
 
     override val providerId: String = config.id
 
+    private val closed = AtomicBoolean(false)
     private val sessionMutex = Mutex()
 
     @Volatile
@@ -37,6 +39,7 @@ class SmbVfsProvider(
 
     override suspend fun connect(): Result<Unit> = withContext(ioDispatcher) {
         runCatchingSafe {
+            ensureOpen()
             sessionMutex.withLock {
                 connectLocked()
             }
@@ -44,22 +47,28 @@ class SmbVfsProvider(
         }
     }
 
-    override suspend fun disconnect() = withContext(ioDispatcher) {
-        sessionMutex.withLock {
-            val old = currentSession
-            currentSession = null
-            if (old != null) {
-                runCatching { old.close() }
+    override suspend fun disconnect() {
+        closed.set(true)
+        withContext(ioDispatcher) {
+            sessionMutex.withLock {
+                val old = currentSession
+                currentSession = null
+                if (old != null) {
+                    runCatching { old.close() }
+                }
+                secret = null
             }
         }
     }
 
     override suspend fun isConnected(): Boolean {
+        if (closed.get()) return false
         val session = currentSession ?: return false
         return runCatching { session.isConnected }.getOrDefault(false)
     }
 
     override suspend fun listFiles(path: String): Result<List<VfsFile>> = runCatchingSafe {
+        ensureOpen()
         val relPath = toRelativePath(path)
         withSession { session ->
             session.list(relPath).map { entry ->
@@ -79,6 +88,7 @@ class SmbVfsProvider(
     }
 
     override suspend fun openInputStream(path: String): InputStream {
+        ensureOpen()
         val relPath = toRelativePath(path)
         if (relPath.isEmpty()) {
             throw IOException("Tidak dapat membuka root share sebagai file")
@@ -89,6 +99,7 @@ class SmbVfsProvider(
     }
 
     override suspend fun openOutputStream(path: String, overwrite: Boolean): OutputStream {
+        ensureOpen()
         val relPath = toRelativePath(path)
         if (relPath.isEmpty()) {
             throw IOException("Tidak dapat menulis ke root share sebagai file")
@@ -99,6 +110,7 @@ class SmbVfsProvider(
     }
 
     override suspend fun createDirectory(path: String): Result<Unit> = runCatchingSafe {
+        ensureOpen()
         val relPath = toRelativePath(path)
         if (relPath.isEmpty()) {
             throw IllegalArgumentException("Path tidak valid")
@@ -112,6 +124,7 @@ class SmbVfsProvider(
     }
 
     override suspend fun delete(path: String, recursive: Boolean): Result<Unit> = runCatchingSafe {
+        ensureOpen()
         val relPath = toRelativePath(path)
         if (relPath.isEmpty()) {
             throw IllegalArgumentException("Root share tidak dapat dihapus")
@@ -122,6 +135,7 @@ class SmbVfsProvider(
     }
 
     override suspend fun rename(oldPath: String, newPath: String): Result<Unit> = runCatchingSafe {
+        ensureOpen()
         val oldRel = toRelativePath(oldPath)
         val newRel = toRelativePath(newPath)
         if (oldRel.isEmpty() || newRel.isEmpty()) {
@@ -133,6 +147,7 @@ class SmbVfsProvider(
     }
 
     override suspend fun exists(path: String): Boolean {
+        if (closed.get()) return false
         val relPath = toRelativePath(path)
         if (relPath.isEmpty()) return true
         return try {
@@ -150,13 +165,14 @@ class SmbVfsProvider(
         "SmbVfsProvider(providerId=$providerId, uri=${config.displayUri()})"
 
     private suspend fun <T> withSession(block: (SmbShareSession) -> T): T = withContext(ioDispatcher) {
+        ensureOpen()
         val (session, justReconnected) = acquireSession()
         try {
             block(session)
         } catch (e: CancellationException) {
             throw e
         } catch (e: IOException) {
-            if (!justReconnected && isConnectionDrop(e, session)) {
+            if (!justReconnected && !closed.get() && isConnectionDrop(e, session)) {
                 val freshSession = reconnectIfStillSame(session)
                 block(freshSession)
             } else {
@@ -166,11 +182,13 @@ class SmbVfsProvider(
     }
 
     private suspend fun acquireSession(): Pair<SmbShareSession, Boolean> {
+        ensureOpen()
         val existing = currentSession
         if (existing != null && runCatching { existing.isConnected }.getOrDefault(false)) {
             return existing to false
         }
         return sessionMutex.withLock {
+            ensureOpen()
             val locked = currentSession
             if (locked != null && runCatching { locked.isConnected }.getOrDefault(false)) {
                 locked to false
@@ -181,7 +199,9 @@ class SmbVfsProvider(
     }
 
     private suspend fun reconnectIfStillSame(failedSession: SmbShareSession): SmbShareSession {
+        ensureOpen()
         return sessionMutex.withLock {
+            ensureOpen()
             val locked = currentSession
             if (locked != null &&
                 locked !== failedSession &&
@@ -195,6 +215,7 @@ class SmbVfsProvider(
     }
 
     private fun connectLocked(): SmbShareSession {
+        ensureOpen()
         validateConfig()
         val old = currentSession
         currentSession = null
@@ -214,8 +235,22 @@ class SmbVfsProvider(
                 cause = sanitizeCause(e)
             )
         }
+        if (closed.get()) {
+            runCatching { newSession.close() }
+            throw IOException(CLOSED_MESSAGE)
+        }
         currentSession = newSession
         return newSession
+    }
+
+    private fun ensureOpen() {
+        if (closed.get()) {
+            throw IOException(CLOSED_MESSAGE)
+        }
+    }
+
+    private companion object {
+        private const val CLOSED_MESSAGE = "Provider sudah ditutup"
     }
 
     private fun validateConfig() {

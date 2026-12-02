@@ -3,6 +3,8 @@ package com.wantox86.kangfilex.domain.vfs
 import com.wantox86.kangfilex.domain.model.ProtocolType
 import com.wantox86.kangfilex.domain.model.ServerConfig
 import com.wantox86.kangfilex.domain.model.VfsFile
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -142,6 +144,44 @@ class VfsProviderRegistryTest {
         assertSame(local, registry.getProvider("local"))
     }
 
+    @Test
+    fun registerReplacingSameIdReturnsPreviousProvider() {
+        val registry = VfsProviderRegistry(FakeVfsProvider("local"))
+        val first = FakeVfsProvider("srv-dup")
+        val second = FakeVfsProvider("srv-dup")
+
+        assertNull(registry.register(first))
+        assertNull(registry.register(first))
+        assertSame(first, registry.register(second))
+        assertSame(second, registry.getProvider("srv-dup"))
+        assertEquals(setOf("srv-dup"), registry.connectedServerIds.value)
+    }
+
+    @Test
+    fun concurrentConnectServerForSameIdSerializesAndLeavesNoOrphan() = runTest {
+        val registry = VfsProviderRegistry(FakeVfsProvider("local"))
+        val config = sampleConfig("srv-race")
+        val created = mutableListOf<FakeVfsProvider>()
+        val factory = VfsProviderFactory { cfg, _ ->
+            FakeVfsProvider(providerId = cfg.id, connectDelayMs = 50L).also { created.add(it) }
+        }
+
+        val first = async { registry.connectServer(config, secret = null, factory = factory) }
+        val second = async { registry.connectServer(config, secret = null, factory = factory) }
+
+        assertTrue(first.await().isSuccess)
+        assertTrue(second.await().isSuccess)
+        assertEquals(2, created.size)
+
+        val registered = registry.getProvider("srv-race")
+        val others = created.filter { it !== registered }
+        assertEquals(1, others.size)
+        assertEquals(1, others.single().disconnectCount)
+        assertFalse(others.single().isConnected())
+        assertEquals(setOf("srv-race"), registry.connectedServerIds.value)
+        assertEquals(1, created.count { it.isConnected() })
+    }
+
     private fun sampleConfig(id: String): ServerConfig = ServerConfig(
         id = id,
         label = "Test Server",
@@ -154,7 +194,8 @@ class VfsProviderRegistryTest {
     private class FakeVfsProvider(
         override val providerId: String,
         private val connectResult: Result<Unit> = Result.success(Unit),
-        private val disconnectThrows: Boolean = false
+        private val disconnectThrows: Boolean = false,
+        private val connectDelayMs: Long = 0L
     ) : VfsProvider {
         var connectCount = 0
             private set
@@ -164,6 +205,9 @@ class VfsProviderRegistryTest {
 
         override suspend fun connect(): Result<Unit> {
             connectCount++
+            if (connectDelayMs > 0L) {
+                delay(connectDelayMs)
+            }
             if (connectResult.isSuccess) {
                 connected = true
             }
