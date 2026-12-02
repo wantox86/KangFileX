@@ -1,10 +1,12 @@
 package com.wantox86.kangfilex.data.transfer
 
 import com.wantox86.kangfilex.data.local.LocalVfsProvider
+import com.wantox86.kangfilex.di.AppContainer
 import com.wantox86.kangfilex.domain.transfer.ConflictDecision
 import com.wantox86.kangfilex.domain.transfer.ConflictInfo
 import com.wantox86.kangfilex.domain.transfer.TransferEngine
 import com.wantox86.kangfilex.domain.transfer.TransferOperation
+import com.wantox86.kangfilex.domain.transfer.TransferException
 import com.wantox86.kangfilex.domain.transfer.TransferProgress
 import com.wantox86.kangfilex.domain.transfer.TransferRequest
 import com.wantox86.kangfilex.domain.transfer.TransferResult
@@ -69,7 +71,12 @@ class TransferQueueManager(
     private val vfsProvider: VfsProvider,
     private val scope: CoroutineScope,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val engineBufferSize: Int = TransferEngine.DEFAULT_BUFFER_SIZE
+    private val engineBufferSize: Int = TransferEngine.DEFAULT_BUFFER_SIZE,
+    /**
+     * Resolver provider berdasarkan providerId (mis. dari [com.wantox86.kangfilex.domain.vfs.VfsProviderRegistry]).
+     * Bila null, semua job memakai [vfsProvider] (perilaku Phase 2 / satu provider).
+     */
+    private val providerResolver: ((String) -> VfsProvider?)? = null
 ) {
 
     private val lock = Any()
@@ -268,18 +275,42 @@ class TransferQueueManager(
         }
     }
 
-    private suspend fun runSingleJob(request: TransferRequest) {
-        val engine = TransferEngine(
-            sourceProvider = vfsProvider,
-            destProvider = vfsProvider,
-            bufferSize = engineBufferSize,
-            ioDispatcher = ioDispatcher
-        )
+    private fun resolveProvider(providerId: String): VfsProvider? {
+        val resolver = providerResolver ?: return vfsProvider
+        return resolver(providerId) ?: vfsProvider.takeIf { it.providerId == providerId }
+    }
 
+    private suspend fun runSingleJob(request: TransferRequest) {
         var outcome: TransferOutcome? = null
+
+        // Resolusi provider sumber & tujuan per job dari VfsFile.providerId / destProviderId.
+        val sourceProviderIds = request.sources.map { it.providerId }.distinct()
+        val sourceProviderId = sourceProviderIds.firstOrNull() ?: vfsProvider.providerId
+        val destProviderId = request.destProviderId ?: sourceProviderId
+        val sourceProvider = if (sourceProviderIds.size > 1) null else resolveProvider(sourceProviderId)
+        val destProvider = resolveProvider(destProviderId)
+        val resolveError: String? = when {
+            sourceProviderIds.size > 1 -> "Sumber transfer harus berasal dari satu provider"
+            sourceProvider == null -> "Server sumber tidak terhubung"
+            destProvider == null -> "Server tujuan tidak terhubung"
+            else -> null
+        }
+        val engine = if (resolveError == null && sourceProvider != null && destProvider != null) {
+            TransferEngine(
+                sourceProvider = sourceProvider,
+                destProvider = destProvider,
+                bufferSize = engineBufferSize,
+                ioDispatcher = ioDispatcher
+            )
+        } else {
+            null
+        }
 
         val executionJob = scope.launch {
             try {
+                if (engine == null) {
+                    throw TransferException(resolveError ?: "Provider transfer tidak tersedia")
+                }
                 val result = engine.execute(
                     request = request,
                     onProgress = { progress ->
@@ -395,7 +426,8 @@ class TransferQueueManager(
             return instance ?: synchronized(this) {
                 instance ?: TransferQueueManager(
                     vfsProvider = LocalVfsProvider(),
-                    scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                    scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+                    providerResolver = { id -> AppContainer.instance?.providerRegistry?.findProvider(id) }
                 ).also { instance = it }
             }
         }
