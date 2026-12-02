@@ -46,15 +46,33 @@ object FtpClientFactory {
     private const val CONNECT_TIMEOUT_MS = 15_000
     private const val DEFAULT_TIMEOUT_MS = 30_000
 
-    fun create(config: ServerConfig): FTPClient {
+    /**
+     * Membuat [FTPClient] / [FTPSClient] sesuai protokol pada [config].
+     *
+     * Untuk FTPES dan FTPS:
+     * - `isEndpointCheckingEnabled = true` hanya melindungi kanal kontrol (`sslNegotiation`).
+     * - Kanal data dilindungi oleh [HostBoundTrustManager] yang mengikat validasi sertifikat
+     *   pada hostname kontrol (`config.host.trim()`) di atas [baseTrustManager] (default: trust
+     *   manager platform).
+     */
+    fun create(
+        config: ServerConfig,
+        baseTrustManager: X509TrustManager? = null
+    ): FTPClient {
         val client: FTPClient = when (config.protocol) {
             ProtocolType.FTP -> FTPClient()
             ProtocolType.FTPES -> FTPSClient(false).apply {
-                trustManager = platformTrustManager()
+                trustManager = HostBoundTrustManager(
+                    delegate = baseTrustManager ?: platformTrustManager(),
+                    expectedHost = config.host.trim()
+                )
                 isEndpointCheckingEnabled = true
             }
             ProtocolType.FTPS -> FTPSClient(true).apply {
-                trustManager = platformTrustManager()
+                trustManager = HostBoundTrustManager(
+                    delegate = baseTrustManager ?: platformTrustManager(),
+                    expectedHost = config.host.trim()
+                )
                 isEndpointCheckingEnabled = true
             }
             else -> throw IllegalArgumentException("Protokol ${config.protocol} tidak didukung untuk FTP")
