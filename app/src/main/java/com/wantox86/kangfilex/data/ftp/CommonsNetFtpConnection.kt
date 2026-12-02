@@ -22,8 +22,25 @@ import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.nio.file.FileAlreadyExistsException
+import java.security.GeneralSecurityException
+import java.security.KeyStore
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLException
+import javax.net.ssl.TrustManagerFactory
+import javax.net.ssl.X509TrustManager
+
+/**
+ * Mengambil [X509TrustManager] default dari platform (trust store CA sistem)
+ * agar validasi rantai sertifikat server berjalan penuh, bukan hanya masa berlaku.
+ */
+internal fun platformTrustManager(): X509TrustManager {
+    val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+    tmf.init(null as KeyStore?)
+    return tmf.trustManagers
+        .filterIsInstance<X509TrustManager>()
+        .firstOrNull()
+        ?: throw GeneralSecurityException("Trust manager platform tidak tersedia")
+}
 
 object FtpClientFactory {
     private const val CONNECT_TIMEOUT_MS = 15_000
@@ -33,10 +50,12 @@ object FtpClientFactory {
         val client: FTPClient = when (config.protocol) {
             ProtocolType.FTP -> FTPClient()
             ProtocolType.FTPES -> FTPSClient(false).apply {
-                setEndpointCheckingEnabled(true)
+                trustManager = platformTrustManager()
+                isEndpointCheckingEnabled = true
             }
             ProtocolType.FTPS -> FTPSClient(true).apply {
-                setEndpointCheckingEnabled(true)
+                trustManager = platformTrustManager()
+                isEndpointCheckingEnabled = true
             }
             else -> throw IllegalArgumentException("Protokol ${config.protocol} tidak didukung untuk FTP")
         }
@@ -84,6 +103,12 @@ class CommonsNetFtpConnector : FtpConnector {
                 e.message ?: VfsConnectionException.defaultMessage(ConnectionErrorKind.CONFIG_INVALID),
                 e
             )
+        } catch (e: GeneralSecurityException) {
+            throw VfsConnectionException(
+                ConnectionErrorKind.TLS_ERROR,
+                VfsConnectionException.defaultMessage(ConnectionErrorKind.TLS_ERROR),
+                e
+            )
         }
         val port = if (config.port > 0) config.port else config.protocol.defaultPort
 
@@ -105,7 +130,19 @@ class CommonsNetFtpConnector : FtpConnector {
             // Urutan sesuai contoh commons-net: login dulu (kanal kontrol sudah TLS), lalu PBSZ/PROT untuk kanal data.
             if (client is FTPSClient) {
                 client.execPBSZ(0L)
+                if (!FTPReply.isPositiveCompletion(client.replyCode)) {
+                    throw VfsConnectionException(
+                        ConnectionErrorKind.TLS_ERROR,
+                        "Server tidak mendukung kanal data terenkripsi (PROT P)"
+                    )
+                }
                 client.execPROT("P")
+                if (!FTPReply.isPositiveCompletion(client.replyCode)) {
+                    throw VfsConnectionException(
+                        ConnectionErrorKind.TLS_ERROR,
+                        "Server tidak mendukung kanal data terenkripsi (PROT P)"
+                    )
+                }
             }
 
             client.setFileType(FTP.BINARY_FILE_TYPE)

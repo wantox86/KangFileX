@@ -373,6 +373,15 @@ fun ServerFormDialog(
                         }
                     )
 
+                    if (protocol == ProtocolType.FTP && !anonymous) {
+                        Text(
+                            text = "Password dikirim tanpa enkripsi (FTP biasa). Gunakan FTPES/FTPS bila server mendukung.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = KangColors.ErrorRed,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
                     if (!anonymous) {
                         OutlinedTextField(
                             value = username,
