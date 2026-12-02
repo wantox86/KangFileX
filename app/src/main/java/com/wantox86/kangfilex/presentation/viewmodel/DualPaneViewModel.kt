@@ -5,13 +5,17 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.wantox86.kangfilex.data.local.LocalVfsProvider
 import com.wantox86.kangfilex.data.local.StorageVolumeProvider
+import com.wantox86.kangfilex.data.repository.ServerRepository
 import com.wantox86.kangfilex.data.transfer.TransferOutcome
 import com.wantox86.kangfilex.data.transfer.TransferQueueManager
 import com.wantox86.kangfilex.data.transfer.TransferUiState
+import com.wantox86.kangfilex.domain.model.ServerConfig
 import com.wantox86.kangfilex.domain.transfer.ConflictDecision
 import com.wantox86.kangfilex.domain.transfer.TransferOperation
 import com.wantox86.kangfilex.domain.transfer.TransferRequest
 import com.wantox86.kangfilex.domain.vfs.VfsProvider
+import com.wantox86.kangfilex.domain.vfs.VfsProviderFactory
+import com.wantox86.kangfilex.domain.vfs.VfsProviderRegistry
 import com.wantox86.kangfilex.presentation.model.BreadcrumbSegment
 import com.wantox86.kangfilex.presentation.model.ClipboardOperation
 import com.wantox86.kangfilex.presentation.model.ClipboardState
@@ -21,9 +25,13 @@ import com.wantox86.kangfilex.presentation.model.MainUiState
 import com.wantox86.kangfilex.presentation.model.PaneId
 import com.wantox86.kangfilex.presentation.model.PaneUiState
 import com.wantox86.kangfilex.presentation.model.RootNetworkSection
+import com.wantox86.kangfilex.presentation.model.ServerConnectionStatus
+import com.wantox86.kangfilex.presentation.model.ServerUiItem
 import com.wantox86.kangfilex.presentation.model.TreeNodeUiState
+import com.wantox86.kangfilex.presentation.tree.ServerRootInfo
 import com.wantox86.kangfilex.presentation.tree.TreeStateManager
 import com.wantox86.kangfilex.util.Formatters
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -32,10 +40,10 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.io.File
 import java.util.UUID
 
 sealed interface UiEvent {
@@ -49,7 +57,10 @@ class DualPaneViewModel(
     private val transferQueueManager: TransferQueueManager = TransferQueueManager.getInstance(),
     private val startTransferService: () -> Unit = {},
     private val mainDispatcher: CoroutineDispatcher = Dispatchers.Main.immediate,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val providerRegistry: VfsProviderRegistry? = null,
+    private val serverRepository: ServerRepository? = null,
+    private val providerFactory: VfsProviderFactory? = null
 ) : ViewModel() {
 
     private val leftTree = TreeStateManager(vfsProvider.providerId)
@@ -63,12 +74,25 @@ class DualPaneViewModel(
     private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
 
+    private val connectingIds = MutableStateFlow<Set<String>>(emptySet())
+
     private var initializedAfterGrant = false
 
     init {
         viewModelScope.launch(mainDispatcher) {
             transferQueueManager.outcomes.collect { outcome ->
                 handleTransferOutcome(outcome)
+            }
+        }
+        if (serverRepository != null && providerRegistry != null) {
+            viewModelScope.launch(mainDispatcher) {
+                combine(
+                    serverRepository.observeServers(),
+                    providerRegistry.connectedServerIds,
+                    connectingIds
+                ) { _, _, _ -> Unit }.collect {
+                    rebuildServerState()
+                }
             }
         }
     }
@@ -105,8 +129,9 @@ class DualPaneViewModel(
         val tree = treeFor(paneId)
 
         if (!node.file.isDirectory) {
-            File(node.file.path).parent?.let { parent ->
-                tree.setFocusedTarget(parent)
+            val parent = parentPathOf(node.file.path)
+            if (parent.isNotEmpty()) {
+                tree.setFocusedTarget(parent, node.file.providerId)
                 syncPane(paneId)
             }
             val sizeText = Formatters.formatFileSize(node.file.size)
@@ -114,7 +139,7 @@ class DualPaneViewModel(
             return
         }
 
-        tree.setFocusedTarget(node.file.path)
+        tree.setFocusedTarget(node.file.path, node.file.providerId)
         if (tree.isExpanded(node.id)) {
             tree.collapse(node.id)
             syncPane(paneId)
@@ -123,7 +148,7 @@ class DualPaneViewModel(
             if (tree.hasLoadedChildren(node.id)) {
                 syncPane(paneId)
             } else {
-                loadChildren(paneId, node.id, node.file.path)
+                loadChildren(paneId, node.file.providerId, node.file.path)
             }
         }
     }
@@ -138,16 +163,17 @@ class DualPaneViewModel(
     fun onBreadcrumbClick(paneId: PaneId, segment: BreadcrumbSegment) {
         setActivePane(paneId)
         val tree = treeFor(paneId)
-        tree.setFocusedTarget(segment.path)
-        val nodeId = tree.nodeId(segment.path)
+        val targetProviderId = segment.providerId ?: vfsProvider.providerId
+        tree.setFocusedTarget(segment.path, targetProviderId)
+        val nodeId = tree.nodeId(targetProviderId, segment.path)
         if (!tree.isExpanded(nodeId)) {
             tree.setExpanded(nodeId, true)
             if (!tree.hasLoadedChildren(nodeId)) {
-                loadChildren(paneId, nodeId, segment.path)
+                loadChildren(paneId, targetProviderId, segment.path)
             }
         }
         syncPane(paneId)
-        val index = tree.findNodeIndexByPath(segment.path)
+        val index = tree.findNodeIndexByPath(segment.path, targetProviderId)
         if (index >= 0) {
             _events.tryEmit(UiEvent.ScrollToNode(paneId, index))
         }
@@ -158,7 +184,7 @@ class DualPaneViewModel(
         val newTarget = tree.navigateUp()
         syncPane(paneId)
         if (newTarget != null) {
-            val index = tree.findNodeIndexByPath(newTarget)
+            val index = tree.findNodeIndexByPath(newTarget, tree.getFocusedProviderId())
             if (index >= 0) {
                 _events.tryEmit(UiEvent.ScrollToNode(paneId, index))
             }
@@ -177,7 +203,7 @@ class DualPaneViewModel(
     }
 
     fun onRefresh(paneId: PaneId = _uiState.value.activePane) {
-        if (!_uiState.value.hasStoragePermission) {
+        if (!_uiState.value.hasStoragePermission && treeFor(paneId).getServerRoots().isEmpty()) {
             _events.tryEmit(UiEvent.ShowSnackbar("Izin akses penyimpanan belum diberikan"))
             return
         }
@@ -187,7 +213,10 @@ class DualPaneViewModel(
     }
 
     fun onRefreshBoth() {
-        if (!_uiState.value.hasStoragePermission) {
+        if (!_uiState.value.hasStoragePermission &&
+            leftTree.getServerRoots().isEmpty() &&
+            rightTree.getServerRoots().isEmpty()
+        ) {
             _events.tryEmit(UiEvent.ShowSnackbar("Izin akses penyimpanan belum diberikan"))
             return
         }
@@ -217,26 +246,28 @@ class DualPaneViewModel(
             _events.tryEmit(UiEvent.ShowSnackbar("Clipboard kosong"))
             return
         }
-        if (clipboard.sourceProviderId != vfsProvider.providerId) {
-            _events.tryEmit(UiEvent.ShowSnackbar("Provider berbeda belum didukung"))
-            return
-        }
-        val destDirPath = treeFor(_uiState.value.activePane).getFocusedPath()
+        val destTree = treeFor(_uiState.value.activePane)
+        val destDirPath = destTree.getFocusedPath()
         if (destDirPath.isNullOrBlank()) {
             _events.tryEmit(UiEvent.ShowSnackbar("Pilih folder tujuan dulu"))
             return
         }
+        val destProviderId = destTree.getFocusedProviderId()
         val operation = when (clipboard.operation) {
             ClipboardOperation.COPY -> TransferOperation.COPY
             ClipboardOperation.CUT -> TransferOperation.MOVE
         }
-        val request = TransferRequest(
-            jobId = UUID.randomUUID().toString(),
-            operation = operation,
-            sources = clipboard.items,
-            destDirPath = destDirPath
-        )
-        transferQueueManager.enqueue(request)
+        val groupedBySource = clipboard.items.groupBy { it.providerId }
+        for ((_, items) in groupedBySource) {
+            val request = TransferRequest(
+                jobId = UUID.randomUUID().toString(),
+                operation = operation,
+                sources = items,
+                destDirPath = destDirPath,
+                destProviderId = destProviderId
+            )
+            transferQueueManager.enqueue(request)
+        }
         if (clipboard.operation == ClipboardOperation.CUT) {
             _uiState.update { it.copy(clipboard = null) }
         }
@@ -261,13 +292,19 @@ class DualPaneViewModel(
     }
 
     fun onNewFolderClick() {
-        val focusedPath = treeFor(_uiState.value.activePane).getFocusedPath()
+        val tree = treeFor(_uiState.value.activePane)
+        val focusedPath = tree.getFocusedPath()
         if (focusedPath == null) {
             _events.tryEmit(UiEvent.ShowSnackbar("Pilih folder tujuan dulu"))
             return
         }
         _uiState.update {
-            it.copy(fileOpDialog = FileOpDialogState.NewFolder(parentPath = focusedPath))
+            it.copy(
+                fileOpDialog = FileOpDialogState.NewFolder(
+                    parentPath = focusedPath,
+                    providerId = tree.getFocusedProviderId()
+                )
+            )
         }
     }
 
@@ -279,11 +316,18 @@ class DualPaneViewModel(
             return
         }
 
+        val targetProviderId = dialog.providerId ?: vfsProvider.providerId
+        val provider = providerFor(targetProviderId)
+        if (provider == null) {
+            _uiState.update { it.copy(fileOpDialog = dialog.copy(error = "Server tidak terhubung")) }
+            return
+        }
+
         val trimmedName = name.trim()
         val targetPath = joinPath(dialog.parentPath, trimmedName)
 
         viewModelScope.launch(mainDispatcher) {
-            val alreadyExists = withContext(ioDispatcher) { vfsProvider.exists(targetPath) }
+            val alreadyExists = withContext(ioDispatcher) { provider.exists(targetPath) }
             if (alreadyExists) {
                 _uiState.update {
                     it.copy(fileOpDialog = dialog.copy(error = "Folder '$trimmedName' sudah ada"))
@@ -291,7 +335,7 @@ class DualPaneViewModel(
                 return@launch
             }
 
-            val result = withContext(ioDispatcher) { vfsProvider.createDirectory(targetPath) }
+            val result = withContext(ioDispatcher) { provider.createDirectory(targetPath) }
             result.fold(
                 onSuccess = {
                     _uiState.update { it.copy(fileOpDialog = null) }
@@ -331,6 +375,12 @@ class DualPaneViewModel(
             return
         }
 
+        val provider = providerFor(dialog.file.providerId)
+        if (provider == null) {
+            _uiState.update { it.copy(fileOpDialog = dialog.copy(error = "Server tidak terhubung")) }
+            return
+        }
+
         val parentPath = parentPathOf(dialog.file.path)
         val targetPath = joinPath(parentPath, trimmedName)
         val activePane = _uiState.value.activePane
@@ -338,7 +388,7 @@ class DualPaneViewModel(
 
         viewModelScope.launch(mainDispatcher) {
             if (!isCaseOnlyRename) {
-                val alreadyExists = withContext(ioDispatcher) { vfsProvider.exists(targetPath) }
+                val alreadyExists = withContext(ioDispatcher) { provider.exists(targetPath) }
                 if (alreadyExists) {
                     _uiState.update {
                         it.copy(fileOpDialog = dialog.copy(error = "'$trimmedName' sudah ada"))
@@ -348,7 +398,7 @@ class DualPaneViewModel(
             }
 
             val result = withContext(ioDispatcher) {
-                vfsProvider.rename(dialog.file.path, targetPath)
+                provider.rename(dialog.file.path, targetPath)
             }
             result.fold(
                 onSuccess = {
@@ -389,8 +439,13 @@ class DualPaneViewModel(
             var deletedCount = 0
             var failedCount = 0
             for (item in dialog.items) {
+                val provider = providerFor(item.providerId)
+                if (provider == null) {
+                    failedCount++
+                    continue
+                }
                 val result = withContext(ioDispatcher) {
-                    vfsProvider.delete(item.path, recursive = item.isDirectory)
+                    provider.delete(item.path, recursive = item.isDirectory)
                 }
                 if (result.isSuccess) {
                     deletedCount++
@@ -424,7 +479,7 @@ class DualPaneViewModel(
             it.copy(
                 clipboard = ClipboardState(
                     items = selectedFiles,
-                    sourceProviderId = vfsProvider.providerId,
+                    sourceProviderId = selectedFiles.first().providerId,
                     operation = ClipboardOperation.COPY
                 )
             )
@@ -442,25 +497,178 @@ class DualPaneViewModel(
         )
     }
 
+    fun onServerClick(serverId: String) {
+        val registry = providerRegistry ?: return
+        if (serverRepository == null) return
+        if (registry.isServerConnected(serverId)) {
+            focusServerRoot(_uiState.value.activePane, serverId)
+        } else {
+            onServerConnect(serverId)
+        }
+    }
+
+    fun onServerConnect(serverId: String) {
+        val repo = serverRepository ?: return
+        val registry = providerRegistry ?: return
+        if (serverId in connectingIds.value) return
+
+        connectingIds.update { it + serverId }
+        viewModelScope.launch(mainDispatcher) {
+            try {
+                val config = withContext(ioDispatcher) { repo.getServer(serverId) }
+                if (config == null) {
+                    _events.tryEmit(UiEvent.ShowSnackbar("Server tidak ditemukan"))
+                    return@launch
+                }
+                val secret = if (config.anonymous) {
+                    null
+                } else {
+                    withContext(ioDispatcher) { repo.getPassword(serverId) }
+                }
+                val factory = providerFactory
+                val result = if (factory == null) {
+                    Result.failure(IllegalStateException("Factory provider tidak tersedia"))
+                } else {
+                    withContext(ioDispatcher) {
+                        registry.connectServer(config, secret, factory)
+                    }
+                }
+                result.fold(
+                    onSuccess = {
+                        connectingIds.update { it - serverId }
+                        rebuildServerState()
+                        focusServerRoot(_uiState.value.activePane, serverId)
+                        _events.tryEmit(UiEvent.ShowSnackbar("Terhubung ke ${config.label}"))
+                    },
+                    onFailure = { error ->
+                        val rawMessage = error.message?.takeIf { it.isNotBlank() } ?: "Gagal terhubung"
+                        val safeMessage = if (!secret.isNullOrEmpty() && rawMessage.contains(secret)) {
+                            rawMessage.replace(secret, "***")
+                        } else {
+                            rawMessage
+                        }
+                        _events.tryEmit(UiEvent.ShowSnackbar(safeMessage))
+                    }
+                )
+            } finally {
+                connectingIds.update { it - serverId }
+            }
+        }
+    }
+
+    fun onServerDisconnect(serverId: String) {
+        val repo = serverRepository ?: return
+        val registry = providerRegistry ?: return
+        viewModelScope.launch(mainDispatcher) {
+            val label = withContext(ioDispatcher) { repo.getServer(serverId)?.label }
+                ?: _uiState.value.servers.firstOrNull { it.config.id == serverId }?.config?.label
+                ?: serverId
+            withContext(ioDispatcher) { registry.disconnectServer(serverId) }
+            rebuildServerState()
+            _events.tryEmit(UiEvent.ShowSnackbar("Terputus dari $label"))
+        }
+    }
+
+    fun saveServer(config: ServerConfig, password: String?, onSaved: () -> Unit = {}) {
+        val repo = serverRepository ?: return
+        val registry = providerRegistry ?: return
+        viewModelScope.launch(mainDispatcher) {
+            try {
+                if (registry.isServerConnected(config.id)) {
+                    withContext(ioDispatcher) { registry.disconnectServer(config.id) }
+                }
+                withContext(ioDispatcher) { repo.save(config, password) }
+                rebuildServerState()
+                _events.tryEmit(UiEvent.ShowSnackbar("Server '${config.label}' disimpan"))
+                onSaved()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                _events.tryEmit(UiEvent.ShowSnackbar("Gagal menyimpan server"))
+            }
+        }
+    }
+
+    fun deleteServer(serverId: String) {
+        val repo = serverRepository ?: return
+        val registry = providerRegistry ?: return
+        viewModelScope.launch(mainDispatcher) {
+            val label = withContext(ioDispatcher) { repo.getServer(serverId)?.label }
+                ?: _uiState.value.servers.firstOrNull { it.config.id == serverId }?.config?.label
+            if (registry.isServerConnected(serverId)) {
+                withContext(ioDispatcher) { registry.disconnectServer(serverId) }
+            }
+            withContext(ioDispatcher) { repo.delete(serverId) }
+            rebuildServerState()
+            val message = if (label != null) "Server '$label' dihapus" else "Server dihapus"
+            _events.tryEmit(UiEvent.ShowSnackbar(message))
+        }
+    }
+
+    private fun providerFor(providerId: String): VfsProvider? =
+        if (providerId == vfsProvider.providerId) {
+            vfsProvider
+        } else {
+            providerRegistry?.findProvider(providerId)
+        }
+
+    private suspend fun rebuildServerState() {
+        val repo = serverRepository ?: return
+        val registry = providerRegistry ?: return
+        val configs = withContext(ioDispatcher) { repo.getServers() }
+        val connecting = connectingIds.value
+        val items = configs.map { config ->
+            val status = when {
+                config.id in connecting -> ServerConnectionStatus.CONNECTING
+                registry.isServerConnected(config.id) -> ServerConnectionStatus.CONNECTED
+                else -> ServerConnectionStatus.DISCONNECTED
+            }
+            ServerUiItem(config = config, status = status)
+        }
+        val connectedRoots = configs
+            .filter { registry.isServerConnected(it.id) }
+            .map(::ServerRootInfo)
+        _uiState.update { it.copy(servers = items) }
+        leftTree.setServerRoots(connectedRoots)
+        rightTree.setServerRoots(connectedRoots)
+        syncBothPanes()
+    }
+
+    private fun focusServerRoot(paneId: PaneId, serverId: String) {
+        val tree = treeFor(paneId)
+        val info = tree.getServerRoots().firstOrNull { it.providerId == serverId } ?: return
+        tree.setFocusedTarget(info.rootPath, serverId)
+        val rootNodeId = tree.nodeId(serverId, info.rootPath)
+        tree.setExpanded(rootNodeId, true)
+        if (!tree.hasLoadedChildren(rootNodeId)) {
+            loadChildren(paneId, serverId, info.rootPath)
+        }
+        syncPane(paneId)
+        val index = tree.findNodeIndexByPath(info.rootPath, serverId)
+        if (index >= 0) {
+            _events.tryEmit(UiEvent.ScrollToNode(paneId, index))
+        }
+    }
+
     private fun loadInitialStorage() {
         viewModelScope.launch(mainDispatcher) {
-            vfsProvider.connect()
+            withContext(ioDispatcher) { vfsProvider.connect() }
             val volumes = withContext(ioDispatcher) { storageVolumeProvider.getVolumes() }
             leftTree.setVolumes(volumes)
             rightTree.setVolumes(volumes)
 
             val primaryRoot = volumes.firstOrNull()?.rootPath
             if (primaryRoot != null) {
-                val leftRootId = leftTree.nodeId(primaryRoot)
-                val rightRootId = rightTree.nodeId(primaryRoot)
-                leftTree.setFocusedTarget(primaryRoot)
-                rightTree.setFocusedTarget(primaryRoot)
+                val leftRootId = leftTree.nodeId(vfsProvider.providerId, primaryRoot)
+                val rightRootId = rightTree.nodeId(vfsProvider.providerId, primaryRoot)
+                leftTree.setFocusedTarget(primaryRoot, vfsProvider.providerId)
+                rightTree.setFocusedTarget(primaryRoot, vfsProvider.providerId)
                 leftTree.setExpanded(leftRootId, true)
                 rightTree.setExpanded(rightRootId, true)
                 syncBothPanes()
 
-                loadChildrenInternal(PaneId.LEFT, leftRootId, primaryRoot)
-                loadChildrenInternal(PaneId.RIGHT, rightRootId, primaryRoot)
+                loadChildrenInternal(PaneId.LEFT, vfsProvider.providerId, primaryRoot)
+                loadChildrenInternal(PaneId.RIGHT, vfsProvider.providerId, primaryRoot)
             } else {
                 syncBothPanes()
             }
@@ -474,18 +682,24 @@ class DualPaneViewModel(
             _events.tryEmit(UiEvent.ShowSnackbar("Pilih item dulu"))
             return
         }
-        val destDirPath = treeFor(activePane.opposite()).getFocusedPath()
+        val destTree = treeFor(activePane.opposite())
+        val destDirPath = destTree.getFocusedPath()
         if (destDirPath.isNullOrBlank()) {
             _events.tryEmit(UiEvent.ShowSnackbar("Pilih folder tujuan di pane sebelah"))
             return
         }
-        val request = TransferRequest(
-            jobId = UUID.randomUUID().toString(),
-            operation = operation,
-            sources = selectedFiles,
-            destDirPath = destDirPath
-        )
-        transferQueueManager.enqueue(request)
+        val destProviderId = destTree.getFocusedProviderId()
+        val groupedBySource = selectedFiles.groupBy { it.providerId }
+        for ((_, items) in groupedBySource) {
+            val request = TransferRequest(
+                jobId = UUID.randomUUID().toString(),
+                operation = operation,
+                sources = items,
+                destDirPath = destDirPath,
+                destProviderId = destProviderId
+            )
+            transferQueueManager.enqueue(request)
+        }
         treeFor(activePane).clearSelection()
         syncPane(activePane)
         startTransferService()
@@ -495,7 +709,10 @@ class DualPaneViewModel(
     private suspend fun handleTransferOutcome(outcome: TransferOutcome) {
         leftTree.clearSelection()
         rightTree.clearSelection()
-        if (_uiState.value.hasStoragePermission) {
+        if (_uiState.value.hasStoragePermission ||
+            leftTree.getServerRoots().isNotEmpty() ||
+            rightTree.getServerRoots().isNotEmpty()
+        ) {
             refreshBothPanesInternal()
         } else {
             syncBothPanes()
@@ -542,30 +759,45 @@ class DualPaneViewModel(
 
     private suspend fun refreshPaneInternal(paneId: PaneId) {
         val tree = treeFor(paneId)
+        val hasPermission = _uiState.value.hasStoragePermission
         val volumes = withContext(ioDispatcher) { storageVolumeProvider.getVolumes() }
         tree.setVolumes(volumes)
         tree.invalidateCollapsedChildren()
         updatePane(paneId) { it.copy(isLoading = true, errorMessage = null) }
 
-        val expandedPaths = tree.getExpandedPaths()
-        if (expandedPaths.isEmpty()) {
-            val rootPath = volumes.firstOrNull()?.rootPath
-            if (rootPath != null) {
-                val rootId = tree.nodeId(rootPath)
-                tree.setExpanded(rootId, true)
-                loadChildrenInternal(paneId, rootId, rootPath)
+        val expandedNodes = tree.getExpandedNodes()
+        if (expandedNodes.isEmpty()) {
+            if (hasPermission) {
+                val rootPath = volumes.firstOrNull()?.rootPath
+                if (rootPath != null) {
+                    val rootId = tree.nodeId(vfsProvider.providerId, rootPath)
+                    tree.setExpanded(rootId, true)
+                    loadChildrenInternal(paneId, vfsProvider.providerId, rootPath)
+                }
             }
         } else {
-            for (path in expandedPaths) {
-                loadChildrenInternal(paneId, tree.nodeId(path), path)
+            for ((nodeProviderId, path) in expandedNodes) {
+                if (nodeProviderId == vfsProvider.providerId && !hasPermission) {
+                    continue
+                }
+                if (providerFor(nodeProviderId) == null) {
+                    tree.collapse(tree.nodeId(nodeProviderId, path))
+                    continue
+                }
+                loadChildrenInternal(paneId, nodeProviderId, path)
             }
         }
 
         val focusedPath = tree.getFocusedPath()
+        val focusedProviderId = tree.getFocusedProviderId()
         if (focusedPath != null) {
-            val focusedId = tree.nodeId(focusedPath)
+            val focusedId = tree.nodeId(focusedProviderId, focusedPath)
             if (!tree.isExpanded(focusedId) && tree.hasLoadedChildren(focusedId)) {
-                loadChildrenInternal(paneId, focusedId, focusedPath)
+                if (providerFor(focusedProviderId) != null &&
+                    (focusedProviderId != vfsProvider.providerId || hasPermission)
+                ) {
+                    loadChildrenInternal(paneId, focusedProviderId, focusedPath)
+                }
             }
         }
 
@@ -573,18 +805,30 @@ class DualPaneViewModel(
         syncPane(paneId)
     }
 
-    private fun loadChildren(paneId: PaneId, nodeId: String, path: String) {
+    private fun loadChildren(paneId: PaneId, providerId: String, path: String) {
         viewModelScope.launch(mainDispatcher) {
-            loadChildrenInternal(paneId, nodeId, path)
+            loadChildrenInternal(paneId, providerId, path)
         }
     }
 
-    private suspend fun loadChildrenInternal(paneId: PaneId, nodeId: String, path: String) {
+    private suspend fun loadChildrenInternal(paneId: PaneId, providerId: String, path: String) {
         val tree = treeFor(paneId)
+        val nodeId = tree.nodeId(providerId, path)
+        val provider = providerFor(providerId)
+        if (provider == null) {
+            tree.setLoading(nodeId, false)
+            tree.collapse(nodeId)
+            val message = "Server tidak terhubung"
+            updatePane(paneId) { it.copy(errorMessage = message) }
+            syncPane(paneId)
+            _events.tryEmit(UiEvent.ShowSnackbar(message))
+            return
+        }
+
         tree.setLoading(nodeId, true)
         syncPane(paneId)
 
-        val result = vfsProvider.listFiles(path)
+        val result = withContext(ioDispatcher) { provider.listFiles(path) }
         result.fold(
             onSuccess = { files ->
                 tree.setChildren(nodeId, files)
@@ -615,7 +859,9 @@ class DualPaneViewModel(
     private fun syncPane(paneId: PaneId) {
         val tree = treeFor(paneId)
         val focusedPath = tree.getFocusedPath()
-        val activeVolume = tree.findVolumeForPath(focusedPath)
+        val focusedProviderId = tree.getFocusedProviderId()
+        val focusedDisplayUri = tree.getFocusedDisplayUri()
+        val activeVolume = tree.activeVolumeForFocus()
         val flattened = tree.flatten()
         val breadcrumbs = tree.buildBreadcrumbs()
         val selected = tree.getSelectedIds()
@@ -628,6 +874,8 @@ class DualPaneViewModel(
                 storageVolumes = tree.getVolumes(),
                 activeVolume = activeVolume,
                 focusedPath = focusedPath,
+                focusedProviderId = focusedProviderId,
+                focusedDisplayUri = focusedDisplayUri,
                 breadcrumbs = breadcrumbs,
                 nodes = flattened,
                 selectedIds = selected,
@@ -651,7 +899,10 @@ class DualPaneViewModel(
         private val storageVolumeProvider: StorageVolumeProvider,
         private val vfsProvider: VfsProvider = LocalVfsProvider(),
         private val transferQueueManager: TransferQueueManager = TransferQueueManager.getInstance(),
-        private val startTransferService: () -> Unit = {}
+        private val startTransferService: () -> Unit = {},
+        private val providerRegistry: VfsProviderRegistry? = null,
+        private val serverRepository: ServerRepository? = null,
+        private val providerFactory: VfsProviderFactory? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -659,7 +910,10 @@ class DualPaneViewModel(
                 vfsProvider = vfsProvider,
                 storageVolumeProvider = storageVolumeProvider,
                 transferQueueManager = transferQueueManager,
-                startTransferService = startTransferService
+                startTransferService = startTransferService,
+                providerRegistry = providerRegistry,
+                serverRepository = serverRepository,
+                providerFactory = providerFactory
             ) as T
         }
     }

@@ -21,8 +21,10 @@ import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.wantox86.kangfilex.data.local.LocalVfsProvider
 import com.wantox86.kangfilex.data.local.StorageVolumeDetector
 import com.wantox86.kangfilex.data.transfer.TransferQueueManager
+import com.wantox86.kangfilex.di.AppContainer
 import com.wantox86.kangfilex.presentation.ui.DualPaneScreen
 import com.wantox86.kangfilex.presentation.ui.theme.KangFileXTheme
 import com.wantox86.kangfilex.presentation.viewmodel.DualPaneViewModel
@@ -31,10 +33,15 @@ import com.wantox86.kangfilex.service.TransferForegroundService
 class MainActivity : ComponentActivity() {
 
     private val viewModel: DualPaneViewModel by viewModels {
+        val container = AppContainer.requireInstance()
         DualPaneViewModel.Factory(
             storageVolumeProvider = StorageVolumeDetector(applicationContext),
+            vfsProvider = container.providerRegistry.getProvider(LocalVfsProvider.DEFAULT_PROVIDER_ID),
             transferQueueManager = TransferQueueManager.getInstance(),
-            startTransferService = { ensureNotificationPermissionAndStartService() }
+            startTransferService = { ensureNotificationPermissionAndStartService() },
+            providerRegistry = container.providerRegistry,
+            serverRepository = container.serverRepository,
+            providerFactory = container.providerFactory
         )
     }
 

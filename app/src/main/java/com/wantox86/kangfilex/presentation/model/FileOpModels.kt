@@ -16,7 +16,8 @@ data class ClipboardState(
 sealed interface FileOpDialogState {
     data class NewFolder(
         val parentPath: String,
-        val error: String? = null
+        val error: String? = null,
+        val providerId: String? = null
     ) : FileOpDialogState
 
     data class Rename(
