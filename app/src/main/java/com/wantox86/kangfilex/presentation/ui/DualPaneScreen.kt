@@ -40,6 +40,8 @@ import com.wantox86.kangfilex.presentation.ui.components.CenterActionBar
 import com.wantox86.kangfilex.presentation.ui.components.FileOpDialogHost
 import com.wantox86.kangfilex.presentation.ui.components.FilePane
 import com.wantox86.kangfilex.presentation.ui.components.KangTopBar
+import com.wantox86.kangfilex.presentation.ui.components.ServerFormDialog
+import com.wantox86.kangfilex.presentation.ui.components.ServerPaneActions
 import com.wantox86.kangfilex.presentation.ui.components.TransferDialogsHost
 import com.wantox86.kangfilex.presentation.ui.theme.KangColors
 import com.wantox86.kangfilex.presentation.viewmodel.DualPaneViewModel
@@ -57,6 +59,16 @@ fun DualPaneScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val leftListState = rememberLazyListState()
     val rightListState = rememberLazyListState()
+    val serverActions = remember(viewModel) {
+        ServerPaneActions(
+            onAddServer = viewModel::onAddServerClick,
+            onServerClick = viewModel::onServerClick,
+            onConnect = viewModel::onServerConnect,
+            onDisconnect = viewModel::onServerDisconnect,
+            onEdit = viewModel::onEditServerClick,
+            onDelete = viewModel::deleteServer
+        )
+    }
 
     LaunchedEffect(viewModel) {
         viewModel.events.collect { event ->
@@ -127,6 +139,7 @@ fun DualPaneScreen(
                         leftListState = leftListState,
                         rightListState = rightListState,
                         viewModel = viewModel,
+                        serverActions = serverActions,
                         onRequestStoragePermission = onRequestStoragePermission
                     )
                 } else {
@@ -137,6 +150,7 @@ fun DualPaneScreen(
                         leftListState = leftListState,
                         rightListState = rightListState,
                         viewModel = viewModel,
+                        serverActions = serverActions,
                         onRequestStoragePermission = onRequestStoragePermission
                     )
                 }
@@ -158,6 +172,15 @@ fun DualPaneScreen(
         onDeleteConfirm = { viewModel.onDeleteConfirm() },
         onDismiss = { viewModel.onFileOpDialogDismiss() }
     )
+
+    uiState.serverForm?.let { formState ->
+        ServerFormDialog(
+            state = formState,
+            onDismiss = viewModel::onServerFormDismiss,
+            onSave = { config, password -> viewModel.saveServer(config, password) },
+            onTest = { config, password -> viewModel.testServerConnection(config, password) }
+        )
+    }
 }
 
 @Composable
@@ -166,6 +189,7 @@ private fun LandscapeDualPaneContent(
     leftListState: androidx.compose.foundation.lazy.LazyListState,
     rightListState: androidx.compose.foundation.lazy.LazyListState,
     viewModel: DualPaneViewModel,
+    serverActions: ServerPaneActions,
     onRequestStoragePermission: () -> Unit
 ) {
     Row(modifier = Modifier.fillMaxSize()) {
@@ -179,7 +203,8 @@ private fun LandscapeDualPaneContent(
             onBreadcrumbClick = { viewModel.onBreadcrumbClick(PaneId.LEFT, it) },
             onNodeClick = { viewModel.onNodeClick(PaneId.LEFT, it) },
             onNodeCheckboxToggle = { viewModel.onNodeCheckboxToggle(PaneId.LEFT, it) },
-            onNetworkSectionClick = { viewModel.onNetworkSectionClick(it) },
+            servers = uiState.servers,
+            serverActions = serverActions,
             modifier = Modifier.weight(0.42f)
         )
 
@@ -216,7 +241,8 @@ private fun LandscapeDualPaneContent(
             onBreadcrumbClick = { viewModel.onBreadcrumbClick(PaneId.RIGHT, it) },
             onNodeClick = { viewModel.onNodeClick(PaneId.RIGHT, it) },
             onNodeCheckboxToggle = { viewModel.onNodeCheckboxToggle(PaneId.RIGHT, it) },
-            onNetworkSectionClick = { viewModel.onNetworkSectionClick(it) },
+            servers = uiState.servers,
+            serverActions = serverActions,
             modifier = Modifier.weight(0.42f)
         )
     }
@@ -230,6 +256,7 @@ private fun PortraitSwipeDualPaneContent(
     leftListState: androidx.compose.foundation.lazy.LazyListState,
     rightListState: androidx.compose.foundation.lazy.LazyListState,
     viewModel: DualPaneViewModel,
+    serverActions: ServerPaneActions,
     onRequestStoragePermission: () -> Unit
 ) {
     val density = LocalDensity.current
@@ -278,7 +305,8 @@ private fun PortraitSwipeDualPaneContent(
                 onBreadcrumbClick = { viewModel.onBreadcrumbClick(PaneId.LEFT, it) },
                 onNodeClick = { viewModel.onNodeClick(PaneId.LEFT, it) },
                 onNodeCheckboxToggle = { viewModel.onNodeCheckboxToggle(PaneId.LEFT, it) },
-                onNetworkSectionClick = { viewModel.onNetworkSectionClick(it) }
+                servers = uiState.servers,
+                serverActions = serverActions
             )
 
             CenterActionBar(
@@ -308,7 +336,8 @@ private fun PortraitSwipeDualPaneContent(
                 onBreadcrumbClick = { viewModel.onBreadcrumbClick(PaneId.RIGHT, it) },
                 onNodeClick = { viewModel.onNodeClick(PaneId.RIGHT, it) },
                 onNodeCheckboxToggle = { viewModel.onNodeCheckboxToggle(PaneId.RIGHT, it) },
-                onNetworkSectionClick = { viewModel.onNetworkSectionClick(it) }
+                servers = uiState.servers,
+                serverActions = serverActions
             )
         },
         modifier = Modifier
