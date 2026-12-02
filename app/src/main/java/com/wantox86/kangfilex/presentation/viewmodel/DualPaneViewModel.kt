@@ -625,13 +625,48 @@ class DualPaneViewModel(
         val repo = serverRepository ?: return
         val registry = providerRegistry ?: return
         viewModelScope.launch(mainDispatcher) {
-            val label = withContext(ioDispatcher) { repo.getServer(serverId)?.label }
-                ?: _uiState.value.servers.firstOrNull { it.config.id == serverId }?.config?.label
-                ?: serverId
-            withContext(ioDispatcher) { registry.disconnectServer(serverId) }
-            rebuildServerState()
-            _events.tryEmit(UiEvent.ShowSnackbar("Terputus dari $label"))
+            try {
+                val label = withContext(ioDispatcher) { repo.getServer(serverId)?.label }
+                    ?: _uiState.value.servers.firstOrNull { it.config.id == serverId }?.config?.label
+                    ?: serverId
+                withContext(ioDispatcher) { registry.disconnectServer(serverId) }
+                rebuildServerState()
+                _events.tryEmit(UiEvent.ShowSnackbar("Terputus dari $label"))
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Pesan generik: jangan bocorkan detail exception (bisa memuat host/secret).
+                try {
+                    syncServerStatusFromRegistry()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    // Biarkan state terakhir; snackbar tetap ditampilkan.
+                }
+                _events.tryEmit(UiEvent.ShowSnackbar("Gagal memutus koneksi server"))
+            }
         }
+    }
+
+    /** Selaraskan status `connected` + root server dengan registry tanpa menyentuh DB (jalur gagal). */
+    private fun syncServerStatusFromRegistry() {
+        val registry = providerRegistry ?: return
+        val connecting = connectingIds.value
+        val items = _uiState.value.servers.map { item ->
+            val status = when {
+                item.config.id in connecting -> ServerConnectionStatus.CONNECTING
+                registry.isServerConnected(item.config.id) -> ServerConnectionStatus.CONNECTED
+                else -> ServerConnectionStatus.DISCONNECTED
+            }
+            item.copy(status = status)
+        }
+        val connectedRoots = items
+            .filter { registry.isServerConnected(it.config.id) }
+            .map { ServerRootInfo(it.config) }
+        _uiState.update { it.copy(servers = items) }
+        leftTree.setServerRoots(connectedRoots)
+        rightTree.setServerRoots(connectedRoots)
+        syncBothPanes()
     }
 
     fun saveServer(config: ServerConfig, password: String?, onSaved: () -> Unit = {}) {

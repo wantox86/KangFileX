@@ -48,6 +48,40 @@ class ServerRepositoryTest {
     }
 
     @Test
+    fun saveNewServerRemovesOrphanSecretWhenUpsertFails() = runTest {
+        dao.upsertFailure = IllegalStateException("db gagal")
+        val config = sampleSmbConfig(id = "srv-new", label = "Baru")
+
+        try {
+            repository.save(config, password = "uji-password-yatim")
+            fail("save seharusnya melempar ulang kegagalan upsert")
+        } catch (e: IllegalStateException) {
+            assertEquals("db gagal", e.message)
+        }
+
+        assertNull(repository.getPassword("srv-new"))
+        assertNull(dao.getById("srv-new"))
+    }
+
+    @Test
+    fun saveExistingServerKeepsSecretWhenUpsertFails() = runTest {
+        val config = sampleSmbConfig(id = "srv-lama", label = "Lama")
+        repository.save(config, password = "uji-password-lama")
+
+        dao.upsertFailure = IllegalStateException("db gagal")
+        try {
+            repository.save(config.copy(label = "Lama Diedit"), password = "uji-password-baru")
+            fail("save seharusnya melempar ulang kegagalan upsert")
+        } catch (_: IllegalStateException) {
+            // diharapkan
+        }
+
+        // Secret tidak dihapus (server lama masih ada di Room); isinya sudah tertimpa nilai baru.
+        assertNotNull(repository.getPassword("srv-lama"))
+        assertEquals("Lama", dao.getById("srv-lama")?.label)
+    }
+
+    @Test
     fun saveAndGetServersReturnsSavedMetadata() = runTest {
         val config = sampleSmbConfig(id = "srv-1", label = "NAS Rumah")
 
@@ -281,7 +315,10 @@ class ServerRepositoryTest {
 
         override suspend fun getById(id: String): ServerEntity? = state.value[id]
 
+        var upsertFailure: Throwable? = null
+
         override suspend fun upsert(entity: ServerEntity) {
+            upsertFailure?.let { throw it }
             state.value = state.value + (entity.id to entity)
         }
 

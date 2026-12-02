@@ -144,9 +144,14 @@ class DualPaneViewModelServerTest {
 
         override fun observeAll(): Flow<List<ServerEntity>> = flow
 
+        var getByIdFailure: Throwable? = null
+
         override suspend fun getAll(): List<ServerEntity> = sortedSnapshot()
 
-        override suspend fun getById(id: String): ServerEntity? = rows[id]
+        override suspend fun getById(id: String): ServerEntity? {
+            getByIdFailure?.let { throw it }
+            return rows[id]
+        }
 
         override suspend fun upsert(entity: ServerEntity) {
             rows[entity.id] = entity
@@ -185,6 +190,7 @@ class DualPaneViewModelServerTest {
         val serverProviders: MutableMap<String, FakeVfsProvider>,
         val registry: VfsProviderRegistry,
         val repository: ServerRepository,
+        val dao: FakeServerDao,
         val vault: FakeCredentialVault,
         val transferQueueManager: TransferQueueManager,
         val serviceStartCount: () -> Int
@@ -252,10 +258,46 @@ class DualPaneViewModelServerTest {
             serverProviders = serverProviders,
             registry = registry,
             repository = repository,
+            dao = dao,
             vault = vault,
             transferQueueManager = queueManager,
             serviceStartCount = { startCount }
         )
+    }
+
+    @Test
+    fun disconnectFailureShowsSafeSnackbarAndKeepsStateConsistent() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val env = createEnv(dispatcher)
+        val vm = env.viewModel
+
+        vm.onPermissionChanged(true)
+        advanceUntilIdle()
+        vm.saveServer(smbConfig, "secret-test-value")
+        advanceUntilIdle()
+        vm.onServerConnect(smbConfig.id)
+        advanceUntilIdle()
+        assertEquals(ServerConnectionStatus.CONNECTED, vm.uiState.value.servers.first().status)
+
+        val events = mutableListOf<UiEvent>()
+        val eventJob = backgroundScope.launch(kotlinx.coroutines.test.UnconfinedTestDispatcher(testScheduler)) {
+            vm.events.collect { events.add(it) }
+        }
+        advanceUntilIdle()
+
+        env.dao.getByIdFailure = IllegalStateException("gagal baca db host=192.168.1.5 secret-test-value")
+        vm.onServerDisconnect(smbConfig.id)
+        advanceUntilIdle()
+        eventJob.cancel()
+
+        // Exception terjadi sebelum disconnect: registry & UI harus sama-sama masih CONNECTED (konsisten).
+        assertEquals(
+            env.registry.isServerConnected(smbConfig.id),
+            vm.uiState.value.servers.first().status == ServerConnectionStatus.CONNECTED
+        )
+        val messages = events.filterIsInstance<UiEvent.ShowSnackbar>().map { it.message }
+        assertTrue(messages.any { it.contains("Gagal memutus koneksi") })
+        assertTrue(messages.none { it.contains("secret-test-value") || it.contains("192.168.1.5") })
     }
 
     @Test

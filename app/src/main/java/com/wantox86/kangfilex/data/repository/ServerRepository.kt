@@ -44,6 +44,7 @@ class ServerRepository(
             createdAt = resolvedCreatedAt,
             updatedAt = now
         )
+        val secretWritten = !finalConfig.anonymous && password != null
         if (finalConfig.anonymous) {
             try {
                 vault.deleteSecret(finalConfig.id)
@@ -53,7 +54,20 @@ class ServerRepository(
         } else if (password != null) {
             vault.putSecret(finalConfig.id, password)
         }
-        dao.upsert(finalConfig.toEntity())
+        try {
+            dao.upsert(finalConfig.toEntity())
+        } catch (t: Throwable) {
+            // Server BARU: secret yang barusan ditulis jadi yatim bila baris Room gagal. Edit server
+            // lama: secret lama sudah tertimpa, tapi jangan dihapus (server masih ada di Room).
+            if (existing == null && secretWritten) {
+                try {
+                    vault.deleteSecret(finalConfig.id)
+                } catch (cleanup: Throwable) {
+                    t.addSuppressed(cleanup) // best-effort; error asli tetap dilempar
+                }
+            }
+            throw t
+        }
         return finalConfig
     }
 
