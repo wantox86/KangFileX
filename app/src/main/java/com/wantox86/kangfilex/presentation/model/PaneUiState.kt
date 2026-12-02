@@ -29,7 +29,8 @@ data class MainUiState(
     val hasStoragePermission: Boolean = false,
     val clipboard: ClipboardState? = null,
     val fileOpDialog: FileOpDialogState? = null,
-    val servers: List<ServerUiItem> = emptyList()
+    val servers: List<ServerUiItem> = emptyList(),
+    val serverForm: ServerFormState? = null
 ) {
     val hasClipboardItems: Boolean get() = clipboard?.items?.isNotEmpty() == true
 

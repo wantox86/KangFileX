@@ -13,6 +13,9 @@ import com.wantox86.kangfilex.domain.model.ServerConfig
 import com.wantox86.kangfilex.domain.transfer.ConflictDecision
 import com.wantox86.kangfilex.domain.transfer.TransferOperation
 import com.wantox86.kangfilex.domain.transfer.TransferRequest
+import com.wantox86.kangfilex.domain.vfs.ConnectionErrorKind
+import com.wantox86.kangfilex.domain.vfs.ServerConnectionTester
+import com.wantox86.kangfilex.domain.vfs.ServerTestResult
 import com.wantox86.kangfilex.domain.vfs.VfsProvider
 import com.wantox86.kangfilex.domain.vfs.VfsProviderFactory
 import com.wantox86.kangfilex.domain.vfs.VfsProviderRegistry
@@ -26,6 +29,7 @@ import com.wantox86.kangfilex.presentation.model.PaneId
 import com.wantox86.kangfilex.presentation.model.PaneUiState
 import com.wantox86.kangfilex.presentation.model.RootNetworkSection
 import com.wantox86.kangfilex.presentation.model.ServerConnectionStatus
+import com.wantox86.kangfilex.presentation.model.ServerFormState
 import com.wantox86.kangfilex.presentation.model.ServerUiItem
 import com.wantox86.kangfilex.presentation.model.TreeNodeUiState
 import com.wantox86.kangfilex.presentation.tree.ServerRootInfo
@@ -497,6 +501,44 @@ class DualPaneViewModel(
         )
     }
 
+    fun onAddServerClick(section: RootNetworkSection) {
+        if (section == RootNetworkSection.SFTP) {
+            _events.tryEmit(UiEvent.ShowSnackbar("SSH / SFTP akan diaktifkan di Phase 4"))
+            return
+        }
+        _uiState.update { it.copy(serverForm = ServerFormState(section)) }
+    }
+
+    fun onEditServerClick(serverId: String) {
+        val config = _uiState.value.servers.firstOrNull { it.config.id == serverId }?.config
+        if (config == null) {
+            _events.tryEmit(UiEvent.ShowSnackbar("Server tidak ditemukan"))
+            return
+        }
+        val section = RootNetworkSection.entries.first { it.matches(config.protocol) }
+        _uiState.update { it.copy(serverForm = ServerFormState(section, config)) }
+    }
+
+    fun onServerFormDismiss() {
+        _uiState.update { it.copy(serverForm = null) }
+    }
+
+    suspend fun testServerConnection(config: ServerConfig, password: String?): ServerTestResult {
+        val factory = providerFactory
+            ?: return ServerTestResult.Failure(
+                kind = ConnectionErrorKind.UNKNOWN,
+                message = "Fitur koneksi belum tersedia"
+            )
+        val secret = when {
+            config.anonymous -> null
+            !password.isNullOrBlank() -> password
+            else -> serverRepository?.let { repo ->
+                withContext(ioDispatcher) { repo.getPassword(config.id) }
+            }
+        }
+        return ServerConnectionTester(factory, ioDispatcher).test(config, secret)
+    }
+
     fun onServerClick(serverId: String) {
         val registry = providerRegistry ?: return
         if (serverRepository == null) return
@@ -579,6 +621,7 @@ class DualPaneViewModel(
                 }
                 withContext(ioDispatcher) { repo.save(config, password) }
                 rebuildServerState()
+                _uiState.update { it.copy(serverForm = null) }
                 _events.tryEmit(UiEvent.ShowSnackbar("Server '${config.label}' disimpan"))
                 onSaved()
             } catch (ce: CancellationException) {

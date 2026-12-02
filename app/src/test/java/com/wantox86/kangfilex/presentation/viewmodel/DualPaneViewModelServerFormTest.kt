@@ -1,0 +1,329 @@
+package com.wantox86.kangfilex.presentation.viewmodel
+
+import com.wantox86.kangfilex.data.db.ServerDao
+import com.wantox86.kangfilex.data.db.ServerEntity
+import com.wantox86.kangfilex.data.local.StorageVolumeProvider
+import com.wantox86.kangfilex.data.repository.ServerRepository
+import com.wantox86.kangfilex.data.security.CredentialVault
+import com.wantox86.kangfilex.data.transfer.TransferQueueManager
+import com.wantox86.kangfilex.domain.model.ProtocolType
+import com.wantox86.kangfilex.domain.model.ServerConfig
+import com.wantox86.kangfilex.domain.model.StorageVolumeInfo
+import com.wantox86.kangfilex.domain.model.VfsFile
+import com.wantox86.kangfilex.domain.vfs.ConnectionErrorKind
+import com.wantox86.kangfilex.domain.vfs.ServerTestResult
+import com.wantox86.kangfilex.domain.vfs.VfsConnectionException
+import com.wantox86.kangfilex.domain.vfs.VfsProvider
+import com.wantox86.kangfilex.domain.vfs.VfsProviderFactory
+import com.wantox86.kangfilex.domain.vfs.VfsProviderRegistry
+import com.wantox86.kangfilex.presentation.model.RootNetworkSection
+import com.wantox86.kangfilex.presentation.model.ServerFormState
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.io.OutputStream
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class DualPaneViewModelServerFormTest {
+
+    private val localVolume = StorageVolumeInfo(
+        id = "local_internal",
+        label = "Internal Storage",
+        rootPath = "/storage/emulated/0",
+        totalBytes = 100_000L,
+        usedBytes = 50_000L,
+        availableBytes = 50_000L
+    )
+
+    private val smbConfig = ServerConfig(
+        id = "srv-smb-form",
+        label = "NAS Kantor",
+        protocol = ProtocolType.SMB,
+        host = "192.168.1.5",
+        port = 445,
+        rootPath = "/",
+        username = "budi",
+        shareName = "Share"
+    )
+
+    private class FakeVfsProvider(
+        override val providerId: String,
+        private val connectResult: Result<Unit> = Result.success(Unit)
+    ) : VfsProvider {
+        var disconnectCount: Int = 0
+        private var connected: Boolean = providerId == "local"
+
+        override suspend fun connect(): Result<Unit> {
+            if (connectResult.isSuccess) {
+                connected = true
+            }
+            return connectResult
+        }
+
+        override suspend fun disconnect() {
+            connected = false
+            disconnectCount++
+        }
+
+        override suspend fun isConnected(): Boolean = connected
+        override suspend fun listFiles(path: String): Result<List<VfsFile>> = Result.success(emptyList())
+        override suspend fun openInputStream(path: String): InputStream = ByteArrayInputStream(ByteArray(0))
+        override suspend fun openOutputStream(path: String, overwrite: Boolean): OutputStream =
+            ByteArrayOutputStream()
+
+        override suspend fun createDirectory(path: String): Result<Unit> = Result.success(Unit)
+        override suspend fun delete(path: String, recursive: Boolean): Result<Unit> = Result.success(Unit)
+        override suspend fun rename(oldPath: String, newPath: String): Result<Unit> = Result.success(Unit)
+        override suspend fun exists(path: String): Boolean = false
+    }
+
+    private class FakeServerDao : ServerDao {
+        private val rows = linkedMapOf<String, ServerEntity>()
+        private val flow = MutableStateFlow<List<ServerEntity>>(emptyList())
+
+        private fun sortedSnapshot(): List<ServerEntity> =
+            rows.values.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.label })
+
+        override fun observeAll(): Flow<List<ServerEntity>> = flow
+        override suspend fun getAll(): List<ServerEntity> = sortedSnapshot()
+        override suspend fun getById(id: String): ServerEntity? = rows[id]
+
+        override suspend fun upsert(entity: ServerEntity) {
+            rows[entity.id] = entity
+            flow.value = sortedSnapshot()
+        }
+
+        override suspend fun deleteById(id: String) {
+            rows.remove(id)
+            flow.value = sortedSnapshot()
+        }
+    }
+
+    private class FakeCredentialVault : CredentialVault {
+        private val secrets = mutableMapOf<String, String>()
+
+        override fun putSecret(serverId: String, secret: String) {
+            secrets[serverId] = secret
+        }
+
+        override fun getSecret(serverId: String): String? = secrets[serverId]
+
+        override fun deleteSecret(serverId: String) {
+            secrets.remove(serverId)
+        }
+    }
+
+    private data class FormTestEnv(
+        val viewModel: DualPaneViewModel,
+        val repository: ServerRepository,
+        val vault: FakeCredentialVault,
+        val registry: VfsProviderRegistry,
+        val capturedSecrets: MutableList<String?>
+    )
+
+    private fun createEnv(
+        dispatcher: CoroutineDispatcher,
+        connectResult: Result<Unit> = Result.success(Unit)
+    ): FormTestEnv {
+        val localProvider = FakeVfsProvider("local")
+        val capturedSecrets = mutableListOf<String?>()
+        val factory = VfsProviderFactory { cfg, secret ->
+            capturedSecrets.add(secret)
+            FakeVfsProvider(providerId = cfg.id, connectResult = connectResult)
+        }
+        val dao = FakeServerDao()
+        val vault = FakeCredentialVault()
+        val repository = ServerRepository(dao, vault)
+        val registry = VfsProviderRegistry(localProvider)
+        val volumeProvider = object : StorageVolumeProvider {
+            override fun getVolumes(): List<StorageVolumeInfo> = listOf(localVolume)
+        }
+        val queueManager = TransferQueueManager(
+            vfsProvider = localProvider,
+            scope = CoroutineScope(SupervisorJob() + dispatcher),
+            ioDispatcher = dispatcher
+        )
+        val viewModel = DualPaneViewModel(
+            vfsProvider = localProvider,
+            storageVolumeProvider = volumeProvider,
+            transferQueueManager = queueManager,
+            mainDispatcher = dispatcher,
+            ioDispatcher = dispatcher,
+            providerRegistry = registry,
+            serverRepository = repository,
+            providerFactory = factory
+        )
+        return FormTestEnv(
+            viewModel = viewModel,
+            repository = repository,
+            vault = vault,
+            registry = registry,
+            capturedSecrets = capturedSecrets
+        )
+    }
+
+    @Test
+    fun onAddServerClickSmbSetsServerFormState() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val env = createEnv(dispatcher)
+        val vm = env.viewModel
+
+        vm.onAddServerClick(RootNetworkSection.SMB)
+
+        assertEquals(ServerFormState(RootNetworkSection.SMB, null), vm.uiState.value.serverForm)
+    }
+
+    @Test
+    fun onAddServerClickSftpEmitsSnackbarAndKeepsFormNull() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val env = createEnv(dispatcher)
+        val vm = env.viewModel
+
+        val events = mutableListOf<UiEvent>()
+        val eventJob = launch(dispatcher) {
+            vm.events.collect { events.add(it) }
+        }
+        advanceUntilIdle()
+
+        vm.onAddServerClick(RootNetworkSection.SFTP)
+        advanceUntilIdle()
+        eventJob.cancel()
+
+        assertNull(vm.uiState.value.serverForm)
+        val snackbars = events.filterIsInstance<UiEvent.ShowSnackbar>()
+        assertTrue(snackbars.any { it.message == "SSH / SFTP akan diaktifkan di Phase 4" })
+    }
+
+    @Test
+    fun onEditServerClickPopulatesEditingConfigAndDismissClearsForm() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val env = createEnv(dispatcher)
+        val vm = env.viewModel
+
+        vm.saveServer(smbConfig, "pw-tersimpan")
+        advanceUntilIdle()
+
+        vm.onEditServerClick(smbConfig.id)
+        val form = vm.uiState.value.serverForm
+        assertEquals(RootNetworkSection.SMB, form?.section)
+        assertEquals(smbConfig.id, form?.editing?.id)
+
+        vm.onServerFormDismiss()
+        assertNull(vm.uiState.value.serverForm)
+    }
+
+    @Test
+    fun onEditServerClickUnknownIdEmitsSnackbarAndKeepsFormNull() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val env = createEnv(dispatcher)
+        val vm = env.viewModel
+
+        val events = mutableListOf<UiEvent>()
+        val eventJob = launch(dispatcher) {
+            vm.events.collect { events.add(it) }
+        }
+        advanceUntilIdle()
+
+        vm.onEditServerClick("tidak-ada")
+        advanceUntilIdle()
+        eventJob.cancel()
+
+        assertNull(vm.uiState.value.serverForm)
+        val snackbars = events.filterIsInstance<UiEvent.ShowSnackbar>()
+        assertTrue(snackbars.any { it.message == "Server tidak ditemukan" })
+    }
+
+    @Test
+    fun saveServerClosesServerFormBeforeInvokingOnSaved() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val env = createEnv(dispatcher)
+        val vm = env.viewModel
+
+        vm.onAddServerClick(RootNetworkSection.SMB)
+        assertEquals(RootNetworkSection.SMB, vm.uiState.value.serverForm?.section)
+
+        var formWasNullWhenOnSavedCalled = false
+        vm.saveServer(smbConfig, "pw-baru") {
+            formWasNullWhenOnSavedCalled = vm.uiState.value.serverForm == null
+        }
+        advanceUntilIdle()
+
+        assertNull(vm.uiState.value.serverForm)
+        assertTrue(formWasNullWhenOnSavedCalled)
+    }
+
+    @Test
+    fun testServerConnectionForwardsProvidedPasswordOnSuccessAndFailure() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val inputPassword = "pw-input-form"
+
+        val successEnv = createEnv(dispatcher, connectResult = Result.success(Unit))
+        val successResult = successEnv.viewModel.testServerConnection(smbConfig, inputPassword)
+        assertEquals(ServerTestResult.Success, successResult)
+        assertEquals(1, successEnv.capturedSecrets.size)
+        assertTrue(successEnv.capturedSecrets.first() == inputPassword)
+
+        val failureEnv = createEnv(
+            dispatcher,
+            connectResult = Result.failure(VfsConnectionException(ConnectionErrorKind.AUTH_FAILED))
+        )
+        val failureResult = failureEnv.viewModel.testServerConnection(smbConfig, inputPassword)
+        assertTrue(failureResult is ServerTestResult.Failure)
+        assertEquals(
+            ConnectionErrorKind.AUTH_FAILED,
+            (failureResult as ServerTestResult.Failure).kind
+        )
+        assertEquals(1, failureEnv.capturedSecrets.size)
+        assertTrue(failureEnv.capturedSecrets.first() == inputPassword)
+    }
+
+    @Test
+    fun testServerConnectionUsesStoredPasswordWhenEditingWithoutNewPassword() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val env = createEnv(dispatcher)
+        val vm = env.viewModel
+        val storedPassword = "pw-lama-tersimpan"
+
+        vm.saveServer(smbConfig, storedPassword)
+        advanceUntilIdle()
+        env.capturedSecrets.clear()
+
+        val resultNull = vm.testServerConnection(smbConfig, null)
+        assertEquals(ServerTestResult.Success, resultNull)
+        assertEquals(1, env.capturedSecrets.size)
+        assertTrue(env.capturedSecrets.first() == storedPassword)
+
+        env.capturedSecrets.clear()
+        val resultBlank = vm.testServerConnection(smbConfig, "   ")
+        assertEquals(ServerTestResult.Success, resultBlank)
+        assertEquals(1, env.capturedSecrets.size)
+        assertTrue(env.capturedSecrets.first() == storedPassword)
+    }
+
+    @Test
+    fun testServerConnectionPassesNullSecretForAnonymousServer() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val env = createEnv(dispatcher)
+        val vm = env.viewModel
+        val anonymousConfig = smbConfig.copy(anonymous = true)
+
+        val result = vm.testServerConnection(anonymousConfig, "pw-harus-diabaikan")
+        assertEquals(ServerTestResult.Success, result)
+        assertEquals(1, env.capturedSecrets.size)
+        assertNull(env.capturedSecrets.first())
+    }
+}
