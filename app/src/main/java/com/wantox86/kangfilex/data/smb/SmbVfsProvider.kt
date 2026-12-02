@@ -251,6 +251,7 @@ class SmbVfsProvider(
 
     private companion object {
         private const val CLOSED_MESSAGE = "Provider sudah ditutup"
+        private val PATH_SEPARATOR_REGEX = Regex("[/\\\\]+")
     }
 
     private fun validateConfig() {
@@ -285,14 +286,13 @@ class SmbVfsProvider(
 
     private fun toRelativePath(rawPath: String): String {
         val trimmed = rawPath.trim()
-        if (trimmed.isEmpty() || trimmed == "/") return ""
-        val collapsed = trimmed.replace(Regex("/+"), "/")
-        val stripped = collapsed.trim('/')
-        if (stripped.isEmpty()) return ""
-        val segments = stripped.split('/')
-        if (segments.any { it == ".." || it.contains("\\..\\") || it == "\\.." || it == "..\\" }) {
+        if (trimmed.isEmpty()) return ""
+        val rawSegments = trimmed.split(PATH_SEPARATOR_REGEX)
+        if (rawSegments.any { it == ".." }) {
             throw IllegalArgumentException("Path tidak valid")
         }
+        val segments = rawSegments.filter { it.isNotEmpty() && it != "." }
+        if (segments.isEmpty()) return ""
         return segments.joinToString("/")
     }
 

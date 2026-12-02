@@ -415,6 +415,54 @@ class FtpVfsProviderTest {
     }
 
     @Test
+    fun normalizesPathsAndRejectsBackslashAndSlashParentTraversal() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val state = FakeFtpServerState().apply {
+            directories.add("/a")
+            directories.add("/a/b")
+            files["/file..txt"] = "isi".toByteArray()
+            files["/..abc"] = "awal".toByteArray()
+            files["/a/item.txt"] = "satu".toByteArray()
+            files["/a/b/dalam.txt"] = "dua".toByteArray()
+        }
+        val connector = FakeFtpConnector(state)
+        val provider = FtpVfsProvider(
+            config = testConfig(),
+            secret = "pw-uji",
+            connector = connector,
+            ioDispatcher = dispatcher
+        )
+
+        val invalidPaths = listOf("..\\x", "x\\..", "a\\..\\b", "a/../b", "/a/..", "..")
+        for (badPath in invalidPaths) {
+            val result = provider.listFiles(badPath)
+            assertTrue("Path seharusnya ditolak: $badPath", result.isFailure)
+            assertTrue(
+                "Error seharusnya IllegalArgumentException untuk: $badPath",
+                result.exceptionOrNull() is IllegalArgumentException
+            )
+        }
+        assertEquals(0, connector.openCount)
+        assertTrue(state.listedPaths.isEmpty())
+
+        // Path dengan ".." sebagai bagian nama tetap valid
+        assertTrue(provider.exists("file..txt"))
+        assertTrue(provider.exists("..abc"))
+        assertArrayEquals("isi".toByteArray(), provider.openInputStream("file..txt").use { it.readBytes() })
+
+        // Segmen "." dibuang dan pemisah "\" dinormalisasi menjadi "/"
+        val dotA = provider.listFiles("./a")
+        assertTrue(dotA.isSuccess)
+        assertEquals(listOf("/a"), state.listedPaths)
+        assertTrue(dotA.getOrThrow().any { it.name == "item.txt" })
+
+        val backslashPath = provider.listFiles("a\\b")
+        assertTrue(backslashPath.isSuccess)
+        assertEquals(listOf("/a", "/a/b"), state.listedPaths)
+        assertEquals(listOf("dalam.txt"), backslashPath.getOrThrow().map { it.name })
+    }
+
+    @Test
     fun listFilesAfterDisconnectFailsWithoutReconnecting() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val state = FakeFtpServerState()

@@ -114,6 +114,12 @@ class CommonsNetFtpConnector : FtpConnector {
 
         try {
             client.connect(host, port)
+            if (client.replyCode == FTPReply.SERVICE_NOT_AVAILABLE) {
+                throw VfsConnectionException(
+                    ConnectionErrorKind.UNREACHABLE,
+                    TOO_MANY_CONNECTIONS_MESSAGE
+                )
+            }
             if (!FTPReply.isPositiveCompletion(client.replyCode)) {
                 throw VfsConnectionException(
                     ConnectionErrorKind.UNREACHABLE,
@@ -124,6 +130,12 @@ class CommonsNetFtpConnector : FtpConnector {
             val username = if (config.anonymous) "anonymous" else config.username.orEmpty()
             val password = if (config.anonymous) "anonymous@" else secret.orEmpty()
             if (!client.login(username, password)) {
+                if (client.replyCode == FTPReply.SERVICE_NOT_AVAILABLE) {
+                    throw VfsConnectionException(
+                        ConnectionErrorKind.UNREACHABLE,
+                        TOO_MANY_CONNECTIONS_MESSAGE
+                    )
+                }
                 throw VfsConnectionException(ConnectionErrorKind.AUTH_FAILED)
             }
 
@@ -167,6 +179,13 @@ class CommonsNetFtpConnector : FtpConnector {
 
     private fun mapConnectException(error: Throwable, secret: String?): VfsConnectionException {
         val causes = collectCauses(error)
+        if (causes.any { isTooManyConnectionsCause(it) }) {
+            return VfsConnectionException(
+                kind = ConnectionErrorKind.UNREACHABLE,
+                message = TOO_MANY_CONNECTIONS_MESSAGE,
+                cause = sanitizeCause(error, secret)
+            )
+        }
         val kind = when {
             causes.any { it is SSLException } -> ConnectionErrorKind.TLS_ERROR
             causes.any { isTimeoutCause(it) } -> ConnectionErrorKind.TIMEOUT
@@ -178,6 +197,10 @@ class CommonsNetFtpConnector : FtpConnector {
             message = VfsConnectionException.defaultMessage(kind),
             cause = sanitizeCause(error, secret)
         )
+    }
+
+    private fun isTooManyConnectionsCause(t: Throwable): Boolean {
+        return t is FTPConnectionClosedException && t.message?.contains("421") == true
     }
 
     private fun collectCauses(root: Throwable): List<Throwable> {
@@ -213,6 +236,8 @@ class CommonsNetFtpConnector : FtpConnector {
 
     private companion object {
         const val MAX_CAUSE_DEPTH = 16
+        const val TOO_MANY_CONNECTIONS_MESSAGE =
+            "Server menolak koneksi tambahan (batas koneksi per IP)"
     }
 }
 

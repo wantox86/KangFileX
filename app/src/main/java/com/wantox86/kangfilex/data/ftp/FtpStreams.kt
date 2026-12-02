@@ -71,6 +71,15 @@ class FtpInputStream(
     }
 }
 
+/**
+ * Stream tulis FTP yang menyelesaikan perintah transfer tertunda ([FtpConnection.completePendingCommand])
+ * dan menutup koneksi terdedikasi saat [close] dipanggil.
+ *
+ * Catatan: pemanggilan [close] pada upload yang dibatalkan atau gagal di tengah jalan dapat menutup
+ * transfer parsial seolah selesai normal sehingga server memotong file pada ukuran parsial.
+ * Pembersihan file parsial bergantung pada pemanggil (`TransferEngine.processFile` memanggil
+ * `destProvider.delete` di dalam blok `NonCancellable`).
+ */
 class FtpOutputStream(
     delegate: OutputStream,
     private val connection: FtpConnection,
