@@ -2,6 +2,8 @@ package com.wantox86.kangfilex.data.ftp
 
 import com.wantox86.kangfilex.domain.model.ProtocolType
 import com.wantox86.kangfilex.domain.model.ServerConfig
+import com.wantox86.kangfilex.domain.vfs.ConnectionErrorKind
+import com.wantox86.kangfilex.domain.vfs.VfsConnectionException
 import org.apache.commons.net.ftp.FTPSClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -19,6 +21,7 @@ import java.net.InetAddress
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.KeyStore
+import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.time.Duration
 import java.util.Locale
@@ -127,15 +130,178 @@ class FtpsDataChannelHostnameTest {
                     )
                     val causes = collectCauses(thrown!!)
                     assertTrue(
-                        "Diharapkan SSLException atau pesan 'tidak cocok' pada rantai cause, " +
+                        "Diharapkan HostnameMismatchException pada rantai cause, " +
                             "tetapi mendapat: ${causes.map { "${it.javaClass.name}: ${it.message}" }}",
-                        causes.any {
-                            it is SSLException || it.message?.contains("tidak cocok") == true
-                        }
+                        causes.any { it is HostnameMismatchException }
+                    )
+                    val mismatch = causes.first { it is HostnameMismatchException }
+                    assertTrue(
+                        "Pesan HostnameMismatchException harus memuat \"tidak cocok dengan host 'localhost'\", " +
+                            "tetapi mendapat: ${mismatch.message}",
+                        mismatch.message?.contains("tidak cocok dengan host 'localhost'") == true
                     )
                 } finally {
                     runCatching { client.disconnect() }
                 }
+            }
+        }
+    }
+
+    @Test(timeout = 30000)
+    fun controlChannelHostnameMismatchRejectedWithExtendedPlatformDelegate() {
+        withTempDir { tempDir ->
+            val controlIdentity = generateIdentity(
+                tempDir = tempDir,
+                fileName = "control-mismatch.p12",
+                dname = "CN=evil.example.test",
+                san = "dns:evil.example.test"
+            )
+            // Sertifikat dipercaya oleh baseTrustManager uji (rantai valid);
+            // delegate platform extended menolak lebih dulu lewat endpoint identification JDK.
+            val testTm = trustManagerFor(controlIdentity.cert)
+
+            FakeImplicitFtpsServer(
+                controlSslContext = controlIdentity.sslContext,
+                dataSslContext = controlIdentity.sslContext
+            ).use { server ->
+                val client = FtpClientFactory.create(
+                    config = configFor(ProtocolType.FTPS, host = "localhost", port = server.port),
+                    baseTrustManager = testTm
+                ) as FTPSClient
+                client.connectTimeout = 5000
+                client.defaultTimeout = 5000
+                try {
+                    var thrown: Throwable? = null
+                    var loggedIn = false
+                    try {
+                        client.connect("localhost", server.port)
+                        loggedIn = client.login("u", "p")
+                    } catch (e: Throwable) {
+                        thrown = e
+                    }
+                    assertFalse(
+                        "Login tidak boleh berhasil saat hostname sertifikat kanal kontrol tidak cocok",
+                        loggedIn
+                    )
+                    if (thrown == null) {
+                        fail("Kanal kontrol dengan sertifikat hostname tidak cocok seharusnya ditolak")
+                    }
+                    val causes = collectCauses(thrown!!)
+                    assertTrue(
+                        "Diharapkan SSLException pada rantai cause, " +
+                            "tetapi mendapat: ${causes.map { "${it.javaClass.name}: ${it.message}" }}",
+                        causes.any { it is SSLException }
+                    )
+                    assertTrue(
+                        "Diharapkan CertificateException pada rantai cause, " +
+                            "tetapi mendapat: ${causes.map { "${it.javaClass.name}: ${it.message}" }}",
+                        causes.any { it is CertificateException }
+                    )
+                } finally {
+                    runCatching { client.disconnect() }
+                }
+            }
+        }
+    }
+
+    @Test(timeout = 30000)
+    fun controlChannelHostnameMismatchRejectedByHostBoundTrustManagerWithPlainDelegate() {
+        withTempDir { tempDir ->
+            val controlIdentity = generateIdentity(
+                tempDir = tempDir,
+                fileName = "control-mismatch-plain.p12",
+                dname = "CN=evil.example.test",
+                san = "dns:evil.example.test"
+            )
+            // Delegate non-extended memastikan verifikasi hostname kanal kontrol dijalankan
+            // langsung oleh HostBoundTrustManager.
+            val testTm = plainTrustManagerFor(controlIdentity.cert)
+
+            FakeImplicitFtpsServer(
+                controlSslContext = controlIdentity.sslContext,
+                dataSslContext = controlIdentity.sslContext
+            ).use { server ->
+                val client = FtpClientFactory.create(
+                    config = configFor(ProtocolType.FTPS, host = "localhost", port = server.port),
+                    baseTrustManager = testTm
+                ) as FTPSClient
+                client.connectTimeout = 5000
+                client.defaultTimeout = 5000
+                try {
+                    var thrown: Throwable? = null
+                    try {
+                        client.connect("localhost", server.port)
+                    } catch (e: Throwable) {
+                        thrown = e
+                    }
+                    if (thrown == null) {
+                        fail("Kanal kontrol dengan sertifikat hostname tidak cocok seharusnya ditolak")
+                    }
+                    val causes = collectCauses(thrown!!)
+                    assertTrue(
+                        "Diharapkan HostnameMismatchException pada rantai cause, " +
+                            "tetapi mendapat: ${causes.map { "${it.javaClass.name}: ${it.message}" }}",
+                        causes.any { it is HostnameMismatchException }
+                    )
+                    val mismatch = causes.first { it is HostnameMismatchException }
+                    assertTrue(
+                        "Pesan HostnameMismatchException harus memuat \"tidak cocok dengan host 'localhost'\", " +
+                            "tetapi mendapat: ${mismatch.message}",
+                        mismatch.message?.contains("tidak cocok dengan host 'localhost'") == true
+                    )
+                    assertTrue(
+                        "Diharapkan SSLException pada rantai cause, " +
+                            "tetapi mendapat: ${causes.map { "${it.javaClass.name}: ${it.message}" }}",
+                        causes.any { it is SSLException }
+                    )
+                } finally {
+                    runCatching { client.disconnect() }
+                }
+            }
+        }
+    }
+
+    @Test(timeout = 30000)
+    fun connectorHostnameMismatchMapsToSpecificTlsMessage() {
+        withTempDir { tempDir ->
+            val controlIdentity = generateIdentity(
+                tempDir = tempDir,
+                fileName = "control-mismatch-connector.p12",
+                dname = "CN=evil.example.test",
+                san = "dns:evil.example.test"
+            )
+            val testTm = plainTrustManagerFor(controlIdentity.cert)
+
+            FakeImplicitFtpsServer(
+                controlSslContext = controlIdentity.sslContext,
+                dataSslContext = controlIdentity.sslContext
+            ).use { server ->
+                val connector = CommonsNetFtpConnector(testTm)
+                var thrown: VfsConnectionException? = null
+                try {
+                    connector.open(
+                        configFor(ProtocolType.FTPS, host = "localhost", port = server.port),
+                        null
+                    ).close()
+                } catch (e: VfsConnectionException) {
+                    thrown = e
+                }
+                assertNotNull(
+                    "Koneksi FTPS dengan hostname sertifikat tidak cocok seharusnya melempar VfsConnectionException",
+                    thrown
+                )
+                assertEquals(ConnectionErrorKind.TLS_ERROR, thrown!!.kind)
+                val message = thrown.message.orEmpty()
+                assertEquals(TLS_HOSTNAME_MISMATCH_MESSAGE, message)
+                assertFalse(
+                    "Pesan error tidak boleh memuat password keystore uji",
+                    message.contains(TEST_STORE_PASSWORD)
+                )
+                val causeMessage = thrown.cause?.message.orEmpty()
+                assertFalse(
+                    "Pesan cause tidak boleh memuat password keystore uji",
+                    causeMessage.contains(TEST_STORE_PASSWORD)
+                )
             }
         }
     }
@@ -301,6 +467,23 @@ class FtpsDataChannelHostnameTest {
         val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
         tmf.init(trustStore)
         return tmf.trustManagers.filterIsInstance<X509TrustManager>().first()
+    }
+
+    private fun plainTrustManagerFor(vararg certs: X509Certificate): X509TrustManager {
+        val delegate = trustManagerFor(*certs)
+        return object : X509TrustManager {
+            @Throws(CertificateException::class)
+            override fun checkClientTrusted(chain: Array<X509Certificate>?, authType: String?) {
+                delegate.checkClientTrusted(chain, authType)
+            }
+
+            @Throws(CertificateException::class)
+            override fun checkServerTrusted(chain: Array<X509Certificate>?, authType: String?) {
+                delegate.checkServerTrusted(chain, authType)
+            }
+
+            override fun getAcceptedIssuers(): Array<X509Certificate> = delegate.acceptedIssuers
+        }
     }
 
     private fun collectCauses(root: Throwable): List<Throwable> {

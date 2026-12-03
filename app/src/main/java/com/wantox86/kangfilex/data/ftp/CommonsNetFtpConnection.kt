@@ -103,7 +103,13 @@ fun FTPFile.toFtpEntry(): FtpEntry? {
     )
 }
 
-class CommonsNetFtpConnector : FtpConnector {
+internal const val TLS_HOSTNAME_MISMATCH_MESSAGE = "Nama server tidak cocok dengan sertifikat"
+
+class CommonsNetFtpConnector internal constructor(
+    private val baseTrustManager: X509TrustManager?
+) : FtpConnector {
+
+    constructor() : this(null)
 
     override fun open(config: ServerConfig, secret: String?): FtpConnection {
         val host = config.host.trim()
@@ -114,7 +120,7 @@ class CommonsNetFtpConnector : FtpConnector {
             )
         }
         val client = try {
-            FtpClientFactory.create(config)
+            FtpClientFactory.create(config, baseTrustManager)
         } catch (e: IllegalArgumentException) {
             throw VfsConnectionException(
                 ConnectionErrorKind.CONFIG_INVALID,
@@ -201,6 +207,13 @@ class CommonsNetFtpConnector : FtpConnector {
             return VfsConnectionException(
                 kind = ConnectionErrorKind.UNREACHABLE,
                 message = TOO_MANY_CONNECTIONS_MESSAGE,
+                cause = sanitizeCause(error, secret)
+            )
+        }
+        if (causes.any { it is HostnameMismatchException }) {
+            return VfsConnectionException(
+                kind = ConnectionErrorKind.TLS_ERROR,
+                message = TLS_HOSTNAME_MISMATCH_MESSAGE,
                 cause = sanitizeCause(error, secret)
             )
         }
