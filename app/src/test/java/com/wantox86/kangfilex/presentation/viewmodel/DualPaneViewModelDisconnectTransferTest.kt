@@ -179,9 +179,12 @@ class DualPaneViewModelDisconnectTransferTest {
             assertFalse(remoteProvider.exists("/dst/upload.bin"))
 
             val disconnectedState = withTimeout(5_000L) {
+                // Status server dan pane diperbarui dalam dua update berurutan; tunggu keduanya konsisten.
                 viewModel.uiState.first { state ->
                     state.servers.firstOrNull { it.config.id == smbConfig.id }?.status ==
-                        ServerConnectionStatus.DISCONNECTED
+                        ServerConnectionStatus.DISCONNECTED &&
+                        state.leftPane.nodes.none { it.file.providerId == smbConfig.id } &&
+                        state.rightPane.nodes.none { it.file.providerId == smbConfig.id }
                 }
             }
             val connectedInRegistry = registry.isServerConnected(smbConfig.id)
