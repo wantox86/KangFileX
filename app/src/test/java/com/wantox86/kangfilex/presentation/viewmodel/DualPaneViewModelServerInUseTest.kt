@@ -20,9 +20,12 @@ import com.wantox86.kangfilex.presentation.ui.components.SERVER_EDIT_IN_USE_MESS
 import com.wantox86.kangfilex.presentation.ui.components.SERVER_IN_USE_WARNING
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExecutorCoroutineDispatcher
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import androidx.lifecycle.viewModelScope
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -40,6 +43,7 @@ import java.io.OutputStream
 import java.nio.file.FileAlreadyExistsException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -129,8 +133,9 @@ class DualPaneViewModelServerInUseTest {
             assertFalse(harness.viewModel.isServerInUseByTransfer(otherConfig.id))
         } finally {
             allowResume.countDown()
-            harness.viewModel.viewModelScope.cancel()
-            queueScope.cancel()
+            harness.viewModel.viewModelScope.shutdownAndJoin()
+            queueScope.shutdownAndJoin()
+            harness.mainDispatcher.close()
         }
     }
 
@@ -191,8 +196,9 @@ class DualPaneViewModelServerInUseTest {
             assertFalse(harness.viewModel.isServerInUseByTransfer(srcConfig.id))
         } finally {
             allowResume.countDown()
-            harness.viewModel.viewModelScope.cancel()
-            queueScope.cancel()
+            harness.viewModel.viewModelScope.shutdownAndJoin()
+            queueScope.shutdownAndJoin()
+            harness.mainDispatcher.close()
         }
     }
 
@@ -279,8 +285,9 @@ class DualPaneViewModelServerInUseTest {
             assertFalse(harness.viewModel.isServerInUseByTransfer(idleConfig.id))
         } finally {
             allowResume.countDown()
-            harness.viewModel.viewModelScope.cancel()
-            queueScope.cancel()
+            harness.viewModel.viewModelScope.shutdownAndJoin()
+            queueScope.shutdownAndJoin()
+            harness.mainDispatcher.close()
         }
     }
 
@@ -302,10 +309,15 @@ class DualPaneViewModelServerInUseTest {
         )
     }
 
+    private suspend fun CoroutineScope.shutdownAndJoin() {
+        coroutineContext[Job]!!.cancelAndJoin()
+    }
+
     private data class TestHarness(
         val registry: VfsProviderRegistry,
         val queueManager: TransferQueueManager,
-        val viewModel: DualPaneViewModel
+        val viewModel: DualPaneViewModel,
+        val mainDispatcher: ExecutorCoroutineDispatcher
     )
 
     private fun createHarness(
@@ -331,17 +343,21 @@ class DualPaneViewModelServerInUseTest {
             engineBufferSize = 1024,
             providerResolver = { id -> registry.findProvider(id) }
         )
+        val mainExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "vm-main-test").apply { isDaemon = true }
+        }
+        val mainDispatcher = mainExecutor.asCoroutineDispatcher()
         val viewModel = DualPaneViewModel(
             vfsProvider = localProvider,
             storageVolumeProvider = volumeProvider,
             transferQueueManager = queueManager,
-            mainDispatcher = Dispatchers.Default,
+            mainDispatcher = mainDispatcher,
             ioDispatcher = Dispatchers.IO,
             providerRegistry = registry,
             serverRepository = repository,
             providerFactory = factory
         )
-        return TestHarness(registry, queueManager, viewModel)
+        return TestHarness(registry, queueManager, viewModel, mainDispatcher)
     }
 
     private suspend fun connectServer(harness: TestHarness, config: ServerConfig) {

@@ -1,5 +1,6 @@
 package com.wantox86.kangfilex.presentation.model
 
+import com.wantox86.kangfilex.data.net.HostNames
 import com.wantox86.kangfilex.domain.model.AuthType
 import com.wantox86.kangfilex.domain.model.ProtocolType
 import com.wantox86.kangfilex.domain.model.ServerConfig
@@ -49,10 +50,11 @@ object ServerFormValidation {
             null
         }
 
-        val hostError = if (input.host.trim().isEmpty()) {
-            "Host / IP wajib diisi"
-        } else {
-            null
+        val trimmedHost = input.host.trim()
+        val hostError = when {
+            trimmedHost.isEmpty() -> "Host / IP wajib diisi"
+            HostNames.toAscii(trimmedHost) == null -> "Host tidak valid"
+            else -> null
         }
 
         val trimmedPort = input.portText.trim()

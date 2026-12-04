@@ -214,6 +214,25 @@ class CertHostnameMatcherTest {
         assertFalse(CertHostnameMatcher.matches("other.example.test", nullSanCert))
     }
 
+    @Test
+    fun unicodeHostMatchesPunycodeSanAndRejectsOtherSan() {
+        val idnCert = FakeCert(
+            sans = listOf(listOf(2, "xn--bro-hoa.example")),
+            subjectDn = "CN=xn--bro-hoa.example"
+        )
+        assertTrue(CertHostnameMatcher.matches("büro.example", idnCert))
+        assertTrue(CertHostnameMatcher.matches("  BÜRO.EXAMPLE.  ", idnCert))
+        assertTrue(CertHostnameMatcher.matches("xn--bro-hoa.example", idnCert))
+        assertFalse(CertHostnameMatcher.matches("例え.jp", idnCert))
+        assertFalse(CertHostnameMatcher.matches("other.example", idnCert))
+
+        val otherSanCert = FakeCert(
+            sans = listOf(listOf(2, "other.example")),
+            subjectDn = "CN=other.example"
+        )
+        assertFalse(CertHostnameMatcher.matches("büro.example", otherSanCert))
+    }
+
     private class FakeCert(
         private val sans: Collection<List<*>>?,
         private val subjectDn: String?,

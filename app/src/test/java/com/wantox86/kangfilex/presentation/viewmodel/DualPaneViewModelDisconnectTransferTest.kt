@@ -16,12 +16,15 @@ import com.wantox86.kangfilex.domain.transfer.TransferRequest
 import com.wantox86.kangfilex.domain.vfs.VfsProvider
 import com.wantox86.kangfilex.domain.vfs.VfsProviderFactory
 import com.wantox86.kangfilex.domain.vfs.VfsProviderRegistry
+import com.wantox86.kangfilex.presentation.model.ServerConnectionStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import androidx.lifecycle.viewModelScope
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -43,6 +46,7 @@ import java.nio.file.FileAlreadyExistsException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -118,11 +122,15 @@ class DualPaneViewModelDisconnectTransferTest {
             engineBufferSize = 1024,
             providerResolver = { id -> registry.findProvider(id) }
         )
+        val mainExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "vm-main-test").apply { isDaemon = true }
+        }
+        val mainDispatcher = mainExecutor.asCoroutineDispatcher()
         val viewModel = DualPaneViewModel(
             vfsProvider = localProvider,
             storageVolumeProvider = volumeProvider,
             transferQueueManager = queueManager,
-            mainDispatcher = Dispatchers.Default,
+            mainDispatcher = mainDispatcher,
             ioDispatcher = Dispatchers.IO,
             providerRegistry = registry,
             serverRepository = repository,
@@ -176,6 +184,29 @@ class DualPaneViewModelDisconnectTransferTest {
             assertFalse(registry.isServerConnected(smbConfig.id))
             assertFalse(remoteProvider.exists("/dst/upload.bin"))
 
+            val disconnectedState = withTimeout(5_000L) {
+                // Status server dan pane diperbarui dalam dua update berurutan; tunggu keduanya konsisten.
+                viewModel.uiState.first { state ->
+                    state.servers.firstOrNull { it.config.id == smbConfig.id }?.status ==
+                        ServerConnectionStatus.DISCONNECTED &&
+                        state.leftPane.nodes.none { it.file.providerId == smbConfig.id } &&
+                        state.rightPane.nodes.none { it.file.providerId == smbConfig.id }
+                }
+            }
+            val connectedInRegistry = registry.isServerConnected(smbConfig.id)
+            val serverItem = disconnectedState.servers.first { it.config.id == smbConfig.id }
+            assertFalse(connectedInRegistry)
+            assertEquals(ServerConnectionStatus.DISCONNECTED, serverItem.status)
+            assertEquals(connectedInRegistry, serverItem.status == ServerConnectionStatus.CONNECTED)
+            assertEquals(
+                connectedInRegistry,
+                disconnectedState.leftPane.nodes.any { it.file.providerId == smbConfig.id }
+            )
+            assertEquals(
+                connectedInRegistry,
+                disconnectedState.rightPane.nodes.any { it.file.providerId == smbConfig.id }
+            )
+
             val deleteIdx = events.indexOf("delete")
             val disconnectIdx = events.indexOf("disconnect")
             assertTrue("Event delete harus tercatat: $events", deleteIdx >= 0)
@@ -183,10 +214,15 @@ class DualPaneViewModelDisconnectTransferTest {
             assertTrue("Cleanup delete harus terjadi sebelum disconnect: $events", deleteIdx < disconnectIdx)
         } finally {
             allowResume.countDown()
-            outcomeJob.cancel()
-            viewModel.viewModelScope.cancel()
-            queueScope.cancel()
+            outcomeJob.cancelAndJoin()
+            viewModel.viewModelScope.shutdownAndJoin()
+            queueScope.shutdownAndJoin()
+            mainDispatcher.close()
         }
+    }
+
+    private suspend fun CoroutineScope.shutdownAndJoin() {
+        coroutineContext[Job]!!.cancelAndJoin()
     }
 
     private class InMemoryServerDao : ServerDao {

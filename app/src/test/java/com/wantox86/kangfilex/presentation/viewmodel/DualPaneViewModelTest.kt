@@ -1,5 +1,6 @@
 package com.wantox86.kangfilex.presentation.viewmodel
 
+import androidx.lifecycle.viewModelScope
 import com.wantox86.kangfilex.data.local.LocalVfsProvider
 import com.wantox86.kangfilex.data.local.StorageVolumeProvider
 import com.wantox86.kangfilex.data.transfer.TransferQueueManager
@@ -13,7 +14,9 @@ import com.wantox86.kangfilex.presentation.model.RootNetworkSection
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -105,8 +108,14 @@ class DualPaneViewModelTest {
         val viewModel: DualPaneViewModel,
         val provider: FakeVfsProvider,
         val transferQueueManager: TransferQueueManager,
+        val queueScope: CoroutineScope,
         val serviceStartCount: () -> Int
-    )
+    ) {
+        suspend fun close() {
+            viewModel.viewModelScope.coroutineContext[Job]?.cancelAndJoin()
+            queueScope.coroutineContext[Job]?.cancelAndJoin()
+        }
+    }
 
     private fun createTestEnv(
         scope: CoroutineScope,
@@ -129,9 +138,10 @@ class DualPaneViewModelTest {
             override fun getVolumes(): List<StorageVolumeInfo> = listOf(volume)
         }
         var startCount = 0
+        val queueScope = CoroutineScope(SupervisorJob() + dispatcher)
         val queueManager = TransferQueueManager(
             vfsProvider = provider,
-            scope = CoroutineScope(SupervisorJob() + dispatcher),
+            scope = queueScope,
             ioDispatcher = dispatcher
         )
         val vm = DualPaneViewModel(
@@ -146,280 +156,309 @@ class DualPaneViewModelTest {
             viewModel = vm,
             provider = provider,
             transferQueueManager = queueManager,
+            queueScope = queueScope,
             serviceStartCount = { startCount }
         )
     }
 
-    private fun createViewModelWithProvider(
-        scope: CoroutineScope,
-        dispatcher: CoroutineDispatcher
-    ): Pair<DualPaneViewModel, FakeVfsProvider> {
-        val env = createTestEnv(scope, dispatcher)
-        return env.viewModel to env.provider
-    }
-
-    private fun createViewModel(
-        scope: CoroutineScope,
-        dispatcher: CoroutineDispatcher
-    ): DualPaneViewModel = createTestEnv(scope, dispatcher).viewModel
-
     @Test
     fun permissionGrantLoadsBothPanesAndSupportsExpandSelectAndUpDir() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val vm = createViewModel(backgroundScope, dispatcher)
+        val env = createTestEnv(backgroundScope, dispatcher)
+        val vm = env.viewModel
 
-        vm.onPermissionChanged(true)
-        advanceUntilIdle()
+        try {
+            vm.onPermissionChanged(true)
+            advanceUntilIdle()
 
-        val initialState = vm.uiState.value
-        assertTrue(initialState.hasStoragePermission)
-        assertEquals(PaneId.LEFT, initialState.activePane)
-        assertEquals(
-            listOf("Internal Storage", "Download", "notes.txt"),
-            initialState.leftPane.nodes.map { it.file.name }
-        )
+            val initialState = vm.uiState.value
+            assertTrue(initialState.hasStoragePermission)
+            assertEquals(PaneId.LEFT, initialState.activePane)
+            assertEquals(
+                listOf("Internal Storage", "Download", "notes.txt"),
+                initialState.leftPane.nodes.map { it.file.name }
+            )
 
-        // Expand Download inline on Left Pane
-        val downloadNode = initialState.leftPane.nodes.first { it.file.name == "Download" }
-        vm.onNodeClick(PaneId.LEFT, downloadNode)
-        advanceUntilIdle()
+            // Expand Download inline on Left Pane
+            val downloadNode = initialState.leftPane.nodes.first { it.file.name == "Download" }
+            vm.onNodeClick(PaneId.LEFT, downloadNode)
+            advanceUntilIdle()
 
-        val expandedState = vm.uiState.value.leftPane
-        assertEquals(
-            listOf("Internal Storage", "Download", "app.apk", "notes.txt"),
-            expandedState.nodes.map { it.file.name }
-        )
-        assertEquals("/storage/emulated/0/Download", expandedState.focusedPath)
-        assertEquals(listOf("Internal Storage", "Download"), expandedState.breadcrumbs.map { it.label })
+            val expandedState = vm.uiState.value.leftPane
+            assertEquals(
+                listOf("Internal Storage", "Download", "app.apk", "notes.txt"),
+                expandedState.nodes.map { it.file.name }
+            )
+            assertEquals("/storage/emulated/0/Download", expandedState.focusedPath)
+            assertEquals(listOf("Internal Storage", "Download"), expandedState.breadcrumbs.map { it.label })
 
-        // Select All in focused dir (Download -> app.apk)
-        assertFalse(vm.uiState.value.leftPane.isClearActionMode)
-        vm.onSelectAllOrClear(PaneId.LEFT)
-        assertEquals(1, vm.uiState.value.leftPane.selectedCount)
-        assertTrue(vm.uiState.value.leftPane.isAllInFocusedDirSelected)
-        assertTrue(vm.uiState.value.leftPane.isClearActionMode)
+            // Select All in focused dir (Download -> app.apk)
+            assertFalse(vm.uiState.value.leftPane.isClearActionMode)
+            vm.onSelectAllOrClear(PaneId.LEFT)
+            assertEquals(1, vm.uiState.value.leftPane.selectedCount)
+            assertTrue(vm.uiState.value.leftPane.isAllInFocusedDirSelected)
+            assertTrue(vm.uiState.value.leftPane.isClearActionMode)
 
-        // Clear selection
-        vm.onSelectAllOrClear(PaneId.LEFT)
-        assertEquals(0, vm.uiState.value.leftPane.selectedCount)
-        assertFalse(vm.uiState.value.leftPane.isClearActionMode)
+            // Clear selection
+            vm.onSelectAllOrClear(PaneId.LEFT)
+            assertEquals(0, vm.uiState.value.leftPane.selectedCount)
+            assertFalse(vm.uiState.value.leftPane.isClearActionMode)
 
-        // Up Dir collapses Download and returns focus to Internal Storage
-        vm.onUpDir(PaneId.LEFT)
-        assertEquals("/storage/emulated/0", vm.uiState.value.leftPane.focusedPath)
-        assertFalse(vm.uiState.value.leftPane.nodes.any { it.file.name == "app.apk" })
+            // Up Dir collapses Download and returns focus to Internal Storage
+            vm.onUpDir(PaneId.LEFT)
+            assertEquals("/storage/emulated/0", vm.uiState.value.leftPane.focusedPath)
+            assertFalse(vm.uiState.value.leftPane.nodes.any { it.file.name == "app.apk" })
+        } finally {
+            env.close()
+        }
     }
 
     @Test
     fun switchActivePaneAndEmitPhaseEvents() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val vm = createViewModel(backgroundScope, dispatcher)
+        val env = createTestEnv(backgroundScope, dispatcher)
+        val vm = env.viewModel
+        var job: Job? = null
+        var netJob: Job? = null
 
-        assertEquals(PaneId.LEFT, vm.uiState.value.activePane)
-        vm.toggleActivePane()
-        assertEquals(PaneId.RIGHT, vm.uiState.value.activePane)
-        vm.setActivePane(PaneId.LEFT)
-        assertEquals(PaneId.LEFT, vm.uiState.value.activePane)
+        try {
+            assertEquals(PaneId.LEFT, vm.uiState.value.activePane)
+            vm.toggleActivePane()
+            assertEquals(PaneId.RIGHT, vm.uiState.value.activePane)
+            vm.setActivePane(PaneId.LEFT)
+            assertEquals(PaneId.LEFT, vm.uiState.value.activePane)
 
-        var received: UiEvent? = null
-        val job = launch(dispatcher) {
-            received = vm.events.first()
+            var received: UiEvent? = null
+            job = launch(dispatcher) {
+                received = vm.events.first()
+            }
+            advanceUntilIdle()
+            vm.onAboutClick()
+            advanceUntilIdle()
+            job.join()
+
+            assertTrue(received is UiEvent.ShowSnackbar)
+            assertTrue((received as UiEvent.ShowSnackbar).message.contains("Phase 2"))
+
+            var netEvent: UiEvent? = null
+            netJob = launch(dispatcher) {
+                netEvent = vm.events.first()
+            }
+            advanceUntilIdle()
+            vm.onNetworkSectionClick(RootNetworkSection.SMB)
+            advanceUntilIdle()
+            netJob.join()
+
+            assertTrue(netEvent is UiEvent.ShowSnackbar)
+            assertTrue((netEvent as UiEvent.ShowSnackbar).message.contains("Phase 3"))
+        } finally {
+            job?.cancelAndJoin()
+            netJob?.cancelAndJoin()
+            env.close()
         }
-        advanceUntilIdle()
-        vm.onAboutClick()
-        advanceUntilIdle()
-        job.join()
-
-        assertTrue(received is UiEvent.ShowSnackbar)
-        assertTrue((received as UiEvent.ShowSnackbar).message.contains("Phase 2"))
-
-        var netEvent: UiEvent? = null
-        val netJob = launch(dispatcher) {
-            netEvent = vm.events.first()
-        }
-        advanceUntilIdle()
-        vm.onNetworkSectionClick(RootNetworkSection.SMB)
-        advanceUntilIdle()
-        netJob.join()
-
-        assertTrue(netEvent is UiEvent.ShowSnackbar)
-        assertTrue((netEvent as UiEvent.ShowSnackbar).message.contains("Phase 3"))
     }
 
     @Test
     fun newFolderValidatesNamesAndCreatesDirectory() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val (vm, provider) = createViewModelWithProvider(backgroundScope, dispatcher)
+        val env = createTestEnv(backgroundScope, dispatcher)
+        val vm = env.viewModel
+        val provider = env.provider
 
-        vm.onPermissionChanged(true)
-        advanceUntilIdle()
-
-        vm.onNewFolderClick()
-        val initialDialog = vm.uiState.value.fileOpDialog
-        assertTrue(initialDialog is FileOpDialogState.NewFolder)
-        assertEquals("/storage/emulated/0", (initialDialog as FileOpDialogState.NewFolder).parentPath)
-        assertNull(initialDialog.error)
-
-        // Invalid names rejected without calling provider
-        for (invalid in listOf("", "   ", "a/b", ".", "..")) {
-            vm.onNewFolderConfirm(invalid)
+        try {
+            vm.onPermissionChanged(true)
             advanceUntilIdle()
-            val dialog = vm.uiState.value.fileOpDialog as? FileOpDialogState.NewFolder
-            assertNotNull("Dialog should stay open for invalid name '$invalid'", dialog)
-            assertNotNull("Dialog should show error for invalid name '$invalid'", dialog?.error)
+
+            vm.onNewFolderClick()
+            val initialDialog = vm.uiState.value.fileOpDialog
+            assertTrue(initialDialog is FileOpDialogState.NewFolder)
+            assertEquals("/storage/emulated/0", (initialDialog as FileOpDialogState.NewFolder).parentPath)
+            assertNull(initialDialog.error)
+
+            // Invalid names rejected without calling provider
+            for (invalid in listOf("", "   ", "a/b", ".", "..")) {
+                vm.onNewFolderConfirm(invalid)
+                advanceUntilIdle()
+                val dialog = vm.uiState.value.fileOpDialog as? FileOpDialogState.NewFolder
+                assertNotNull("Dialog should stay open for invalid name '$invalid'", dialog)
+                assertNotNull("Dialog should show error for invalid name '$invalid'", dialog?.error)
+            }
+            assertTrue(provider.createdDirectories.isEmpty())
+
+            // Existing target name rejected inline
+            vm.onNewFolderConfirm("Download")
+            advanceUntilIdle()
+            val existsDialog = vm.uiState.value.fileOpDialog as? FileOpDialogState.NewFolder
+            assertNotNull(existsDialog)
+            assertNotNull(existsDialog?.error)
+            assertTrue(provider.createdDirectories.isEmpty())
+
+            // Valid name creates directory and closes dialog
+            vm.onNewFolderConfirm("sub_test")
+            advanceUntilIdle()
+            assertEquals(listOf("/storage/emulated/0/sub_test"), provider.createdDirectories)
+            assertNull(vm.uiState.value.fileOpDialog)
+        } finally {
+            env.close()
         }
-        assertTrue(provider.createdDirectories.isEmpty())
-
-        // Existing target name rejected inline
-        vm.onNewFolderConfirm("Download")
-        advanceUntilIdle()
-        val existsDialog = vm.uiState.value.fileOpDialog as? FileOpDialogState.NewFolder
-        assertNotNull(existsDialog)
-        assertNotNull(existsDialog?.error)
-        assertTrue(provider.createdDirectories.isEmpty())
-
-        // Valid name creates directory and closes dialog
-        vm.onNewFolderConfirm("sub_test")
-        advanceUntilIdle()
-        assertEquals(listOf("/storage/emulated/0/sub_test"), provider.createdDirectories)
-        assertNull(vm.uiState.value.fileOpDialog)
     }
 
     @Test
     fun renameRequiresSingleSelectionValidatesAndRenames() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val (vm, provider) = createViewModelWithProvider(backgroundScope, dispatcher)
+        val env = createTestEnv(backgroundScope, dispatcher)
+        val vm = env.viewModel
+        val provider = env.provider
+        var zeroJob: Job? = null
+        var multiJob: Job? = null
 
-        vm.onPermissionChanged(true)
-        advanceUntilIdle()
-
-        // 0 items selected -> snackbar, no dialog
-        var zeroEvent: UiEvent? = null
-        val zeroJob = launch(dispatcher) { zeroEvent = vm.events.first() }
-        advanceUntilIdle()
-        vm.onRenameClick()
-        advanceUntilIdle()
-        zeroJob.join()
-        assertTrue(zeroEvent is UiEvent.ShowSnackbar)
-        assertNull(vm.uiState.value.fileOpDialog)
-
-        // >1 items selected -> snackbar, no dialog
-        val downloadNode = vm.uiState.value.leftPane.nodes.first { it.file.name == "Download" }
-        val notesNode = vm.uiState.value.leftPane.nodes.first { it.file.name == "notes.txt" }
-        vm.onNodeCheckboxToggle(PaneId.LEFT, downloadNode.id)
-        vm.onNodeCheckboxToggle(PaneId.LEFT, notesNode.id)
-
-        var multiEvent: UiEvent? = null
-        val multiJob = launch(dispatcher) { multiEvent = vm.events.first() }
-        advanceUntilIdle()
-        vm.onRenameClick()
-        advanceUntilIdle()
-        multiJob.join()
-        assertTrue(multiEvent is UiEvent.ShowSnackbar)
-        assertNull(vm.uiState.value.fileOpDialog)
-
-        // Exactly 1 item selected -> opens Rename dialog
-        vm.onNodeCheckboxToggle(PaneId.LEFT, downloadNode.id) // unselect Download, keep notes.txt
-        vm.onRenameClick()
-        val renameDialog = vm.uiState.value.fileOpDialog as? FileOpDialogState.Rename
-        assertNotNull(renameDialog)
-        assertEquals("notes.txt", renameDialog?.file?.name)
-
-        // Invalid names rejected
-        for (invalid in listOf("", "a/b", "..")) {
-            vm.onRenameConfirm(invalid)
+        try {
+            vm.onPermissionChanged(true)
             advanceUntilIdle()
-            val dialog = vm.uiState.value.fileOpDialog as? FileOpDialogState.Rename
-            assertNotNull(dialog)
-            assertNotNull(dialog?.error)
+
+            // 0 items selected -> snackbar, no dialog
+            var zeroEvent: UiEvent? = null
+            zeroJob = launch(dispatcher) { zeroEvent = vm.events.first() }
+            advanceUntilIdle()
+            vm.onRenameClick()
+            advanceUntilIdle()
+            zeroJob.join()
+            assertTrue(zeroEvent is UiEvent.ShowSnackbar)
+            assertNull(vm.uiState.value.fileOpDialog)
+
+            // >1 items selected -> snackbar, no dialog
+            val downloadNode = vm.uiState.value.leftPane.nodes.first { it.file.name == "Download" }
+            val notesNode = vm.uiState.value.leftPane.nodes.first { it.file.name == "notes.txt" }
+            vm.onNodeCheckboxToggle(PaneId.LEFT, downloadNode.id)
+            vm.onNodeCheckboxToggle(PaneId.LEFT, notesNode.id)
+
+            var multiEvent: UiEvent? = null
+            multiJob = launch(dispatcher) { multiEvent = vm.events.first() }
+            advanceUntilIdle()
+            vm.onRenameClick()
+            advanceUntilIdle()
+            multiJob.join()
+            assertTrue(multiEvent is UiEvent.ShowSnackbar)
+            assertNull(vm.uiState.value.fileOpDialog)
+
+            // Exactly 1 item selected -> opens Rename dialog
+            vm.onNodeCheckboxToggle(PaneId.LEFT, downloadNode.id) // unselect Download, keep notes.txt
+            vm.onRenameClick()
+            val renameDialog = vm.uiState.value.fileOpDialog as? FileOpDialogState.Rename
+            assertNotNull(renameDialog)
+            assertEquals("notes.txt", renameDialog?.file?.name)
+
+            // Invalid names rejected
+            for (invalid in listOf("", "a/b", "..")) {
+                vm.onRenameConfirm(invalid)
+                advanceUntilIdle()
+                val dialog = vm.uiState.value.fileOpDialog as? FileOpDialogState.Rename
+                assertNotNull(dialog)
+                assertNotNull(dialog?.error)
+            }
+            assertTrue(provider.renamedPaths.isEmpty())
+
+            // Same name closes dialog without provider call
+            vm.onRenameConfirm("notes.txt")
+            advanceUntilIdle()
+            assertNull(vm.uiState.value.fileOpDialog)
+            assertTrue(provider.renamedPaths.isEmpty())
+
+            // Reopen and rename to valid new name
+            vm.onRenameClick()
+            vm.onRenameConfirm("notes_renamed.txt")
+            advanceUntilIdle()
+            assertEquals(
+                listOf("/storage/emulated/0/notes.txt" to "/storage/emulated/0/notes_renamed.txt"),
+                provider.renamedPaths
+            )
+            assertNull(vm.uiState.value.fileOpDialog)
+            assertEquals(0, vm.uiState.value.leftPane.selectedCount)
+        } finally {
+            zeroJob?.cancelAndJoin()
+            multiJob?.cancelAndJoin()
+            env.close()
         }
-        assertTrue(provider.renamedPaths.isEmpty())
-
-        // Same name closes dialog without provider call
-        vm.onRenameConfirm("notes.txt")
-        advanceUntilIdle()
-        assertNull(vm.uiState.value.fileOpDialog)
-        assertTrue(provider.renamedPaths.isEmpty())
-
-        // Reopen and rename to valid new name
-        vm.onRenameClick()
-        vm.onRenameConfirm("notes_renamed.txt")
-        advanceUntilIdle()
-        assertEquals(
-            listOf("/storage/emulated/0/notes.txt" to "/storage/emulated/0/notes_renamed.txt"),
-            provider.renamedPaths
-        )
-        assertNull(vm.uiState.value.fileOpDialog)
-        assertEquals(0, vm.uiState.value.leftPane.selectedCount)
     }
 
     @Test
     fun deleteShowsConfirmDialogAndDeletesRecursivelyForDirectories() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val (vm, provider) = createViewModelWithProvider(backgroundScope, dispatcher)
+        val env = createTestEnv(backgroundScope, dispatcher)
+        val vm = env.viewModel
+        val provider = env.provider
 
-        vm.onPermissionChanged(true)
-        advanceUntilIdle()
+        try {
+            vm.onPermissionChanged(true)
+            advanceUntilIdle()
 
-        // No selection -> no dialog
-        vm.onDeleteClick()
-        assertNull(vm.uiState.value.fileOpDialog)
+            // No selection -> no dialog
+            vm.onDeleteClick()
+            assertNull(vm.uiState.value.fileOpDialog)
 
-        // Select 1 file + 1 directory
-        val downloadNode = vm.uiState.value.leftPane.nodes.first { it.file.name == "Download" }
-        val notesNode = vm.uiState.value.leftPane.nodes.first { it.file.name == "notes.txt" }
-        vm.onNodeCheckboxToggle(PaneId.LEFT, downloadNode.id)
-        vm.onNodeCheckboxToggle(PaneId.LEFT, notesNode.id)
+            // Select 1 file + 1 directory
+            val downloadNode = vm.uiState.value.leftPane.nodes.first { it.file.name == "Download" }
+            val notesNode = vm.uiState.value.leftPane.nodes.first { it.file.name == "notes.txt" }
+            vm.onNodeCheckboxToggle(PaneId.LEFT, downloadNode.id)
+            vm.onNodeCheckboxToggle(PaneId.LEFT, notesNode.id)
 
-        vm.onDeleteClick()
-        val confirmDialog = vm.uiState.value.fileOpDialog as? FileOpDialogState.DeleteConfirm
-        assertNotNull(confirmDialog)
-        assertEquals(2, confirmDialog?.items?.size)
-        assertTrue(confirmDialog?.hasDirectories == true)
+            vm.onDeleteClick()
+            val confirmDialog = vm.uiState.value.fileOpDialog as? FileOpDialogState.DeleteConfirm
+            assertNotNull(confirmDialog)
+            assertEquals(2, confirmDialog?.items?.size)
+            assertTrue(confirmDialog?.hasDirectories == true)
 
-        vm.onDeleteConfirm()
-        advanceUntilIdle()
+            vm.onDeleteConfirm()
+            advanceUntilIdle()
 
-        assertEquals(
-            listOf(
-                "/storage/emulated/0/Download" to true,
-                "/storage/emulated/0/notes.txt" to false
-            ),
-            provider.deletedPaths
-        )
-        assertNull(vm.uiState.value.fileOpDialog)
-        assertEquals(0, vm.uiState.value.leftPane.selectedCount)
+            assertEquals(
+                listOf(
+                    "/storage/emulated/0/Download" to true,
+                    "/storage/emulated/0/notes.txt" to false
+                ),
+                provider.deletedPaths
+            )
+            assertNull(vm.uiState.value.fileOpDialog)
+            assertEquals(0, vm.uiState.value.leftPane.selectedCount)
+        } finally {
+            env.close()
+        }
     }
 
     @Test
     fun clipboardClipRequiresSelectionAndClearResetsState() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val (vm, _) = createViewModelWithProvider(backgroundScope, dispatcher)
+        val env = createTestEnv(backgroundScope, dispatcher)
+        val vm = env.viewModel
 
-        vm.onPermissionChanged(true)
-        advanceUntilIdle()
+        try {
+            vm.onPermissionChanged(true)
+            advanceUntilIdle()
 
-        // Without selection -> clipboard stays empty
-        vm.onClipClick()
-        assertFalse(vm.uiState.value.hasClipboardItems)
-        assertNull(vm.uiState.value.clipboard)
+            // Without selection -> clipboard stays empty
+            vm.onClipClick()
+            assertFalse(vm.uiState.value.hasClipboardItems)
+            assertNull(vm.uiState.value.clipboard)
 
-        // With selection -> clipboard populated with COPY operation
-        val notesNode = vm.uiState.value.leftPane.nodes.first { it.file.name == "notes.txt" }
-        vm.onNodeCheckboxToggle(PaneId.LEFT, notesNode.id)
-        vm.onClipClick()
+            // With selection -> clipboard populated with COPY operation
+            val notesNode = vm.uiState.value.leftPane.nodes.first { it.file.name == "notes.txt" }
+            vm.onNodeCheckboxToggle(PaneId.LEFT, notesNode.id)
+            vm.onClipClick()
 
-        assertTrue(vm.uiState.value.hasClipboardItems)
-        val clipboard = vm.uiState.value.clipboard
-        assertNotNull(clipboard)
-        assertEquals(listOf(notesNode.file), clipboard?.items)
-        assertEquals("local", clipboard?.sourceProviderId)
-        assertEquals(ClipboardOperation.COPY, clipboard?.operation)
+            assertTrue(vm.uiState.value.hasClipboardItems)
+            val clipboard = vm.uiState.value.clipboard
+            assertNotNull(clipboard)
+            assertEquals(listOf(notesNode.file), clipboard?.items)
+            assertEquals("local", clipboard?.sourceProviderId)
+            assertEquals(ClipboardOperation.COPY, clipboard?.operation)
 
-        // Clear clipboard
-        vm.onClearClipboard()
-        assertFalse(vm.uiState.value.hasClipboardItems)
-        assertNull(vm.uiState.value.clipboard)
+            // Clear clipboard
+            vm.onClearClipboard()
+            assertFalse(vm.uiState.value.hasClipboardItems)
+            assertNull(vm.uiState.value.clipboard)
+        } finally {
+            env.close()
+        }
     }
 
     @Test
@@ -427,23 +466,29 @@ class DualPaneViewModelTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val env = createTestEnv(backgroundScope, dispatcher)
         val vm = env.viewModel
+        var job: Job? = null
 
-        vm.onPermissionChanged(true)
-        advanceUntilIdle()
+        try {
+            vm.onPermissionChanged(true)
+            advanceUntilIdle()
 
-        var event: UiEvent? = null
-        val job = launch(dispatcher) {
-            event = vm.events.first()
+            var event: UiEvent? = null
+            job = launch(dispatcher) {
+                event = vm.events.first()
+            }
+            advanceUntilIdle()
+            vm.onCopyClick()
+            advanceUntilIdle()
+            job.join()
+
+            assertTrue(event is UiEvent.ShowSnackbar)
+            assertTrue((event as UiEvent.ShowSnackbar).message.contains("Pilih item"))
+            assertEquals(0, env.serviceStartCount())
+            assertTrue(env.provider.openedOutputs.isEmpty())
+        } finally {
+            job?.cancelAndJoin()
+            env.close()
         }
-        advanceUntilIdle()
-        vm.onCopyClick()
-        advanceUntilIdle()
-        job.join()
-
-        assertTrue(event is UiEvent.ShowSnackbar)
-        assertTrue((event as UiEvent.ShowSnackbar).message.contains("Pilih item"))
-        assertEquals(0, env.serviceStartCount())
-        assertTrue(env.provider.openedOutputs.isEmpty())
     }
 
     @Test
@@ -452,26 +497,30 @@ class DualPaneViewModelTest {
         val env = createTestEnv(backgroundScope, dispatcher)
         val vm = env.viewModel
 
-        vm.onPermissionChanged(true)
-        advanceUntilIdle()
+        try {
+            vm.onPermissionChanged(true)
+            advanceUntilIdle()
 
-        // Focus RIGHT pane on /storage/emulated/0/Download
-        val rightDownload = vm.uiState.value.rightPane.nodes.first { it.file.name == "Download" }
-        vm.onNodeClick(PaneId.RIGHT, rightDownload)
-        advanceUntilIdle()
-        assertEquals("/storage/emulated/0/Download", vm.uiState.value.rightPane.focusedPath)
+            // Focus RIGHT pane on /storage/emulated/0/Download
+            val rightDownload = vm.uiState.value.rightPane.nodes.first { it.file.name == "Download" }
+            vm.onNodeClick(PaneId.RIGHT, rightDownload)
+            advanceUntilIdle()
+            assertEquals("/storage/emulated/0/Download", vm.uiState.value.rightPane.focusedPath)
 
-        // Select notes.txt on LEFT pane (also switches active pane back to LEFT)
-        val leftNotes = vm.uiState.value.leftPane.nodes.first { it.file.name == "notes.txt" }
-        vm.onNodeCheckboxToggle(PaneId.LEFT, leftNotes.id)
-        assertEquals(PaneId.LEFT, vm.uiState.value.activePane)
+            // Select notes.txt on LEFT pane (also switches active pane back to LEFT)
+            val leftNotes = vm.uiState.value.leftPane.nodes.first { it.file.name == "notes.txt" }
+            vm.onNodeCheckboxToggle(PaneId.LEFT, leftNotes.id)
+            assertEquals(PaneId.LEFT, vm.uiState.value.activePane)
 
-        vm.onCopyClick()
-        advanceUntilIdle()
+            vm.onCopyClick()
+            advanceUntilIdle()
 
-        assertEquals(1, env.serviceStartCount())
-        assertTrue(env.provider.openedOutputs.contains("/storage/emulated/0/Download/notes.txt"))
-        assertEquals(0, vm.uiState.value.leftPane.selectedCount)
+            assertEquals(1, env.serviceStartCount())
+            assertTrue(env.provider.openedOutputs.contains("/storage/emulated/0/Download/notes.txt"))
+            assertEquals(0, vm.uiState.value.leftPane.selectedCount)
+        } finally {
+            env.close()
+        }
     }
 
     @Test
@@ -495,9 +544,10 @@ class DualPaneViewModelTest {
             override fun getVolumes(): List<StorageVolumeInfo> = listOf(localVolume)
         }
         var serviceStarts = 0
+        val queueScope = CoroutineScope(SupervisorJob() + dispatcher)
         val queueManager = TransferQueueManager(
             vfsProvider = localProvider,
-            scope = CoroutineScope(SupervisorJob() + dispatcher),
+            scope = queueScope,
             ioDispatcher = dispatcher
         )
         val vm = DualPaneViewModel(
@@ -509,33 +559,38 @@ class DualPaneViewModelTest {
             ioDispatcher = dispatcher
         )
 
-        vm.onPermissionChanged(true)
-        advanceUntilIdle()
+        try {
+            vm.onPermissionChanged(true)
+            advanceUntilIdle()
 
-        // Expand src on LEFT pane, select sample.txt, and clip
-        val leftSrc = vm.uiState.value.leftPane.nodes.first { it.file.name == "src" }
-        vm.onNodeClick(PaneId.LEFT, leftSrc)
-        advanceUntilIdle()
-        val sampleNode = vm.uiState.value.leftPane.nodes.first { it.file.name == "sample.txt" }
-        vm.onNodeCheckboxToggle(PaneId.LEFT, sampleNode.id)
-        vm.onClipClick()
-        assertTrue(vm.uiState.value.hasClipboardItems)
+            // Expand src on LEFT pane, select sample.txt, and clip
+            val leftSrc = vm.uiState.value.leftPane.nodes.first { it.file.name == "src" }
+            vm.onNodeClick(PaneId.LEFT, leftSrc)
+            advanceUntilIdle()
+            val sampleNode = vm.uiState.value.leftPane.nodes.first { it.file.name == "sample.txt" }
+            vm.onNodeCheckboxToggle(PaneId.LEFT, sampleNode.id)
+            vm.onClipClick()
+            assertTrue(vm.uiState.value.hasClipboardItems)
 
-        // Switch to RIGHT pane, focus dst, and paste
-        val rightDst = vm.uiState.value.rightPane.nodes.first { it.file.name == "dst" }
-        vm.onNodeClick(PaneId.RIGHT, rightDst)
-        advanceUntilIdle()
-        assertEquals(PaneId.RIGHT, vm.uiState.value.activePane)
-        assertEquals(dstDir.absolutePath, vm.uiState.value.rightPane.focusedPath)
+            // Switch to RIGHT pane, focus dst, and paste
+            val rightDst = vm.uiState.value.rightPane.nodes.first { it.file.name == "dst" }
+            vm.onNodeClick(PaneId.RIGHT, rightDst)
+            advanceUntilIdle()
+            assertEquals(PaneId.RIGHT, vm.uiState.value.activePane)
+            assertEquals(dstDir.absolutePath, vm.uiState.value.rightPane.focusedPath)
 
-        vm.onPasteClick()
-        advanceUntilIdle()
+            vm.onPasteClick()
+            advanceUntilIdle()
 
-        val copiedFile = File(dstDir, "sample.txt")
-        assertEquals(1, serviceStarts)
-        assertTrue(copiedFile.exists())
-        assertEquals("hello kangfilex", copiedFile.readText())
-        assertTrue(sourceFile.exists())
+            val copiedFile = File(dstDir, "sample.txt")
+            assertEquals(1, serviceStarts)
+            assertTrue(copiedFile.exists())
+            assertEquals("hello kangfilex", copiedFile.readText())
+            assertTrue(sourceFile.exists())
+        } finally {
+            vm.viewModelScope.coroutineContext[Job]?.cancelAndJoin()
+            queueScope.coroutineContext[Job]?.cancelAndJoin()
+        }
     }
 
     @Test
@@ -559,9 +614,10 @@ class DualPaneViewModelTest {
             override fun getVolumes(): List<StorageVolumeInfo> = listOf(localVolume)
         }
         var serviceStarts = 0
+        val queueScope = CoroutineScope(SupervisorJob() + dispatcher)
         val queueManager = TransferQueueManager(
             vfsProvider = localProvider,
-            scope = CoroutineScope(SupervisorJob() + dispatcher),
+            scope = queueScope,
             ioDispatcher = dispatcher
         )
         val vm = DualPaneViewModel(
@@ -573,31 +629,36 @@ class DualPaneViewModelTest {
             ioDispatcher = dispatcher
         )
 
-        vm.onPermissionChanged(true)
-        advanceUntilIdle()
+        try {
+            vm.onPermissionChanged(true)
+            advanceUntilIdle()
 
-        // Focus RIGHT pane on dst
-        val rightDst = vm.uiState.value.rightPane.nodes.first { it.file.name == "dst" }
-        vm.onNodeClick(PaneId.RIGHT, rightDst)
-        advanceUntilIdle()
+            // Focus RIGHT pane on dst
+            val rightDst = vm.uiState.value.rightPane.nodes.first { it.file.name == "dst" }
+            vm.onNodeClick(PaneId.RIGHT, rightDst)
+            advanceUntilIdle()
 
-        // Expand src on LEFT pane and select report.txt
-        val leftSrc = vm.uiState.value.leftPane.nodes.first { it.file.name == "src" }
-        vm.onNodeClick(PaneId.LEFT, leftSrc)
-        advanceUntilIdle()
-        val reportNode = vm.uiState.value.leftPane.nodes.first { it.file.name == "report.txt" }
-        vm.onNodeCheckboxToggle(PaneId.LEFT, reportNode.id)
-        assertEquals(PaneId.LEFT, vm.uiState.value.activePane)
+            // Expand src on LEFT pane and select report.txt
+            val leftSrc = vm.uiState.value.leftPane.nodes.first { it.file.name == "src" }
+            vm.onNodeClick(PaneId.LEFT, leftSrc)
+            advanceUntilIdle()
+            val reportNode = vm.uiState.value.leftPane.nodes.first { it.file.name == "report.txt" }
+            vm.onNodeCheckboxToggle(PaneId.LEFT, reportNode.id)
+            assertEquals(PaneId.LEFT, vm.uiState.value.activePane)
 
-        vm.onMoveClick()
-        advanceUntilIdle()
+            vm.onMoveClick()
+            advanceUntilIdle()
 
-        val movedFile = File(dstDir, "report.txt")
-        assertEquals(1, serviceStarts)
-        assertTrue(movedFile.exists())
-        assertEquals("move me", movedFile.readText())
-        assertFalse(sourceFile.exists())
-        assertEquals(0, vm.uiState.value.leftPane.selectedCount)
+            val movedFile = File(dstDir, "report.txt")
+            assertEquals(1, serviceStarts)
+            assertTrue(movedFile.exists())
+            assertEquals("move me", movedFile.readText())
+            assertFalse(sourceFile.exists())
+            assertEquals(0, vm.uiState.value.leftPane.selectedCount)
+        } finally {
+            vm.viewModelScope.coroutineContext[Job]?.cancelAndJoin()
+            queueScope.coroutineContext[Job]?.cancelAndJoin()
+        }
     }
 
     @Test
@@ -606,164 +667,186 @@ class DualPaneViewModelTest {
         val env = createTestEnv(backgroundScope, dispatcher)
         val vm = env.viewModel
 
-        vm.onPermissionChanged(true)
-        advanceUntilIdle()
+        try {
+            vm.onPermissionChanged(true)
+            advanceUntilIdle()
 
-        // Focus RIGHT pane on /storage/emulated/0/Download
-        val rightDownload = vm.uiState.value.rightPane.nodes.first { it.file.name == "Download" }
-        vm.onNodeClick(PaneId.RIGHT, rightDownload)
-        advanceUntilIdle()
+            // Focus RIGHT pane on /storage/emulated/0/Download
+            val rightDownload = vm.uiState.value.rightPane.nodes.first { it.file.name == "Download" }
+            vm.onNodeClick(PaneId.RIGHT, rightDownload)
+            advanceUntilIdle()
 
-        // 1. Select notes.txt on LEFT pane and click Copy -> selection cleared immediately before outcome
-        val leftNotes = vm.uiState.value.leftPane.nodes.first { it.file.name == "notes.txt" }
-        vm.onNodeCheckboxToggle(PaneId.LEFT, leftNotes.id)
-        assertEquals(1, vm.uiState.value.leftPane.selectedCount)
+            // 1. Select notes.txt on LEFT pane and click Copy -> selection cleared immediately before outcome
+            val leftNotes = vm.uiState.value.leftPane.nodes.first { it.file.name == "notes.txt" }
+            vm.onNodeCheckboxToggle(PaneId.LEFT, leftNotes.id)
+            assertEquals(1, vm.uiState.value.leftPane.selectedCount)
 
-        vm.onCopyClick()
-        assertEquals(0, vm.uiState.value.leftPane.selectedCount)
-        assertTrue(vm.uiState.value.leftPane.selectedIds.isEmpty())
-        assertFalse(vm.uiState.value.leftPane.isClearActionMode)
+            vm.onCopyClick()
+            assertEquals(0, vm.uiState.value.leftPane.selectedCount)
+            assertTrue(vm.uiState.value.leftPane.selectedIds.isEmpty())
+            assertFalse(vm.uiState.value.leftPane.isClearActionMode)
 
-        // Let first copy finish so /storage/emulated/0/Download/notes.txt exists for conflict
-        advanceUntilIdle()
+            // Let first copy finish so /storage/emulated/0/Download/notes.txt exists for conflict
+            advanceUntilIdle()
 
-        // 2. Start a second copy that pauses on conflict (keeps activeJob busy)
-        vm.onNodeCheckboxToggle(PaneId.LEFT, leftNotes.id)
-        vm.onCopyClick()
-        advanceUntilIdle()
-        assertNotNull(vm.transferState.value.activeJob)
-        assertNotNull(vm.transferState.value.pendingConflict)
+            // 2. Start a second copy that pauses on conflict (keeps activeJob busy)
+            vm.onNodeCheckboxToggle(PaneId.LEFT, leftNotes.id)
+            vm.onCopyClick()
+            advanceUntilIdle()
+            assertNotNull(vm.transferState.value.activeJob)
+            assertNotNull(vm.transferState.value.pendingConflict)
 
-        // 3. While job is active, select item and enqueue another copy -> selection still cleared immediately
-        vm.onNodeCheckboxToggle(PaneId.LEFT, leftNotes.id)
-        assertEquals(1, vm.uiState.value.leftPane.selectedCount)
+            // 3. While job is active, select item and enqueue another copy -> selection still cleared immediately
+            vm.onNodeCheckboxToggle(PaneId.LEFT, leftNotes.id)
+            assertEquals(1, vm.uiState.value.leftPane.selectedCount)
 
-        vm.onCopyClick()
-        assertEquals(0, vm.uiState.value.leftPane.selectedCount)
-        assertTrue(vm.uiState.value.leftPane.selectedIds.isEmpty())
-        assertFalse(vm.uiState.value.leftPane.isClearActionMode)
-        assertEquals(1, vm.transferState.value.queuedCount)
+            vm.onCopyClick()
+            assertEquals(0, vm.uiState.value.leftPane.selectedCount)
+            assertTrue(vm.uiState.value.leftPane.selectedIds.isEmpty())
+            assertFalse(vm.uiState.value.leftPane.isClearActionMode)
+            assertEquals(1, vm.transferState.value.queuedCount)
 
-        env.transferQueueManager.cancelAll()
-        advanceUntilIdle()
+            env.transferQueueManager.cancelAll()
+            advanceUntilIdle()
+        } finally {
+            env.close()
+        }
     }
 
     @Test
     fun renameCaseOnlyDelegatesToProviderWhenTargetExistsWhileOtherExistingNameFails() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val (vm, provider) = createViewModelWithProvider(backgroundScope, dispatcher)
+        val env = createTestEnv(backgroundScope, dispatcher)
+        val vm = env.viewModel
+        val provider = env.provider
 
-        vm.onPermissionChanged(true)
-        advanceUntilIdle()
+        try {
+            vm.onPermissionChanged(true)
+            advanceUntilIdle()
 
-        // Simulate case-insensitive FS where exists("/storage/emulated/0/NOTES.TXT") is true
-        provider.existingPaths.add("/storage/emulated/0/NOTES.TXT")
+            // Simulate case-insensitive FS where exists("/storage/emulated/0/NOTES.TXT") is true
+            provider.existingPaths.add("/storage/emulated/0/NOTES.TXT")
 
-        val notesNode = vm.uiState.value.leftPane.nodes.first { it.file.name == "notes.txt" }
-        vm.onNodeCheckboxToggle(PaneId.LEFT, notesNode.id)
-        vm.onRenameClick()
+            val notesNode = vm.uiState.value.leftPane.nodes.first { it.file.name == "notes.txt" }
+            vm.onNodeCheckboxToggle(PaneId.LEFT, notesNode.id)
+            vm.onRenameClick()
 
-        // Renaming to a different existing name still fails with "sudah ada"
-        vm.onRenameConfirm("Download")
-        advanceUntilIdle()
-        val conflictDialog = vm.uiState.value.fileOpDialog as? FileOpDialogState.Rename
-        assertNotNull(conflictDialog)
-        assertTrue(conflictDialog?.error?.contains("sudah ada") == true)
-        assertTrue(provider.renamedPaths.isEmpty())
+            // Renaming to a different existing name still fails with "sudah ada"
+            vm.onRenameConfirm("Download")
+            advanceUntilIdle()
+            val conflictDialog = vm.uiState.value.fileOpDialog as? FileOpDialogState.Rename
+            assertNotNull(conflictDialog)
+            assertTrue(conflictDialog?.error?.contains("sudah ada") == true)
+            assertTrue(provider.renamedPaths.isEmpty())
 
-        // Case-only rename bypasses ViewModel exists check and delegates to provider
-        vm.onRenameConfirm("NOTES.TXT")
-        advanceUntilIdle()
-        assertEquals(
-            listOf("/storage/emulated/0/notes.txt" to "/storage/emulated/0/NOTES.TXT"),
-            provider.renamedPaths
-        )
-        assertNull(vm.uiState.value.fileOpDialog)
-        assertEquals(0, vm.uiState.value.leftPane.selectedCount)
+            // Case-only rename bypasses ViewModel exists check and delegates to provider
+            vm.onRenameConfirm("NOTES.TXT")
+            advanceUntilIdle()
+            assertEquals(
+                listOf("/storage/emulated/0/notes.txt" to "/storage/emulated/0/NOTES.TXT"),
+                provider.renamedPaths
+            )
+            assertNull(vm.uiState.value.fileOpDialog)
+            assertEquals(0, vm.uiState.value.leftPane.selectedCount)
+        } finally {
+            env.close()
+        }
     }
 
     @Test
     fun refreshInvalidatesCollapsedFolderCacheSoReExpandLoadsFreshChildren() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val (vm, provider) = createViewModelWithProvider(backgroundScope, dispatcher)
+        val env = createTestEnv(backgroundScope, dispatcher)
+        val vm = env.viewModel
+        val provider = env.provider
         val downloadPath = "/storage/emulated/0/Download"
 
-        vm.onPermissionChanged(true)
-        advanceUntilIdle()
+        try {
+            vm.onPermissionChanged(true)
+            advanceUntilIdle()
 
-        // 1. Expand Download -> anak dimuat dari provider
-        val downloadNode = vm.uiState.value.leftPane.nodes.first { it.file.name == "Download" }
-        vm.onNodeClick(PaneId.LEFT, downloadNode)
-        advanceUntilIdle()
-        assertTrue(vm.uiState.value.leftPane.nodes.any { it.file.name == "app.apk" })
-        val callsAfterFirstExpand = provider.listFilesCalls.count { it == downloadPath }
-        assertEquals(1, callsAfterFirstExpand)
+            // 1. Expand Download -> anak dimuat dari provider
+            val downloadNode = vm.uiState.value.leftPane.nodes.first { it.file.name == "Download" }
+            vm.onNodeClick(PaneId.LEFT, downloadNode)
+            advanceUntilIdle()
+            assertTrue(vm.uiState.value.leftPane.nodes.any { it.file.name == "app.apk" })
+            val callsAfterFirstExpand = provider.listFilesCalls.count { it == downloadPath }
+            assertEquals(1, callsAfterFirstExpand)
 
-        // 2. Collapse Download dan pindahkan fokus ke root
-        vm.onUpDir(PaneId.LEFT)
-        assertEquals("/storage/emulated/0", vm.uiState.value.leftPane.focusedPath)
-        assertFalse(vm.uiState.value.leftPane.nodes.any { it.file.name == "app.apk" })
+            // 2. Collapse Download dan pindahkan fokus ke root
+            vm.onUpDir(PaneId.LEFT)
+            assertEquals("/storage/emulated/0", vm.uiState.value.leftPane.focusedPath)
+            assertFalse(vm.uiState.value.leftPane.nodes.any { it.file.name == "app.apk" })
 
-        // 3. Ubah isi Download di fake provider lalu refresh
-        provider.setChildren(
-            downloadPath,
-            listOf(
-                VfsFile("app.apk", "$downloadPath/app.apk", false, 2048L, 2000L, "local"),
-                VfsFile("FolderBaru", "$downloadPath/FolderBaru", true, 0L, 3000L, "local")
+            // 3. Ubah isi Download di fake provider lalu refresh
+            provider.setChildren(
+                downloadPath,
+                listOf(
+                    VfsFile("app.apk", "$downloadPath/app.apk", false, 2048L, 2000L, "local"),
+                    VfsFile("FolderBaru", "$downloadPath/FolderBaru", true, 0L, 3000L, "local")
+                )
             )
-        )
-        vm.onRefresh(PaneId.LEFT)
-        advanceUntilIdle()
-        assertEquals(callsAfterFirstExpand, provider.listFilesCalls.count { it == downloadPath })
+            vm.onRefresh(PaneId.LEFT)
+            advanceUntilIdle()
+            assertEquals(callsAfterFirstExpand, provider.listFilesCalls.count { it == downloadPath })
 
-        // 4. Expand Download lagi -> provider dipanggil ulang dan anak terbaru tampil
-        val collapsedDownload = vm.uiState.value.leftPane.nodes.first { it.file.name == "Download" }
-        vm.onNodeClick(PaneId.LEFT, collapsedDownload)
-        advanceUntilIdle()
+            // 4. Expand Download lagi -> provider dipanggil ulang dan anak terbaru tampil
+            val collapsedDownload = vm.uiState.value.leftPane.nodes.first { it.file.name == "Download" }
+            vm.onNodeClick(PaneId.LEFT, collapsedDownload)
+            advanceUntilIdle()
 
-        assertEquals(callsAfterFirstExpand + 1, provider.listFilesCalls.count { it == downloadPath })
-        val childNames = vm.uiState.value.leftPane.nodes.map { it.file.name }
-        assertTrue(childNames.contains("FolderBaru"))
-        assertTrue(childNames.contains("app.apk"))
+            assertEquals(callsAfterFirstExpand + 1, provider.listFilesCalls.count { it == downloadPath })
+            val childNames = vm.uiState.value.leftPane.nodes.map { it.file.name }
+            assertTrue(childNames.contains("FolderBaru"))
+            assertTrue(childNames.contains("app.apk"))
+        } finally {
+            env.close()
+        }
     }
 
     @Test
     fun refreshReloadsCollapsedFocusedFolderWithoutExpandingIt() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val (vm, provider) = createViewModelWithProvider(backgroundScope, dispatcher)
+        val env = createTestEnv(backgroundScope, dispatcher)
+        val vm = env.viewModel
+        val provider = env.provider
         val downloadPath = "/storage/emulated/0/Download"
 
-        vm.onPermissionChanged(true)
-        advanceUntilIdle()
+        try {
+            vm.onPermissionChanged(true)
+            advanceUntilIdle()
 
-        // Expand Download lalu klik lagi agar collapse tetapi fokus tetap di Download
-        val downloadNode = vm.uiState.value.leftPane.nodes.first { it.file.name == "Download" }
-        vm.onNodeClick(PaneId.LEFT, downloadNode)
-        advanceUntilIdle()
-        val expandedDownload = vm.uiState.value.leftPane.nodes.first { it.file.name == "Download" }
-        vm.onNodeClick(PaneId.LEFT, expandedDownload)
-        assertEquals(downloadPath, vm.uiState.value.leftPane.focusedPath)
-        assertFalse(vm.uiState.value.leftPane.nodes.first { it.file.name == "Download" }.isExpanded)
-        assertEquals(0 to 1, vm.uiState.value.leftPane.focusedDirChildCount)
+            // Expand Download lalu klik lagi agar collapse tetapi fokus tetap di Download
+            val downloadNode = vm.uiState.value.leftPane.nodes.first { it.file.name == "Download" }
+            vm.onNodeClick(PaneId.LEFT, downloadNode)
+            advanceUntilIdle()
+            val expandedDownload = vm.uiState.value.leftPane.nodes.first { it.file.name == "Download" }
+            vm.onNodeClick(PaneId.LEFT, expandedDownload)
+            assertEquals(downloadPath, vm.uiState.value.leftPane.focusedPath)
+            assertFalse(vm.uiState.value.leftPane.nodes.first { it.file.name == "Download" }.isExpanded)
+            assertEquals(0 to 1, vm.uiState.value.leftPane.focusedDirChildCount)
 
-        // Ubah isi Download di provider lalu refresh
-        provider.setChildren(
-            downloadPath,
-            listOf(
-                VfsFile("app.apk", "$downloadPath/app.apk", false, 2048L, 2000L, "local"),
-                VfsFile("Baru", "$downloadPath/Baru", true, 0L, 3000L, "local")
+            // Ubah isi Download di provider lalu refresh
+            provider.setChildren(
+                downloadPath,
+                listOf(
+                    VfsFile("app.apk", "$downloadPath/app.apk", false, 2048L, 2000L, "local"),
+                    VfsFile("Baru", "$downloadPath/Baru", true, 0L, 3000L, "local")
+                )
             )
-        )
-        vm.onRefresh(PaneId.LEFT)
-        advanceUntilIdle()
+            vm.onRefresh(PaneId.LEFT)
+            advanceUntilIdle()
 
-        // Tetap collapse, hitungan header fokus terbarui, dan expand langsung menampilkan data baru
-        val afterRefresh = vm.uiState.value.leftPane
-        assertFalse(afterRefresh.nodes.first { it.file.name == "Download" }.isExpanded)
-        assertEquals(1 to 1, afterRefresh.focusedDirChildCount)
+            // Tetap collapse, hitungan header fokus terbarui, dan expand langsung menampilkan data baru
+            val afterRefresh = vm.uiState.value.leftPane
+            assertFalse(afterRefresh.nodes.first { it.file.name == "Download" }.isExpanded)
+            assertEquals(1 to 1, afterRefresh.focusedDirChildCount)
 
-        vm.onNodeClick(PaneId.LEFT, afterRefresh.nodes.first { it.file.name == "Download" })
-        advanceUntilIdle()
-        assertTrue(vm.uiState.value.leftPane.nodes.any { it.file.name == "Baru" })
+            vm.onNodeClick(PaneId.LEFT, afterRefresh.nodes.first { it.file.name == "Download" })
+            advanceUntilIdle()
+            assertTrue(vm.uiState.value.leftPane.nodes.any { it.file.name == "Baru" })
+        } finally {
+            env.close()
+        }
     }
 }

@@ -76,49 +76,59 @@ fun ConflictResolutionDialog(
             )
         },
         text = {
+            val contentSpacing = if (isLandscape) 6.dp else 10.dp
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .padding(bottom = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                    .padding(bottom = if (isLandscape) 0.dp else 8.dp),
+                verticalArrangement = Arrangement.spacedBy(contentSpacing)
             ) {
-                Text(
-                    text = info.sourceFile.name,
-                    style = MaterialTheme.typography.bodyMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = KangColors.TextPrimary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(contentSpacing)
+                ) {
+                    Text(
+                        text = info.sourceFile.name,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = KangColors.TextPrimary,
+                        maxLines = if (isLandscape) 1 else 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
 
-                if (isLandscape) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
+                    if (isLandscape) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FileComparisonCard(
+                                label = "Sumber",
+                                file = info.sourceFile,
+                                compact = true,
+                                modifier = Modifier.weight(1f)
+                            )
+
+                            FileComparisonCard(
+                                label = "Tujuan",
+                                file = info.existingDest,
+                                compact = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    } else {
                         FileComparisonCard(
                             label = "Sumber",
-                            file = info.sourceFile,
-                            modifier = Modifier.weight(1f)
+                            file = info.sourceFile
                         )
 
                         FileComparisonCard(
                             label = "Tujuan",
-                            file = info.existingDest,
-                            modifier = Modifier.weight(1f)
+                            file = info.existingDest
                         )
                     }
-                } else {
-                    FileComparisonCard(
-                        label = "Sumber",
-                        file = info.sourceFile
-                    )
-
-                    FileComparisonCard(
-                        label = "Tujuan",
-                        file = info.existingDest
-                    )
                 }
 
                 HorizontalDivider(color = KangColors.Divider, thickness = 1.dp)
@@ -128,7 +138,7 @@ fun ConflictResolutionDialog(
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(6.dp))
                         .clickable { applyToAll = !applyToAll }
-                        .padding(vertical = 4.dp),
+                        .padding(vertical = if (isLandscape) 0.dp else 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Checkbox(
@@ -280,7 +290,8 @@ fun ConflictResolutionDialog(
 private fun FileComparisonCard(
     label: String,
     file: VfsFile?,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    compact: Boolean = false
 ) {
     val sizeText = when {
         file == null -> "tidak diketahui"
@@ -297,7 +308,10 @@ private fun FileComparisonCard(
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
             .background(KangColors.SurfaceElevated)
-            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .padding(
+                horizontal = if (compact) 10.dp else 12.dp,
+                vertical = if (compact) 6.dp else 8.dp
+            )
     ) {
         Text(
             text = label,
@@ -305,7 +319,7 @@ private fun FileComparisonCard(
             fontWeight = FontWeight.SemiBold,
             color = KangColors.AccentOrange
         )
-        Spacer(modifier = Modifier.height(4.dp))
+        Spacer(modifier = Modifier.height(if (compact) 2.dp else 4.dp))
         Text(
             text = "Ukuran: $sizeText",
             style = MaterialTheme.typography.bodySmall,

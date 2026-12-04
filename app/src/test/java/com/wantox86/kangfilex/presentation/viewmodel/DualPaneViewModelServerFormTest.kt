@@ -1,5 +1,6 @@
 package com.wantox86.kangfilex.presentation.viewmodel
 
+import androidx.lifecycle.viewModelScope
 import com.wantox86.kangfilex.data.db.ServerDao
 import com.wantox86.kangfilex.data.db.ServerEntity
 import com.wantox86.kangfilex.data.local.StorageVolumeProvider
@@ -21,7 +22,9 @@ import com.wantox86.kangfilex.presentation.model.ServerFormState
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -132,8 +135,14 @@ class DualPaneViewModelServerFormTest {
         val repository: ServerRepository,
         val vault: FakeCredentialVault,
         val registry: VfsProviderRegistry,
+        val queueScope: CoroutineScope,
         val capturedSecrets: MutableList<String?>
-    )
+    ) {
+        suspend fun close() {
+            viewModel.viewModelScope.coroutineContext[Job]?.cancelAndJoin()
+            queueScope.coroutineContext[Job]?.cancelAndJoin()
+        }
+    }
 
     private fun createEnv(
         dispatcher: CoroutineDispatcher,
@@ -152,9 +161,10 @@ class DualPaneViewModelServerFormTest {
         val volumeProvider = object : StorageVolumeProvider {
             override fun getVolumes(): List<StorageVolumeInfo> = listOf(localVolume)
         }
+        val queueScope = CoroutineScope(SupervisorJob() + dispatcher)
         val queueManager = TransferQueueManager(
             vfsProvider = localProvider,
-            scope = CoroutineScope(SupervisorJob() + dispatcher),
+            scope = queueScope,
             ioDispatcher = dispatcher
         )
         val viewModel = DualPaneViewModel(
@@ -172,6 +182,7 @@ class DualPaneViewModelServerFormTest {
             repository = repository,
             vault = vault,
             registry = registry,
+            queueScope = queueScope,
             capturedSecrets = capturedSecrets
         )
     }
@@ -182,9 +193,13 @@ class DualPaneViewModelServerFormTest {
         val env = createEnv(dispatcher)
         val vm = env.viewModel
 
-        vm.onAddServerClick(RootNetworkSection.SMB)
+        try {
+            vm.onAddServerClick(RootNetworkSection.SMB)
 
-        assertEquals(ServerFormState(RootNetworkSection.SMB, null), vm.uiState.value.serverForm)
+            assertEquals(ServerFormState(RootNetworkSection.SMB, null), vm.uiState.value.serverForm)
+        } finally {
+            env.close()
+        }
     }
 
     @Test
@@ -197,15 +212,20 @@ class DualPaneViewModelServerFormTest {
         val eventJob = launch(dispatcher) {
             vm.events.collect { events.add(it) }
         }
-        advanceUntilIdle()
+        try {
+            advanceUntilIdle()
 
-        vm.onAddServerClick(RootNetworkSection.SFTP)
-        advanceUntilIdle()
-        eventJob.cancel()
+            vm.onAddServerClick(RootNetworkSection.SFTP)
+            advanceUntilIdle()
+            eventJob.cancelAndJoin()
 
-        assertNull(vm.uiState.value.serverForm)
-        val snackbars = events.filterIsInstance<UiEvent.ShowSnackbar>()
-        assertTrue(snackbars.any { it.message == "SSH / SFTP akan diaktifkan di Phase 4" })
+            assertNull(vm.uiState.value.serverForm)
+            val snackbars = events.filterIsInstance<UiEvent.ShowSnackbar>()
+            assertTrue(snackbars.any { it.message == "SSH / SFTP akan diaktifkan di Phase 4" })
+        } finally {
+            eventJob.cancelAndJoin()
+            env.close()
+        }
     }
 
     @Test
@@ -214,16 +234,20 @@ class DualPaneViewModelServerFormTest {
         val env = createEnv(dispatcher)
         val vm = env.viewModel
 
-        vm.saveServer(smbConfig, "pw-tersimpan")
-        advanceUntilIdle()
+        try {
+            vm.saveServer(smbConfig, "pw-tersimpan")
+            advanceUntilIdle()
 
-        vm.onEditServerClick(smbConfig.id)
-        val form = vm.uiState.value.serverForm
-        assertEquals(RootNetworkSection.SMB, form?.section)
-        assertEquals(smbConfig.id, form?.editing?.id)
+            vm.onEditServerClick(smbConfig.id)
+            val form = vm.uiState.value.serverForm
+            assertEquals(RootNetworkSection.SMB, form?.section)
+            assertEquals(smbConfig.id, form?.editing?.id)
 
-        vm.onServerFormDismiss()
-        assertNull(vm.uiState.value.serverForm)
+            vm.onServerFormDismiss()
+            assertNull(vm.uiState.value.serverForm)
+        } finally {
+            env.close()
+        }
     }
 
     @Test
@@ -236,15 +260,20 @@ class DualPaneViewModelServerFormTest {
         val eventJob = launch(dispatcher) {
             vm.events.collect { events.add(it) }
         }
-        advanceUntilIdle()
+        try {
+            advanceUntilIdle()
 
-        vm.onEditServerClick("tidak-ada")
-        advanceUntilIdle()
-        eventJob.cancel()
+            vm.onEditServerClick("tidak-ada")
+            advanceUntilIdle()
+            eventJob.cancelAndJoin()
 
-        assertNull(vm.uiState.value.serverForm)
-        val snackbars = events.filterIsInstance<UiEvent.ShowSnackbar>()
-        assertTrue(snackbars.any { it.message == "Server tidak ditemukan" })
+            assertNull(vm.uiState.value.serverForm)
+            val snackbars = events.filterIsInstance<UiEvent.ShowSnackbar>()
+            assertTrue(snackbars.any { it.message == "Server tidak ditemukan" })
+        } finally {
+            eventJob.cancelAndJoin()
+            env.close()
+        }
     }
 
     @Test
@@ -253,17 +282,21 @@ class DualPaneViewModelServerFormTest {
         val env = createEnv(dispatcher)
         val vm = env.viewModel
 
-        vm.onAddServerClick(RootNetworkSection.SMB)
-        assertEquals(RootNetworkSection.SMB, vm.uiState.value.serverForm?.section)
+        try {
+            vm.onAddServerClick(RootNetworkSection.SMB)
+            assertEquals(RootNetworkSection.SMB, vm.uiState.value.serverForm?.section)
 
-        var formWasNullWhenOnSavedCalled = false
-        vm.saveServer(smbConfig, "pw-baru") {
-            formWasNullWhenOnSavedCalled = vm.uiState.value.serverForm == null
+            var formWasNullWhenOnSavedCalled = false
+            vm.saveServer(smbConfig, "pw-baru") {
+                formWasNullWhenOnSavedCalled = vm.uiState.value.serverForm == null
+            }
+            advanceUntilIdle()
+
+            assertNull(vm.uiState.value.serverForm)
+            assertTrue(formWasNullWhenOnSavedCalled)
+        } finally {
+            env.close()
         }
-        advanceUntilIdle()
-
-        assertNull(vm.uiState.value.serverForm)
-        assertTrue(formWasNullWhenOnSavedCalled)
     }
 
     @Test
@@ -272,23 +305,29 @@ class DualPaneViewModelServerFormTest {
         val inputPassword = "pw-input-form"
 
         val successEnv = createEnv(dispatcher, connectResult = Result.success(Unit))
-        val successResult = successEnv.viewModel.testServerConnection(smbConfig, inputPassword)
-        assertEquals(ServerTestResult.Success, successResult)
-        assertEquals(1, successEnv.capturedSecrets.size)
-        assertTrue(successEnv.capturedSecrets.first() == inputPassword)
+        var failureEnv: FormTestEnv? = null
+        try {
+            val successResult = successEnv.viewModel.testServerConnection(smbConfig, inputPassword)
+            assertEquals(ServerTestResult.Success, successResult)
+            assertEquals(1, successEnv.capturedSecrets.size)
+            assertTrue(successEnv.capturedSecrets.first() == inputPassword)
 
-        val failureEnv = createEnv(
-            dispatcher,
-            connectResult = Result.failure(VfsConnectionException(ConnectionErrorKind.AUTH_FAILED))
-        )
-        val failureResult = failureEnv.viewModel.testServerConnection(smbConfig, inputPassword)
-        assertTrue(failureResult is ServerTestResult.Failure)
-        assertEquals(
-            ConnectionErrorKind.AUTH_FAILED,
-            (failureResult as ServerTestResult.Failure).kind
-        )
-        assertEquals(1, failureEnv.capturedSecrets.size)
-        assertTrue(failureEnv.capturedSecrets.first() == inputPassword)
+            failureEnv = createEnv(
+                dispatcher,
+                connectResult = Result.failure(VfsConnectionException(ConnectionErrorKind.AUTH_FAILED))
+            )
+            val failureResult = failureEnv.viewModel.testServerConnection(smbConfig, inputPassword)
+            assertTrue(failureResult is ServerTestResult.Failure)
+            assertEquals(
+                ConnectionErrorKind.AUTH_FAILED,
+                (failureResult as ServerTestResult.Failure).kind
+            )
+            assertEquals(1, failureEnv.capturedSecrets.size)
+            assertTrue(failureEnv.capturedSecrets.first() == inputPassword)
+        } finally {
+            failureEnv?.close()
+            successEnv.close()
+        }
     }
 
     @Test
@@ -298,20 +337,24 @@ class DualPaneViewModelServerFormTest {
         val vm = env.viewModel
         val storedPassword = "pw-lama-tersimpan"
 
-        vm.saveServer(smbConfig, storedPassword)
-        advanceUntilIdle()
-        env.capturedSecrets.clear()
+        try {
+            vm.saveServer(smbConfig, storedPassword)
+            advanceUntilIdle()
+            env.capturedSecrets.clear()
 
-        val resultNull = vm.testServerConnection(smbConfig, null)
-        assertEquals(ServerTestResult.Success, resultNull)
-        assertEquals(1, env.capturedSecrets.size)
-        assertTrue(env.capturedSecrets.first() == storedPassword)
+            val resultNull = vm.testServerConnection(smbConfig, null)
+            assertEquals(ServerTestResult.Success, resultNull)
+            assertEquals(1, env.capturedSecrets.size)
+            assertTrue(env.capturedSecrets.first() == storedPassword)
 
-        env.capturedSecrets.clear()
-        val resultBlank = vm.testServerConnection(smbConfig, "   ")
-        assertEquals(ServerTestResult.Success, resultBlank)
-        assertEquals(1, env.capturedSecrets.size)
-        assertTrue(env.capturedSecrets.first() == storedPassword)
+            env.capturedSecrets.clear()
+            val resultBlank = vm.testServerConnection(smbConfig, "   ")
+            assertEquals(ServerTestResult.Success, resultBlank)
+            assertEquals(1, env.capturedSecrets.size)
+            assertTrue(env.capturedSecrets.first() == storedPassword)
+        } finally {
+            env.close()
+        }
     }
 
     @Test
@@ -321,9 +364,13 @@ class DualPaneViewModelServerFormTest {
         val vm = env.viewModel
         val anonymousConfig = smbConfig.copy(anonymous = true)
 
-        val result = vm.testServerConnection(anonymousConfig, "pw-harus-diabaikan")
-        assertEquals(ServerTestResult.Success, result)
-        assertEquals(1, env.capturedSecrets.size)
-        assertNull(env.capturedSecrets.first())
+        try {
+            val result = vm.testServerConnection(anonymousConfig, "pw-harus-diabaikan")
+            assertEquals(ServerTestResult.Success, result)
+            assertEquals(1, env.capturedSecrets.size)
+            assertNull(env.capturedSecrets.first())
+        } finally {
+            env.close()
+        }
     }
 }

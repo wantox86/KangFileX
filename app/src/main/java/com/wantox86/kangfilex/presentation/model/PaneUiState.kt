@@ -22,6 +22,17 @@ data class PaneUiState(
     val hasSelection: Boolean get() = selectedIds.isNotEmpty()
 }
 
+enum class ServerActionKind {
+    DELETE,
+    DISCONNECT,
+    EDIT
+}
+
+data class PendingServerAction(
+    val serverId: String,
+    val kind: ServerActionKind
+)
+
 data class MainUiState(
     val leftPane: PaneUiState = PaneUiState(PaneId.LEFT),
     val rightPane: PaneUiState = PaneUiState(PaneId.RIGHT),
@@ -30,7 +41,8 @@ data class MainUiState(
     val clipboard: ClipboardState? = null,
     val fileOpDialog: FileOpDialogState? = null,
     val servers: List<ServerUiItem> = emptyList(),
-    val serverForm: ServerFormState? = null
+    val serverForm: ServerFormState? = null,
+    val pendingServerAction: PendingServerAction? = null
 ) {
     val hasClipboardItems: Boolean get() = clipboard?.items?.isNotEmpty() == true
 

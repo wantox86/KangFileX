@@ -138,18 +138,4 @@ fun FilePane(
             }
         }
     }
-
-    serverSectionsState.pendingDelete?.let { target ->
-        // Dihitung ulang tiap recomposition (tidak di-cache) agar status transfer tidak basi.
-        val inUse = serverActions.isServerInUse(target.config.id)
-        ServerDeleteConfirmDialog(
-            server = target,
-            inUse = inUse,
-            onConfirm = {
-                serverSectionsState.onDismissDelete()
-                serverActions.onDelete(target.config.id)
-            },
-            onDismiss = serverSectionsState.onDismissDelete
-        )
-    }
 }

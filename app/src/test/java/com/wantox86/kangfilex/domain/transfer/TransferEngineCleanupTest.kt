@@ -1,6 +1,7 @@
 package com.wantox86.kangfilex.domain.transfer
 
 import com.wantox86.kangfilex.domain.model.VfsFile
+import com.wantox86.kangfilex.domain.vfs.UploadUnverifiedException
 import com.wantox86.kangfilex.domain.vfs.VfsProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -290,6 +291,150 @@ class TransferEngineCleanupTest {
         assertTrue(result.errors.none { it.contains("File parsial tertinggal") })
     }
 
+    @Test
+    fun cleanupDeletesDestinationWhenCloseThrowsIncompleteUploadIOException() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val source = CleanupFakeVfsProvider("src")
+        val dest = CleanupFakeVfsProvider("dst")
+        source.putFile("/src/terpotong.bin", ByteArray(4 * 1024) { 6 })
+        dest.putDir("/dst")
+
+        dest.failOnClose = { path ->
+            if (path == "/dst/terpotong.bin") {
+                IOException("Upload tidak lengkap: server menerima 1024 dari 4096 byte")
+            } else {
+                null
+            }
+        }
+
+        val engine = TransferEngine(
+            sourceProvider = source,
+            destProvider = dest,
+            bufferSize = 1024,
+            ioDispatcher = dispatcher,
+            cleanupBackoffMs = listOf(0L, 0L, 0L)
+        )
+
+        val result = engine.execute(
+            request = TransferRequest(
+                jobId = "job-close-incomplete",
+                operation = TransferOperation.COPY,
+                sources = listOf(source.fileAt("/src/terpotong.bin")),
+                destDirPath = "/dst",
+                destProviderId = dest.providerId
+            ),
+            onConflict = { ConflictDecision(ConflictAction.OVERWRITE) }
+        )
+
+        assertTrue("delete harus terpanggil pada IOException mismatch ukuran", dest.deleteAttemptCount >= 1)
+        assertFalse(dest.exists("/dst/terpotong.bin"))
+        assertEquals(0, result.filesTransferred)
+        assertEquals(0L, result.bytesTransferred)
+        assertTrue("result.errors harus mencatat kegagalan upload", result.errors.isNotEmpty())
+        assertTrue(result.errors.any { it.contains("Upload tidak lengkap") })
+        assertTrue(engine.leftoverPartials.isEmpty())
+    }
+
+    @Test
+    fun cleanupDoesNotDeleteDestinationWhenCloseThrowsUploadUnverifiedException() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val source = CleanupFakeVfsProvider("src")
+        val dest = CleanupFakeVfsProvider("dst")
+        source.putFile("/src/tak-terverifikasi.bin", ByteArray(4 * 1024) { 7 })
+        dest.putDir("/dst")
+
+        dest.failOnClose = { path ->
+            if (path == "/dst/tak-terverifikasi.bin") {
+                UploadUnverifiedException(
+                    "Upload tidak dapat diverifikasi: file tidak ditemukan di server setelah diunggah. Periksa server secara manual."
+                )
+            } else {
+                null
+            }
+        }
+
+        val engine = TransferEngine(
+            sourceProvider = source,
+            destProvider = dest,
+            bufferSize = 1024,
+            ioDispatcher = dispatcher,
+            cleanupBackoffMs = listOf(0L, 0L, 0L)
+        )
+
+        val result = engine.execute(
+            request = TransferRequest(
+                jobId = "job-close-unverified-copy",
+                operation = TransferOperation.COPY,
+                sources = listOf(source.fileAt("/src/tak-terverifikasi.bin")),
+                destDirPath = "/dst",
+                destProviderId = dest.providerId
+            ),
+            onConflict = { ConflictDecision(ConflictAction.OVERWRITE) }
+        )
+
+        assertEquals(0, dest.deleteAttemptCount)
+        assertTrue("File tujuan harus tetap ada saat UploadUnverifiedException", dest.exists("/dst/tak-terverifikasi.bin"))
+        assertEquals(0, result.filesTransferred)
+        assertEquals(0L, result.bytesTransferred)
+        assertTrue(engine.leftoverPartials.isEmpty())
+        assertTrue(
+            "Error harus memuat 'tidak dapat diverifikasi', tetapi mendapat: ${result.errors}",
+            result.errors.any { it.contains("tidak dapat diverifikasi") }
+        )
+        assertTrue(
+            "Error harus memuat 'Periksa server secara manual', tetapi mendapat: ${result.errors}",
+            result.errors.any { it.contains("Periksa server secara manual") }
+        )
+    }
+
+    @Test
+    fun moveDoesNotDeleteSourceOrDestinationWhenCloseThrowsUploadUnverifiedException() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val source = CleanupFakeVfsProvider("src")
+        val dest = CleanupFakeVfsProvider("dst")
+        source.putFile("/src/move-unverified.bin", ByteArray(4 * 1024) { 8 })
+        dest.putDir("/dst")
+
+        dest.failOnClose = { path ->
+            if (path == "/dst/move-unverified.bin") {
+                UploadUnverifiedException(
+                    "Upload tidak dapat diverifikasi: file tidak ditemukan di server setelah diunggah. Periksa server secara manual."
+                )
+            } else {
+                null
+            }
+        }
+
+        val engine = TransferEngine(
+            sourceProvider = source,
+            destProvider = dest,
+            bufferSize = 1024,
+            ioDispatcher = dispatcher,
+            cleanupBackoffMs = listOf(0L, 0L, 0L)
+        )
+
+        val result = engine.execute(
+            request = TransferRequest(
+                jobId = "job-close-unverified-move",
+                operation = TransferOperation.MOVE,
+                sources = listOf(source.fileAt("/src/move-unverified.bin")),
+                destDirPath = "/dst",
+                destProviderId = dest.providerId
+            ),
+            onConflict = { ConflictDecision(ConflictAction.OVERWRITE) }
+        )
+
+        assertEquals(0, dest.deleteAttemptCount)
+        assertEquals(0, source.deleteAttemptCount)
+        assertTrue("File tujuan harus tetap ada pada MOVE saat UploadUnverifiedException", dest.exists("/dst/move-unverified.bin"))
+        assertTrue("File sumber TIDAK boleh dihapus pada MOVE saat UploadUnverifiedException", source.exists("/src/move-unverified.bin"))
+        assertEquals(0, result.filesTransferred)
+        assertEquals(0L, result.bytesTransferred)
+        assertTrue(engine.leftoverPartials.isEmpty())
+        assertTrue(result.errors.any { it.contains("tidak dapat diverifikasi") })
+        assertTrue(result.errors.any { it.contains("Periksa server secara manual") })
+    }
+
     private class CleanupFakeVfsProvider(
         override val providerId: String
     ) : VfsProvider {
@@ -303,6 +448,7 @@ class TransferEngineCleanupTest {
 
         var onWriteChunk: ((path: String) -> Unit)? = null
         var failOnWrite: ((path: String) -> IOException?)? = null
+        var failOnClose: ((path: String) -> IOException?)? = null
         var deleteHandler: ((path: String, attempt: Int) -> Result<Unit>)? = null
 
         fun putDir(path: String) {
@@ -394,6 +540,7 @@ class TransferEngineCleanupTest {
 
                 override fun close() {
                     files[norm] = buffer.toByteArray()
+                    failOnClose?.invoke(norm)?.let { throw it }
                 }
             }
         }

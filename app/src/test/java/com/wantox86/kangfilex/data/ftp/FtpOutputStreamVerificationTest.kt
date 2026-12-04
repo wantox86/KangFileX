@@ -1,6 +1,8 @@
 package com.wantox86.kangfilex.data.ftp
 
+import com.wantox86.kangfilex.domain.vfs.UploadUnverifiedException
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -67,6 +69,10 @@ class FtpOutputStreamVerificationTest {
         }
 
         assertNotNull("close() harus melempar IOException saat ukuran di server lebih kecil", thrown)
+        assertFalse(
+            "Mismatch ukuran harus melempar IOException biasa, bukan UploadUnverifiedException",
+            thrown is UploadUnverifiedException
+        )
         assertTrue(
             "Pesan error harus memuat jumlah byte server dan lokal, tetapi mendapat: ${thrown?.message}",
             thrown?.message?.contains("Upload tidak lengkap: server menerima 16384 dari 200000 byte") == true
@@ -183,7 +189,7 @@ class FtpOutputStreamVerificationTest {
     }
 
     @Test
-    fun closeThrowsFileMissingAndAttemptsDeleteWhenSizeThrowsFileNotFound() {
+    fun closeThrowsUnverifiableWithoutDeleteWhenSizeThrowsFileNotFound() {
         val events = mutableListOf<String>()
         val connection = VerifyingFtpConnection(
             events = events,
@@ -206,12 +212,75 @@ class FtpOutputStreamVerificationTest {
             thrown = e
         }
 
-        assertNotNull("close() harus melempar IOException saat file tidak ditemukan di server", thrown)
+        assertNotNull("close() harus melempar UploadUnverifiedException saat file tidak ditemukan di server", thrown)
         assertTrue(
-            "Pesan error harus memuat 'file tidak ditemukan di server setelah diunggah', tetapi mendapat: ${thrown?.message}",
-            thrown?.message?.contains("file tidak ditemukan di server setelah diunggah") == true
+            "Exception harus bertipe UploadUnverifiedException, tetapi mendapat: ${thrown?.javaClass?.name}",
+            thrown is UploadUnverifiedException
         )
-        assertEquals(listOf("/upload/hilang.bin"), connection.deletedPaths)
+        assertEquals(
+            "Upload tidak dapat diverifikasi: file tidak ditemukan di server setelah diunggah. Periksa server secara manual.",
+            thrown?.message
+        )
+        assertTrue("deleteFile tidak boleh dipanggil saat file tidak ditemukan di server", connection.deletedPaths.isEmpty())
+        assertEquals(1, connection.closeCount)
+    }
+
+    @Test
+    fun closeThrowsAndDeletesWhenRemoteSizeZeroAndBytesWrittenPositive() {
+        val events = mutableListOf<String>()
+        val connection = VerifyingFtpConnection(
+            events = events,
+            completeResult = true,
+            sizeProvider = { 0L }
+        )
+        val stream = FtpOutputStream(
+            delegate = recordingOutputStream(ByteArrayOutputStream(), events),
+            connection = connection,
+            ownsConnection = true,
+            path = "/upload/kosong-mismatch.bin"
+        )
+
+        stream.write("1234567890".toByteArray())
+
+        var thrown: IOException? = null
+        try {
+            stream.close()
+        } catch (e: IOException) {
+            thrown = e
+        }
+
+        assertNotNull("close() harus melempar IOException saat remote 0 byte tetapi ditulis > 0 byte", thrown)
+        assertFalse(
+            "Mismatch ukuran harus melempar IOException biasa, bukan UploadUnverifiedException",
+            thrown is UploadUnverifiedException
+        )
+        assertEquals(
+            "Upload tidak lengkap: server menerima 0 dari 10 byte",
+            thrown?.message
+        )
+        assertEquals(listOf("/upload/kosong-mismatch.bin"), connection.deletedPaths)
+        assertEquals(1, connection.closeCount)
+    }
+
+    @Test
+    fun closeSucceedsWithoutDeleteWhenZeroByteUploadMatchesZeroRemoteSize() {
+        val events = mutableListOf<String>()
+        val connection = VerifyingFtpConnection(
+            events = events,
+            completeResult = true,
+            sizeProvider = { 0L }
+        )
+        val stream = FtpOutputStream(
+            delegate = recordingOutputStream(ByteArrayOutputStream(), events),
+            connection = connection,
+            ownsConnection = true,
+            path = "/upload/kosong-sah.bin"
+        )
+
+        stream.close()
+
+        assertEquals(listOf("/upload/kosong-sah.bin"), connection.sizeRequestedPaths)
+        assertTrue("deleteFile tidak boleh dipanggil saat upload sah 0 byte cocok", connection.deletedPaths.isEmpty())
         assertEquals(1, connection.closeCount)
     }
 

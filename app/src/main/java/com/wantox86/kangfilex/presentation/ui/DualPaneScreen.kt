@@ -40,6 +40,7 @@ import com.wantox86.kangfilex.presentation.ui.components.CenterActionBar
 import com.wantox86.kangfilex.presentation.ui.components.FileOpDialogHost
 import com.wantox86.kangfilex.presentation.ui.components.FilePane
 import com.wantox86.kangfilex.presentation.ui.components.KangTopBar
+import com.wantox86.kangfilex.presentation.ui.components.ServerActionDialogHost
 import com.wantox86.kangfilex.presentation.ui.components.ServerFormDialog
 import com.wantox86.kangfilex.presentation.ui.components.ServerPaneActions
 import com.wantox86.kangfilex.presentation.ui.components.TransferDialogsHost
@@ -56,6 +57,7 @@ fun DualPaneScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val transferState by viewModel.transferState.collectAsStateWithLifecycle()
+    val serversInUse by viewModel.serversInUse.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val leftListState = rememberLazyListState()
     val rightListState = rememberLazyListState()
@@ -64,10 +66,9 @@ fun DualPaneScreen(
             onAddServer = viewModel::onAddServerClick,
             onServerClick = viewModel::onServerClick,
             onConnect = viewModel::onServerConnect,
-            onDisconnect = viewModel::onServerDisconnect,
-            onEdit = viewModel::onEditServerClick,
-            onDelete = viewModel::deleteServer,
-            isServerInUse = viewModel::isServerInUseByTransfer
+            onDisconnect = viewModel::onServerDisconnectRequested,
+            onEdit = viewModel::onServerEditRequested,
+            onDeleteRequest = viewModel::onServerDeleteRequested
         )
     }
 
@@ -182,6 +183,14 @@ fun DualPaneScreen(
             onTest = { config, password -> viewModel.testServerConnection(config, password) }
         )
     }
+
+    ServerActionDialogHost(
+        pending = uiState.pendingServerAction,
+        servers = uiState.servers,
+        serversInUse = serversInUse,
+        onConfirm = viewModel::onServerActionConfirm,
+        onDismiss = viewModel::onServerActionDismiss
+    )
 }
 
 @Composable

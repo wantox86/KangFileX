@@ -1,5 +1,6 @@
 package com.wantox86.kangfilex.presentation.viewmodel
 
+import androidx.lifecycle.viewModelScope
 import com.wantox86.kangfilex.data.db.ServerDao
 import com.wantox86.kangfilex.data.db.ServerEntity
 import com.wantox86.kangfilex.data.local.StorageVolumeProvider
@@ -24,11 +25,14 @@ import com.wantox86.kangfilex.presentation.model.ServerConnectionStatus
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -144,9 +148,13 @@ class DualPaneViewModelServerTest {
 
         override fun observeAll(): Flow<List<ServerEntity>> = flow
 
+        var getAllFailure: (() -> Throwable?)? = null
         var getByIdFailure: Throwable? = null
 
-        override suspend fun getAll(): List<ServerEntity> = sortedSnapshot()
+        override suspend fun getAll(): List<ServerEntity> {
+            getAllFailure?.invoke()?.let { throw it }
+            return sortedSnapshot()
+        }
 
         override suspend fun getById(id: String): ServerEntity? {
             getByIdFailure?.let { throw it }
@@ -193,8 +201,14 @@ class DualPaneViewModelServerTest {
         val dao: FakeServerDao,
         val vault: FakeCredentialVault,
         val transferQueueManager: TransferQueueManager,
+        val queueScope: CoroutineScope,
         val serviceStartCount: () -> Int
-    )
+    ) {
+        suspend fun close() {
+            viewModel.viewModelScope.coroutineContext[Job]?.cancelAndJoin()
+            queueScope.coroutineContext[Job]?.cancelAndJoin()
+        }
+    }
 
     private fun createEnv(
         dispatcher: CoroutineDispatcher,
@@ -236,9 +250,10 @@ class DualPaneViewModelServerTest {
             override fun getVolumes(): List<StorageVolumeInfo> = listOf(localVolume)
         }
         var startCount = 0
+        val queueScope = CoroutineScope(SupervisorJob() + dispatcher)
         val queueManager = TransferQueueManager(
             vfsProvider = localProvider,
-            scope = CoroutineScope(SupervisorJob() + dispatcher),
+            scope = queueScope,
             ioDispatcher = dispatcher
         )
         val viewModel = DualPaneViewModel(
@@ -261,8 +276,57 @@ class DualPaneViewModelServerTest {
             dao = dao,
             vault = vault,
             transferQueueManager = queueManager,
+            queueScope = queueScope,
             serviceStartCount = { startCount }
         )
+    }
+
+    @Test
+    fun initCollectorSurvivesRebuildFailureAndProcessesNextEmission() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val env = createEnv(dispatcher)
+        val vm = env.viewModel
+
+        var remainingFailures = 1
+        env.dao.getAllFailure = {
+            if (remainingFailures > 0) {
+                remainingFailures--
+                RuntimeException("db rusak host=192.168.1.5 secret-token-xyz")
+            } else {
+                null
+            }
+        }
+
+        val events = mutableListOf<UiEvent>()
+        val eventJob = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            vm.events.collect { events.add(it) }
+        }
+
+        try {
+            // Emisi pertama dari collector init gagal: tidak crash, snackbar generik muncul.
+            advanceUntilIdle()
+
+            assertEquals(0, remainingFailures)
+            assertTrue(vm.uiState.value.servers.isEmpty())
+            val messages = events.filterIsInstance<UiEvent.ShowSnackbar>().map { it.message }
+            assertTrue("messages=$messages", messages.any { it == "Gagal memuat daftar server" })
+            assertTrue(
+                messages.none {
+                    it.contains("db rusak") || it.contains("192.168.1.5") || it.contains("secret-token-xyz")
+                }
+            )
+
+            // Emisi berikutnya langsung dari repository (observeServers): collector masih hidup dan membangun state normal.
+            env.repository.save(smbConfig, "secret-token-xyz")
+            advanceUntilIdle()
+
+            assertEquals(1, vm.uiState.value.servers.size)
+            assertEquals(smbConfig.id, vm.uiState.value.servers.first().config.id)
+            assertEquals(ServerConnectionStatus.DISCONNECTED, vm.uiState.value.servers.first().status)
+        } finally {
+            eventJob.cancelAndJoin()
+            env.close()
+        }
     }
 
     @Test
@@ -271,33 +335,111 @@ class DualPaneViewModelServerTest {
         val env = createEnv(dispatcher)
         val vm = env.viewModel
 
-        vm.onPermissionChanged(true)
-        advanceUntilIdle()
-        vm.saveServer(smbConfig, "secret-test-value")
-        advanceUntilIdle()
-        vm.onServerConnect(smbConfig.id)
-        advanceUntilIdle()
-        assertEquals(ServerConnectionStatus.CONNECTED, vm.uiState.value.servers.first().status)
+        try {
+            vm.onPermissionChanged(true)
+            advanceUntilIdle()
+            vm.saveServer(smbConfig, "secret-test-value")
+            advanceUntilIdle()
+            vm.onServerConnect(smbConfig.id)
+            advanceUntilIdle()
+            assertEquals(ServerConnectionStatus.CONNECTED, vm.uiState.value.servers.first().status)
 
-        val events = mutableListOf<UiEvent>()
-        val eventJob = backgroundScope.launch(kotlinx.coroutines.test.UnconfinedTestDispatcher(testScheduler)) {
-            vm.events.collect { events.add(it) }
+            val events = mutableListOf<UiEvent>()
+            val eventJob = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+                vm.events.collect { events.add(it) }
+            }
+            advanceUntilIdle()
+
+            env.dao.getByIdFailure = IllegalStateException("gagal baca db host=192.168.1.5 secret-test-value")
+            vm.onServerDisconnect(smbConfig.id)
+            advanceUntilIdle()
+            eventJob.cancelAndJoin()
+
+            // Exception terjadi sebelum disconnect: registry, status server, dan root di kedua pane tetap konsisten CONNECTED.
+            val connectedInRegistry = env.registry.isServerConnected(smbConfig.id)
+            assertTrue(connectedInRegistry)
+            val serverItem = vm.uiState.value.servers.first { it.config.id == smbConfig.id }
+            assertEquals(ServerConnectionStatus.CONNECTED, serverItem.status)
+            assertEquals(connectedInRegistry, serverItem.status == ServerConnectionStatus.CONNECTED)
+            assertEquals(
+                connectedInRegistry,
+                vm.uiState.value.leftPane.nodes.any { it.file.providerId == smbConfig.id && it.depth == 0 }
+            )
+            assertEquals(
+                connectedInRegistry,
+                vm.uiState.value.rightPane.nodes.any { it.file.providerId == smbConfig.id && it.depth == 0 }
+            )
+            val messages = events.filterIsInstance<UiEvent.ShowSnackbar>().map { it.message }
+            assertTrue("messages=$messages", messages.any { it == "Gagal memutus koneksi server" })
+            assertTrue(messages.none { it.contains("secret-test-value") || it.contains("192.168.1.5") })
+        } finally {
+            env.close()
         }
-        advanceUntilIdle()
+    }
 
-        env.dao.getByIdFailure = IllegalStateException("gagal baca db host=192.168.1.5 secret-test-value")
-        vm.onServerDisconnect(smbConfig.id)
-        advanceUntilIdle()
-        eventJob.cancel()
+    @Test
+    fun disconnectSucceedsInRegistryWhenRebuildFailsKeepsUiConsistentViaSync() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val env = createEnv(dispatcher)
+        val vm = env.viewModel
 
-        // Exception terjadi sebelum disconnect: registry & UI harus sama-sama masih CONNECTED (konsisten).
-        assertEquals(
-            env.registry.isServerConnected(smbConfig.id),
-            vm.uiState.value.servers.first().status == ServerConnectionStatus.CONNECTED
-        )
-        val messages = events.filterIsInstance<UiEvent.ShowSnackbar>().map { it.message }
-        assertTrue(messages.any { it.contains("Gagal memutus koneksi") })
-        assertTrue(messages.none { it.contains("secret-test-value") || it.contains("192.168.1.5") })
+        try {
+            vm.onPermissionChanged(true)
+            advanceUntilIdle()
+            vm.saveServer(smbConfig, "secret-disconnect-test")
+            advanceUntilIdle()
+            vm.onServerConnect(smbConfig.id)
+            advanceUntilIdle()
+
+            assertTrue(env.registry.isServerConnected(smbConfig.id))
+            assertEquals(
+                ServerConnectionStatus.CONNECTED,
+                vm.uiState.value.servers.first { it.config.id == smbConfig.id }.status
+            )
+            assertTrue(vm.uiState.value.leftPane.nodes.any { it.file.providerId == smbConfig.id && it.depth == 0 })
+            assertTrue(vm.uiState.value.rightPane.nodes.any { it.file.providerId == smbConfig.id && it.depth == 0 })
+
+            val events = mutableListOf<UiEvent>()
+            val eventJob = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+                vm.events.collect { events.add(it) }
+            }
+            advanceUntilIdle()
+
+            // Disconnect di registry sukses, tetapi rebuildServerState() (repo.getServers()) gagal.
+            env.dao.getAllFailure = {
+                IllegalStateException("rebuild gagal host=192.168.1.5 secret-disconnect-test")
+            }
+            vm.onServerDisconnect(smbConfig.id)
+            advanceUntilIdle()
+            eventJob.cancelAndJoin()
+
+            // Registry sudah DISCONNECTED; UI harus selaras lewat syncServerStatusFromRegistry (bukan CONNECTED basi).
+            val connectedInRegistry = env.registry.isServerConnected(smbConfig.id)
+            assertFalse(connectedInRegistry)
+            val serverItem = vm.uiState.value.servers.first { it.config.id == smbConfig.id }
+            assertEquals(ServerConnectionStatus.DISCONNECTED, serverItem.status)
+            assertEquals(connectedInRegistry, serverItem.status == ServerConnectionStatus.CONNECTED)
+            assertEquals(
+                connectedInRegistry,
+                vm.uiState.value.leftPane.nodes.any { it.file.providerId == smbConfig.id }
+            )
+            assertEquals(
+                connectedInRegistry,
+                vm.uiState.value.rightPane.nodes.any { it.file.providerId == smbConfig.id }
+            )
+            assertEquals("local", vm.uiState.value.leftPane.focusedProviderId)
+
+            val messages = events.filterIsInstance<UiEvent.ShowSnackbar>().map { it.message }
+            assertTrue("messages=$messages", messages.any { it == "Gagal memutus koneksi server" })
+            assertTrue(messages.none { it.contains("Terputus dari") })
+            assertTrue(
+                messages.none {
+                    it.contains("rebuild gagal") || it.contains("192.168.1.5") || it.contains("secret-disconnect-test")
+                }
+            )
+        } finally {
+            env.close()
+        }
     }
 
     @Test
@@ -306,45 +448,49 @@ class DualPaneViewModelServerTest {
         val env = createEnv(dispatcher)
         val vm = env.viewModel
 
-        vm.onPermissionChanged(true)
-        advanceUntilIdle()
+        try {
+            vm.onPermissionChanged(true)
+            advanceUntilIdle()
 
-        vm.saveServer(smbConfig, "secret-test-value")
-        advanceUntilIdle()
+            vm.saveServer(smbConfig, "secret-test-value")
+            advanceUntilIdle()
 
-        assertEquals(1, vm.uiState.value.servers.size)
-        assertEquals(smbConfig.id, vm.uiState.value.servers.first().config.id)
-        assertEquals(ServerConnectionStatus.DISCONNECTED, vm.uiState.value.servers.first().status)
+            assertEquals(1, vm.uiState.value.servers.size)
+            assertEquals(smbConfig.id, vm.uiState.value.servers.first().config.id)
+            assertEquals(ServerConnectionStatus.DISCONNECTED, vm.uiState.value.servers.first().status)
 
-        env.localProvider.listFilesCalls.clear()
+            env.localProvider.listFilesCalls.clear()
 
-        vm.onServerConnect(smbConfig.id)
-        advanceUntilIdle()
+            vm.onServerConnect(smbConfig.id)
+            advanceUntilIdle()
 
-        assertEquals(ServerConnectionStatus.CONNECTED, vm.uiState.value.servers.first().status)
+            assertEquals(ServerConnectionStatus.CONNECTED, vm.uiState.value.servers.first().status)
 
-        val leftNodes = vm.uiState.value.leftPane.nodes
-        val rightNodes = vm.uiState.value.rightPane.nodes
-        val leftLocalIdx = leftNodes.indexOfFirst { it.file.providerId == "local" && it.depth == 0 }
-        val leftServerIdx = leftNodes.indexOfFirst { it.file.providerId == smbConfig.id && it.depth == 0 }
-        val rightLocalIdx = rightNodes.indexOfFirst { it.file.providerId == "local" && it.depth == 0 }
-        val rightServerIdx = rightNodes.indexOfFirst { it.file.providerId == smbConfig.id && it.depth == 0 }
+            val leftNodes = vm.uiState.value.leftPane.nodes
+            val rightNodes = vm.uiState.value.rightPane.nodes
+            val leftLocalIdx = leftNodes.indexOfFirst { it.file.providerId == "local" && it.depth == 0 }
+            val leftServerIdx = leftNodes.indexOfFirst { it.file.providerId == smbConfig.id && it.depth == 0 }
+            val rightLocalIdx = rightNodes.indexOfFirst { it.file.providerId == "local" && it.depth == 0 }
+            val rightServerIdx = rightNodes.indexOfFirst { it.file.providerId == smbConfig.id && it.depth == 0 }
 
-        assertTrue(leftLocalIdx >= 0 && leftServerIdx > leftLocalIdx)
-        assertTrue(rightLocalIdx >= 0 && rightServerIdx > rightLocalIdx)
+            assertTrue(leftLocalIdx >= 0 && leftServerIdx > leftLocalIdx)
+            assertTrue(rightLocalIdx >= 0 && rightServerIdx > rightLocalIdx)
 
-        val activePane = vm.uiState.value.leftPane
-        assertEquals(smbConfig.id, activePane.focusedProviderId)
-        assertEquals("/", activePane.focusedPath)
-        assertEquals("smb://192.168.1.5/Share", activePane.focusedDisplayUri)
-        assertEquals(listOf("smb://192.168.1.5/Share"), activePane.breadcrumbs.map { it.label })
-        assertNull(activePane.activeVolume)
-        assertTrue(leftNodes.any { it.file.name == "remote.txt" && it.file.providerId == smbConfig.id })
+            val activePane = vm.uiState.value.leftPane
+            assertEquals(smbConfig.id, activePane.focusedProviderId)
+            assertEquals("/", activePane.focusedPath)
+            assertEquals("smb://192.168.1.5/Share", activePane.focusedDisplayUri)
+            assertEquals(listOf("smb://192.168.1.5/Share"), activePane.breadcrumbs.map { it.label })
+            assertNull(activePane.activeVolume)
+            assertTrue(leftNodes.any { it.file.name == "remote.txt" && it.file.providerId == smbConfig.id })
 
-        val serverProvider = env.serverProviders[smbConfig.id]
-        assertNotNull(serverProvider)
-        assertTrue(serverProvider!!.listFilesCalls.contains("/"))
-        assertTrue(env.localProvider.listFilesCalls.isEmpty())
+            val serverProvider = env.serverProviders[smbConfig.id]
+            assertNotNull(serverProvider)
+            assertTrue(serverProvider!!.listFilesCalls.contains("/"))
+            assertTrue(env.localProvider.listFilesCalls.isEmpty())
+        } finally {
+            env.close()
+        }
     }
 
     @Test
@@ -357,30 +503,34 @@ class DualPaneViewModelServerTest {
         val vm = env.viewModel
         val testPassword = "ultra-secret-password-99"
 
-        vm.onPermissionChanged(true)
-        advanceUntilIdle()
-        vm.saveServer(smbConfig, testPassword)
-        advanceUntilIdle()
+        try {
+            vm.onPermissionChanged(true)
+            advanceUntilIdle()
+            vm.saveServer(smbConfig, testPassword)
+            advanceUntilIdle()
 
-        val events = mutableListOf<UiEvent>()
-        val eventJob = backgroundScope.launch(dispatcher) {
-            vm.events.collect { events.add(it) }
+            val events = mutableListOf<UiEvent>()
+            val eventJob = backgroundScope.launch(dispatcher) {
+                vm.events.collect { events.add(it) }
+            }
+            advanceUntilIdle()
+
+            vm.onServerConnect(smbConfig.id)
+            advanceUntilIdle()
+            eventJob.cancelAndJoin()
+
+            assertEquals(ServerConnectionStatus.DISCONNECTED, vm.uiState.value.servers.first().status)
+            assertFalse(env.registry.isServerConnected(smbConfig.id))
+            assertTrue(vm.uiState.value.leftPane.nodes.none { it.file.providerId == smbConfig.id })
+            assertTrue(vm.uiState.value.rightPane.nodes.none { it.file.providerId == smbConfig.id })
+
+            val snackbars = events.filterIsInstance<UiEvent.ShowSnackbar>()
+            assertTrue(snackbars.isNotEmpty())
+            assertTrue(snackbars.any { it.message.isNotBlank() })
+            assertTrue(snackbars.none { it.message.contains(testPassword) })
+        } finally {
+            env.close()
         }
-        advanceUntilIdle()
-
-        vm.onServerConnect(smbConfig.id)
-        advanceUntilIdle()
-        eventJob.cancel()
-
-        assertEquals(ServerConnectionStatus.DISCONNECTED, vm.uiState.value.servers.first().status)
-        assertFalse(env.registry.isServerConnected(smbConfig.id))
-        assertTrue(vm.uiState.value.leftPane.nodes.none { it.file.providerId == smbConfig.id })
-        assertTrue(vm.uiState.value.rightPane.nodes.none { it.file.providerId == smbConfig.id })
-
-        val snackbars = events.filterIsInstance<UiEvent.ShowSnackbar>()
-        assertTrue(snackbars.isNotEmpty())
-        assertTrue(snackbars.any { it.message.isNotBlank() })
-        assertTrue(snackbars.none { it.message.contains(testPassword) })
     }
 
     @Test
@@ -389,25 +539,40 @@ class DualPaneViewModelServerTest {
         val env = createEnv(dispatcher)
         val vm = env.viewModel
 
-        vm.onPermissionChanged(true)
-        advanceUntilIdle()
-        vm.saveServer(smbConfig, "pwd-1")
-        advanceUntilIdle()
-        vm.onServerConnect(smbConfig.id)
-        advanceUntilIdle()
+        try {
+            vm.onPermissionChanged(true)
+            advanceUntilIdle()
+            vm.saveServer(smbConfig, "pwd-1")
+            advanceUntilIdle()
+            vm.onServerConnect(smbConfig.id)
+            advanceUntilIdle()
 
-        assertTrue(env.registry.connectedServerIds.value.contains(smbConfig.id))
-        assertEquals(smbConfig.id, vm.uiState.value.leftPane.focusedProviderId)
+            assertTrue(env.registry.connectedServerIds.value.contains(smbConfig.id))
+            assertTrue(env.registry.isServerConnected(smbConfig.id))
+            assertEquals(smbConfig.id, vm.uiState.value.leftPane.focusedProviderId)
 
-        vm.onServerDisconnect(smbConfig.id)
-        advanceUntilIdle()
+            vm.onServerDisconnect(smbConfig.id)
+            advanceUntilIdle()
 
-        assertFalse(env.registry.connectedServerIds.value.contains(smbConfig.id))
-        assertEquals(ServerConnectionStatus.DISCONNECTED, vm.uiState.value.servers.first().status)
-        assertTrue(vm.uiState.value.leftPane.nodes.none { it.file.providerId == smbConfig.id })
-        assertTrue(vm.uiState.value.rightPane.nodes.none { it.file.providerId == smbConfig.id })
-        assertEquals("local", vm.uiState.value.leftPane.focusedProviderId)
-        assertEquals(localVolume.rootPath, vm.uiState.value.leftPane.focusedPath)
+            val connectedInRegistry = env.registry.isServerConnected(smbConfig.id)
+            assertFalse(env.registry.connectedServerIds.value.contains(smbConfig.id))
+            assertFalse(connectedInRegistry)
+            val serverItem = vm.uiState.value.servers.first { it.config.id == smbConfig.id }
+            assertEquals(ServerConnectionStatus.DISCONNECTED, serverItem.status)
+            assertEquals(connectedInRegistry, serverItem.status == ServerConnectionStatus.CONNECTED)
+            assertEquals(
+                connectedInRegistry,
+                vm.uiState.value.leftPane.nodes.any { it.file.providerId == smbConfig.id }
+            )
+            assertEquals(
+                connectedInRegistry,
+                vm.uiState.value.rightPane.nodes.any { it.file.providerId == smbConfig.id }
+            )
+            assertEquals("local", vm.uiState.value.leftPane.focusedProviderId)
+            assertEquals(localVolume.rootPath, vm.uiState.value.leftPane.focusedPath)
+        } finally {
+            env.close()
+        }
     }
 
     @Test
@@ -416,51 +581,55 @@ class DualPaneViewModelServerTest {
         val env = createEnv(dispatcher)
         val vm = env.viewModel
 
-        vm.onPermissionChanged(true)
-        advanceUntilIdle()
-        vm.saveServer(smbConfig, "pwd-2")
-        advanceUntilIdle()
-        vm.onServerConnect(smbConfig.id)
-        advanceUntilIdle()
+        try {
+            vm.onPermissionChanged(true)
+            advanceUntilIdle()
+            vm.saveServer(smbConfig, "pwd-2")
+            advanceUntilIdle()
+            vm.onServerConnect(smbConfig.id)
+            advanceUntilIdle()
 
-        val serverProvider = env.serverProviders[smbConfig.id]!!
-        env.localProvider.createdDirectories.clear()
-        env.localProvider.renamedPaths.clear()
-        env.localProvider.deletedPaths.clear()
+            val serverProvider = env.serverProviders[smbConfig.id]!!
+            env.localProvider.createdDirectories.clear()
+            env.localProvider.renamedPaths.clear()
+            env.localProvider.deletedPaths.clear()
 
-        // New Folder on server root uses dialog.providerId
-        vm.onNewFolderClick()
-        val newFolderDialog = vm.uiState.value.fileOpDialog as? FileOpDialogState.NewFolder
-        assertNotNull(newFolderDialog)
-        assertEquals("/", newFolderDialog?.parentPath)
-        assertEquals(smbConfig.id, newFolderDialog?.providerId)
+            // New Folder on server root uses dialog.providerId
+            vm.onNewFolderClick()
+            val newFolderDialog = vm.uiState.value.fileOpDialog as? FileOpDialogState.NewFolder
+            assertNotNull(newFolderDialog)
+            assertEquals("/", newFolderDialog?.parentPath)
+            assertEquals(smbConfig.id, newFolderDialog?.providerId)
 
-        vm.onNewFolderConfirm("FolderBaru")
-        advanceUntilIdle()
-        assertEquals(listOf("/FolderBaru"), serverProvider.createdDirectories)
-        assertTrue(env.localProvider.createdDirectories.isEmpty())
+            vm.onNewFolderConfirm("FolderBaru")
+            advanceUntilIdle()
+            assertEquals(listOf("/FolderBaru"), serverProvider.createdDirectories)
+            assertTrue(env.localProvider.createdDirectories.isEmpty())
 
-        // Rename file on server
-        val remoteFileNode = vm.uiState.value.leftPane.nodes.first {
-            it.file.providerId == smbConfig.id && it.file.name == "remote.txt"
+            // Rename file on server
+            val remoteFileNode = vm.uiState.value.leftPane.nodes.first {
+                it.file.providerId == smbConfig.id && it.file.name == "remote.txt"
+            }
+            vm.onNodeCheckboxToggle(PaneId.LEFT, remoteFileNode.id)
+            vm.onRenameClick()
+            vm.onRenameConfirm("remote_renamed.txt")
+            advanceUntilIdle()
+            assertEquals(listOf("/remote.txt" to "/remote_renamed.txt"), serverProvider.renamedPaths)
+            assertTrue(env.localProvider.renamedPaths.isEmpty())
+
+            // Delete folder on server
+            val remoteDirNode = vm.uiState.value.leftPane.nodes.first {
+                it.file.providerId == smbConfig.id && it.file.name == "docs"
+            }
+            vm.onNodeCheckboxToggle(PaneId.LEFT, remoteDirNode.id)
+            vm.onDeleteClick()
+            vm.onDeleteConfirm()
+            advanceUntilIdle()
+            assertEquals(listOf("/docs" to true), serverProvider.deletedPaths)
+            assertTrue(env.localProvider.deletedPaths.isEmpty())
+        } finally {
+            env.close()
         }
-        vm.onNodeCheckboxToggle(PaneId.LEFT, remoteFileNode.id)
-        vm.onRenameClick()
-        vm.onRenameConfirm("remote_renamed.txt")
-        advanceUntilIdle()
-        assertEquals(listOf("/remote.txt" to "/remote_renamed.txt"), serverProvider.renamedPaths)
-        assertTrue(env.localProvider.renamedPaths.isEmpty())
-
-        // Delete folder on server
-        val remoteDirNode = vm.uiState.value.leftPane.nodes.first {
-            it.file.providerId == smbConfig.id && it.file.name == "docs"
-        }
-        vm.onNodeCheckboxToggle(PaneId.LEFT, remoteDirNode.id)
-        vm.onDeleteClick()
-        vm.onDeleteConfirm()
-        advanceUntilIdle()
-        assertEquals(listOf("/docs" to true), serverProvider.deletedPaths)
-        assertTrue(env.localProvider.deletedPaths.isEmpty())
     }
 
     @Test
@@ -468,65 +637,71 @@ class DualPaneViewModelServerTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val env = createEnv(dispatcher)
         val vm = env.viewModel
+        var eventJob: Job? = null
 
-        vm.onPermissionChanged(true)
-        advanceUntilIdle()
-        vm.saveServer(smbConfig, "pwd-3")
-        advanceUntilIdle()
+        try {
+            vm.onPermissionChanged(true)
+            advanceUntilIdle()
+            vm.saveServer(smbConfig, "pwd-3")
+            advanceUntilIdle()
 
-        // Connect with RIGHT pane active so RIGHT pane focuses on server root
-        vm.setActivePane(PaneId.RIGHT)
-        vm.onServerConnect(smbConfig.id)
-        advanceUntilIdle()
-        assertEquals(smbConfig.id, vm.uiState.value.rightPane.focusedProviderId)
-        assertEquals("/", vm.uiState.value.rightPane.focusedPath)
+            // Connect with RIGHT pane active so RIGHT pane focuses on server root
+            vm.setActivePane(PaneId.RIGHT)
+            vm.onServerConnect(smbConfig.id)
+            advanceUntilIdle()
+            assertEquals(smbConfig.id, vm.uiState.value.rightPane.focusedProviderId)
+            assertEquals("/", vm.uiState.value.rightPane.focusedPath)
 
-        // Part 1: Copy local file from LEFT pane to server focused on RIGHT pane
-        val localFileNode = vm.uiState.value.leftPane.nodes.first {
-            it.file.providerId == "local" && it.file.name == "notes.txt"
+            // Part 1: Copy local file from LEFT pane to server focused on RIGHT pane
+            val localFileNode = vm.uiState.value.leftPane.nodes.first {
+                it.file.providerId == "local" && it.file.name == "notes.txt"
+            }
+            vm.onNodeCheckboxToggle(PaneId.LEFT, localFileNode.id)
+
+            val events = mutableListOf<UiEvent>()
+            eventJob = launch(dispatcher) {
+                vm.events.collect { events.add(it) }
+            }
+            advanceUntilIdle()
+
+            vm.onCopyClick()
+            assertEquals(1, vm.transferState.value.queuedCount)
+            assertEquals(1, env.serviceStartCount())
+
+            advanceUntilIdle()
+            assertTrue(
+                "events=$events",
+                events.filterIsInstance<UiEvent.ShowSnackbar>()
+                    .any { it.message == "Transfer dimulai" }
+            )
+
+            // Part 2: Mixed local + server selection in LEFT pane enqueues 2 jobs
+            val leftServerRoot = vm.uiState.value.leftPane.nodes.first {
+                it.file.providerId == smbConfig.id && it.depth == 0
+            }
+            vm.onNodeClick(PaneId.LEFT, leftServerRoot)
+            advanceUntilIdle()
+
+            val leftLocalFile = vm.uiState.value.leftPane.nodes.first {
+                it.file.providerId == "local" && it.file.name == "notes.txt"
+            }
+            val leftServerFile = vm.uiState.value.leftPane.nodes.first {
+                it.file.providerId == smbConfig.id && it.file.name == "remote.txt"
+            }
+            vm.onNodeCheckboxToggle(PaneId.LEFT, leftLocalFile.id)
+            vm.onNodeCheckboxToggle(PaneId.LEFT, leftServerFile.id)
+
+            vm.onCopyClick()
+            assertEquals(2, vm.transferState.value.queuedCount)
+            assertEquals(2, env.serviceStartCount())
+
+            env.transferQueueManager.cancelAll()
+            advanceUntilIdle()
+            eventJob.cancelAndJoin()
+        } finally {
+            eventJob?.cancelAndJoin()
+            env.close()
         }
-        vm.onNodeCheckboxToggle(PaneId.LEFT, localFileNode.id)
-
-        val events = mutableListOf<UiEvent>()
-        val eventJob = launch(dispatcher) {
-            vm.events.collect { events.add(it) }
-        }
-        advanceUntilIdle()
-
-        vm.onCopyClick()
-        assertEquals(1, vm.transferState.value.queuedCount)
-        assertEquals(1, env.serviceStartCount())
-
-        advanceUntilIdle()
-        assertTrue(
-            "events=$events",
-            events.filterIsInstance<UiEvent.ShowSnackbar>()
-                .any { it.message == "Transfer dimulai" }
-        )
-
-        // Part 2: Mixed local + server selection in LEFT pane enqueues 2 jobs
-        val leftServerRoot = vm.uiState.value.leftPane.nodes.first {
-            it.file.providerId == smbConfig.id && it.depth == 0
-        }
-        vm.onNodeClick(PaneId.LEFT, leftServerRoot)
-        advanceUntilIdle()
-
-        val leftLocalFile = vm.uiState.value.leftPane.nodes.first {
-            it.file.providerId == "local" && it.file.name == "notes.txt"
-        }
-        val leftServerFile = vm.uiState.value.leftPane.nodes.first {
-            it.file.providerId == smbConfig.id && it.file.name == "remote.txt"
-        }
-        vm.onNodeCheckboxToggle(PaneId.LEFT, leftLocalFile.id)
-        vm.onNodeCheckboxToggle(PaneId.LEFT, leftServerFile.id)
-
-        vm.onCopyClick()
-        assertEquals(2, vm.transferState.value.queuedCount)
-        assertEquals(2, env.serviceStartCount())
-
-        env.transferQueueManager.cancelAll()
-        advanceUntilIdle()
-        eventJob.cancel()
     }
 
     @Test
@@ -535,22 +710,26 @@ class DualPaneViewModelServerTest {
         val env = createEnv(dispatcher)
         val vm = env.viewModel
 
-        vm.saveServer(smbConfig, "pwd-delete-check")
-        advanceUntilIdle()
-        assertNotNull(env.vault.getSecret(smbConfig.id))
-        assertEquals(1, vm.uiState.value.servers.size)
+        try {
+            vm.saveServer(smbConfig, "pwd-delete-check")
+            advanceUntilIdle()
+            assertNotNull(env.vault.getSecret(smbConfig.id))
+            assertEquals(1, vm.uiState.value.servers.size)
 
-        vm.onServerConnect(smbConfig.id)
-        advanceUntilIdle()
-        assertTrue(env.registry.isServerConnected(smbConfig.id))
+            vm.onServerConnect(smbConfig.id)
+            advanceUntilIdle()
+            assertTrue(env.registry.isServerConnected(smbConfig.id))
 
-        vm.deleteServer(smbConfig.id)
-        advanceUntilIdle()
+            vm.deleteServer(smbConfig.id)
+            advanceUntilIdle()
 
-        assertNull(env.repository.getServer(smbConfig.id))
-        assertTrue(vm.uiState.value.servers.isEmpty())
-        assertNull(env.vault.getSecret(smbConfig.id))
-        assertFalse(env.registry.isServerConnected(smbConfig.id))
+            assertNull(env.repository.getServer(smbConfig.id))
+            assertTrue(vm.uiState.value.servers.isEmpty())
+            assertNull(env.vault.getSecret(smbConfig.id))
+            assertFalse(env.registry.isServerConnected(smbConfig.id))
+        } finally {
+            env.close()
+        }
     }
 
     @Test
@@ -559,23 +738,27 @@ class DualPaneViewModelServerTest {
         val env = createEnv(dispatcher)
         val vm = env.viewModel
 
-        vm.saveServer(smbConfig, "pwd-initial")
-        advanceUntilIdle()
-        vm.onServerConnect(smbConfig.id)
-        advanceUntilIdle()
-        assertTrue(env.registry.isServerConnected(smbConfig.id))
+        try {
+            vm.saveServer(smbConfig, "pwd-initial")
+            advanceUntilIdle()
+            vm.onServerConnect(smbConfig.id)
+            advanceUntilIdle()
+            assertTrue(env.registry.isServerConnected(smbConfig.id))
 
-        val serverProvider = env.serverProviders[smbConfig.id]!!
-        var onSavedCalled = false
-        val updated = smbConfig.copy(label = "NAS Baru")
-        vm.saveServer(updated, null) { onSavedCalled = true }
-        advanceUntilIdle()
+            val serverProvider = env.serverProviders[smbConfig.id]!!
+            var onSavedCalled = false
+            val updated = smbConfig.copy(label = "NAS Baru")
+            vm.saveServer(updated, null) { onSavedCalled = true }
+            advanceUntilIdle()
 
-        assertTrue(onSavedCalled)
-        assertFalse(env.registry.isServerConnected(smbConfig.id))
-        assertTrue(serverProvider.disconnectCount >= 1)
-        assertEquals("NAS Baru", vm.uiState.value.servers.first().config.label)
-        assertEquals(ServerConnectionStatus.DISCONNECTED, vm.uiState.value.servers.first().status)
+            assertTrue(onSavedCalled)
+            assertFalse(env.registry.isServerConnected(smbConfig.id))
+            assertTrue(serverProvider.disconnectCount >= 1)
+            assertEquals("NAS Baru", vm.uiState.value.servers.first().config.label)
+            assertEquals(ServerConnectionStatus.DISCONNECTED, vm.uiState.value.servers.first().status)
+        } finally {
+            env.close()
+        }
     }
 
     @Test
@@ -585,9 +768,10 @@ class DualPaneViewModelServerTest {
         val volumeProvider = object : StorageVolumeProvider {
             override fun getVolumes(): List<StorageVolumeInfo> = listOf(localVolume)
         }
+        val queueScope = CoroutineScope(SupervisorJob() + dispatcher)
         val queueManager = TransferQueueManager(
             vfsProvider = localProvider,
-            scope = CoroutineScope(SupervisorJob() + dispatcher),
+            scope = queueScope,
             ioDispatcher = dispatcher
         )
         val vm = DualPaneViewModel(
@@ -598,14 +782,19 @@ class DualPaneViewModelServerTest {
             ioDispatcher = dispatcher
         )
 
-        vm.saveServer(smbConfig, "pwd-noop")
-        vm.onServerClick(smbConfig.id)
-        vm.onServerConnect(smbConfig.id)
-        vm.onServerDisconnect(smbConfig.id)
-        vm.deleteServer(smbConfig.id)
-        advanceUntilIdle()
+        try {
+            vm.saveServer(smbConfig, "pwd-noop")
+            vm.onServerClick(smbConfig.id)
+            vm.onServerConnect(smbConfig.id)
+            vm.onServerDisconnect(smbConfig.id)
+            vm.deleteServer(smbConfig.id)
+            advanceUntilIdle()
 
-        assertTrue(vm.uiState.value.servers.isEmpty())
+            assertTrue(vm.uiState.value.servers.isEmpty())
+        } finally {
+            vm.viewModelScope.coroutineContext[Job]?.cancelAndJoin()
+            queueScope.coroutineContext[Job]?.cancelAndJoin()
+        }
     }
 
     @Test
@@ -614,30 +803,34 @@ class DualPaneViewModelServerTest {
         val env = createEnv(dispatcher)
         val vm = env.viewModel
 
-        vm.onPermissionChanged(true)
-        advanceUntilIdle()
-        vm.saveServer(smbConfig, "uji-password-awal")
-        advanceUntilIdle()
+        try {
+            vm.onPermissionChanged(true)
+            advanceUntilIdle()
+            vm.saveServer(smbConfig, "uji-password-awal")
+            advanceUntilIdle()
 
-        env.vault.getFailure = CredentialUnavailableException()
+            env.vault.getFailure = CredentialUnavailableException()
 
-        val events = mutableListOf<UiEvent>()
-        val eventJob = backgroundScope.launch(dispatcher) {
-            vm.events.collect { events.add(it) }
+            val events = mutableListOf<UiEvent>()
+            val eventJob = backgroundScope.launch(dispatcher) {
+                vm.events.collect { events.add(it) }
+            }
+            advanceUntilIdle()
+
+            vm.onServerConnect(smbConfig.id)
+            advanceUntilIdle()
+            eventJob.cancelAndJoin()
+
+            assertFalse(env.registry.isServerConnected(smbConfig.id))
+            assertTrue(env.serverProviders.isEmpty())
+            assertEquals(ServerConnectionStatus.DISCONNECTED, vm.uiState.value.servers.first().status)
+            assertTrue(vm.uiState.value.servers.first().status != ServerConnectionStatus.CONNECTING)
+
+            val snackbars = events.filterIsInstance<UiEvent.ShowSnackbar>()
+            assertTrue(snackbars.any { it.message.contains("Kunci enkripsi tidak bisa dibuka") })
+        } finally {
+            env.close()
         }
-        advanceUntilIdle()
-
-        vm.onServerConnect(smbConfig.id)
-        advanceUntilIdle()
-        eventJob.cancel()
-
-        assertFalse(env.registry.isServerConnected(smbConfig.id))
-        assertTrue(env.serverProviders.isEmpty())
-        assertEquals(ServerConnectionStatus.DISCONNECTED, vm.uiState.value.servers.first().status)
-        assertTrue(vm.uiState.value.servers.first().status != ServerConnectionStatus.CONNECTING)
-
-        val snackbars = events.filterIsInstance<UiEvent.ShowSnackbar>()
-        assertTrue(snackbars.any { it.message.contains("Kunci enkripsi tidak bisa dibuka") })
     }
 
     @Test
@@ -646,15 +839,19 @@ class DualPaneViewModelServerTest {
         val env = createEnv(dispatcher)
         val vm = env.viewModel
 
-        env.vault.getFailure = CredentialUnavailableException()
+        try {
+            env.vault.getFailure = CredentialUnavailableException()
 
-        val result = vm.testServerConnection(smbConfig, null)
+            val result = vm.testServerConnection(smbConfig, null)
 
-        assertTrue(result is ServerTestResult.Failure)
-        val failure = result as ServerTestResult.Failure
-        assertEquals(ConnectionErrorKind.CONFIG_INVALID, failure.kind)
-        assertTrue(failure.message.contains("Kunci enkripsi tidak bisa dibuka"))
-        assertTrue(env.serverProviders.isEmpty())
+            assertTrue(result is ServerTestResult.Failure)
+            val failure = result as ServerTestResult.Failure
+            assertEquals(ConnectionErrorKind.CONFIG_INVALID, failure.kind)
+            assertTrue(failure.message.contains("Kunci enkripsi tidak bisa dibuka"))
+            assertTrue(env.serverProviders.isEmpty())
+        } finally {
+            env.close()
+        }
     }
 
     @Test
@@ -663,31 +860,35 @@ class DualPaneViewModelServerTest {
         val env = createEnv(dispatcher)
         val vm = env.viewModel
 
-        vm.onPermissionChanged(true)
-        advanceUntilIdle()
+        try {
+            vm.onPermissionChanged(true)
+            advanceUntilIdle()
 
-        vm.onAddServerClick(RootNetworkSection.SMB)
-        assertNotNull(vm.uiState.value.serverForm)
+            vm.onAddServerClick(RootNetworkSection.SMB)
+            assertNotNull(vm.uiState.value.serverForm)
 
-        env.vault.putFailure = CredentialUnavailableException()
+            env.vault.putFailure = CredentialUnavailableException()
 
-        val events = mutableListOf<UiEvent>()
-        val eventJob = backgroundScope.launch(kotlinx.coroutines.test.UnconfinedTestDispatcher(testScheduler)) {
-            vm.events.collect { events.add(it) }
+            val events = mutableListOf<UiEvent>()
+            val eventJob = backgroundScope.launch(kotlinx.coroutines.test.UnconfinedTestDispatcher(testScheduler)) {
+                vm.events.collect { events.add(it) }
+            }
+            advanceUntilIdle()
+
+            var onSavedCalled = false
+            vm.saveServer(smbConfig, "uji-password-simpan") { onSavedCalled = true }
+            advanceUntilIdle()
+            eventJob.cancelAndJoin()
+
+            assertFalse(onSavedCalled)
+            assertNotNull(vm.uiState.value.serverForm)
+            assertNull(env.repository.getServer(smbConfig.id))
+            assertTrue(vm.uiState.value.servers.isEmpty())
+
+            val snackbars = events.filterIsInstance<UiEvent.ShowSnackbar>()
+            assertTrue("events=$events", snackbars.any { it.message.contains("password tidak bisa disimpan") })
+        } finally {
+            env.close()
         }
-        advanceUntilIdle()
-
-        var onSavedCalled = false
-        vm.saveServer(smbConfig, "uji-password-simpan") { onSavedCalled = true }
-        advanceUntilIdle()
-        eventJob.cancel()
-
-        assertFalse(onSavedCalled)
-        assertNotNull(vm.uiState.value.serverForm)
-        assertNull(env.repository.getServer(smbConfig.id))
-        assertTrue(vm.uiState.value.servers.isEmpty())
-
-        val snackbars = events.filterIsInstance<UiEvent.ShowSnackbar>()
-        assertTrue("events=$events", snackbars.any { it.message.contains("password tidak bisa disimpan") })
     }
 }
