@@ -346,6 +346,16 @@ class FtpVfsProvider(
             e is FTPConnectionClosedException
     }
 
+    /**
+     * Menormalkan [rawPath] menjadi path FTP absolut berpemisah `/` dan menolak segmen `..`.
+     *
+     * Karakter `\` ikut diperlakukan sebagai pemisah path (sama seperti `/` lewat
+     * [PATH_SEPARATOR_REGEX]) demi keamanan, karena server FTP Windows/IIS memperlakukan `\`
+     * sebagai pemisah direktori sehingga dapat memicu path traversal bila dibiarkan lolos.
+     * Konsekuensinya, file pada server Unix yang namanya memuat karakter `\` tidak dapat
+     * diakses lewat jalur ini. Ini adalah batasan sadar yang tidak diubah di sini dan dicatat
+     * untuk Phase berikutnya bila diperlukan.
+     */
     private fun normalizePath(rawPath: String): String {
         val trimmed = rawPath.trim()
         if (trimmed.isEmpty()) return "/"

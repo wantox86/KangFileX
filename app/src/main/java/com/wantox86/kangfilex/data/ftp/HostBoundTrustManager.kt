@@ -1,5 +1,6 @@
 package com.wantox86.kangfilex.data.ftp
 
+import com.wantox86.kangfilex.data.net.HostNames
 import java.net.InetAddress
 import java.net.Socket
 import java.security.cert.CertificateException
@@ -41,7 +42,13 @@ internal object CertHostnameMatcher {
             raw
         }
 
-        val normalizedHost = stripSingleTrailingDot(unbracketed).lowercase(Locale.ROOT)
+        val asciiHost = if (unbracketed.any { it.code >= 0x80 }) {
+            HostNames.toAscii(unbracketed) ?: return false
+        } else {
+            unbracketed
+        }
+
+        val normalizedHost = stripSingleTrailingDot(asciiHost).lowercase(Locale.ROOT)
         if (normalizedHost.isEmpty()) return false
 
         val dnsSans = mutableListOf<String>()

@@ -77,6 +77,34 @@ class FtpClientFactoryTlsTest {
         assertFalse("Protokol FTP biasa tidak boleh menghasilkan FTPSClient", plainClient is FTPSClient)
     }
 
+    @Test
+    fun ftpesAndFtpsBindExpectedHostInAceFormForUnicodeAndKeepAsciiUnchanged() {
+        for (protocol in listOf(ProtocolType.FTPES, ProtocolType.FTPS)) {
+            val unicodeClient = FtpClientFactory.create(
+                configFor(protocol, host = "  büro.example  ")
+            ) as FTPSClient
+            val unicodeTm = unicodeClient.trustManager as HostBoundTrustManager
+            assertEquals("xn--bro-hoa.example", unicodeTm.expectedHost)
+
+            val asciiClient = FtpClientFactory.create(
+                configFor(protocol, host = "  FTP.Example.Test  ")
+            ) as FTPSClient
+            val asciiTm = asciiClient.trustManager as HostBoundTrustManager
+            assertEquals("FTP.Example.Test", asciiTm.expectedHost)
+        }
+    }
+
+    @Test
+    fun factoryCreateRejectsInvalidHostWithIllegalArgumentException() {
+        var thrown: IllegalArgumentException? = null
+        try {
+            FtpClientFactory.create(configFor(ProtocolType.FTPS, host = "user@büro.example"))
+        } catch (e: IllegalArgumentException) {
+            thrown = e
+        }
+        assertNotNull("Host tidak valid seharusnya melempar IllegalArgumentException", thrown)
+    }
+
     @Test(timeout = 30000)
     fun implicitFtpsToSelfSignedServerIsRejected() {
         withSelfSignedTlsServer { serverPort ->

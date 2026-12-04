@@ -1,6 +1,7 @@
 package com.wantox86.kangfilex.data.ftp
 
 import android.util.Log
+import com.wantox86.kangfilex.data.net.HostNames
 import com.wantox86.kangfilex.domain.model.ProtocolType
 import com.wantox86.kangfilex.domain.model.ServerConfig
 import com.wantox86.kangfilex.domain.vfs.ConnectionErrorKind
@@ -26,9 +27,11 @@ import java.net.UnknownHostException
 import java.nio.file.FileAlreadyExistsException
 import java.security.GeneralSecurityException
 import java.security.KeyStore
+import java.security.cert.CertificateException
 import java.text.Normalizer
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLException
+import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
@@ -74,26 +77,28 @@ object FtpClientFactory {
      * Untuk FTPES dan FTPS:
      * - `isEndpointCheckingEnabled = true` hanya melindungi kanal kontrol (`sslNegotiation`).
      * - Kanal data dilindungi oleh [HostBoundTrustManager] yang mengikat validasi sertifikat
-     *   pada hostname kontrol (`config.host.trim()`) di atas [baseTrustManager] (default: trust
+     *   pada hostname kontrol dalam bentuk ASCII/ACE di atas [baseTrustManager] (default: trust
      *   manager platform).
      */
     fun create(
         config: ServerConfig,
         baseTrustManager: X509TrustManager? = null
     ): FTPClient {
+        val asciiHost = HostNames.toAscii(config.host.trim())
+            ?: throw IllegalArgumentException("Host server tidak valid")
         val client: FTPClient = when (config.protocol) {
             ProtocolType.FTP -> FTPClient()
             ProtocolType.FTPES -> TrackingFtpsClient(false).apply {
                 trustManager = HostBoundTrustManager(
                     delegate = baseTrustManager ?: platformTrustManager(),
-                    expectedHost = config.host.trim()
+                    expectedHost = asciiHost
                 )
                 isEndpointCheckingEnabled = true
             }
             ProtocolType.FTPS -> TrackingFtpsClient(true).apply {
                 trustManager = HostBoundTrustManager(
                     delegate = baseTrustManager ?: platformTrustManager(),
-                    expectedHost = config.host.trim()
+                    expectedHost = asciiHost
                 )
                 isEndpointCheckingEnabled = true
             }
@@ -134,13 +139,18 @@ class CommonsNetFtpConnector internal constructor(
     constructor() : this(null)
 
     override fun open(config: ServerConfig, secret: String?): FtpConnection {
-        val host = config.host.trim()
-        if (host.isEmpty()) {
+        val rawHost = config.host.trim()
+        if (rawHost.isEmpty()) {
             throw VfsConnectionException(
                 ConnectionErrorKind.CONFIG_INVALID,
                 "Host server belum diisi"
             )
         }
+        val asciiHost = HostNames.toAscii(rawHost)
+            ?: throw VfsConnectionException(
+                ConnectionErrorKind.CONFIG_INVALID,
+                "Host server tidak valid"
+            )
         val client = try {
             FtpClientFactory.create(config, baseTrustManager)
         } catch (e: IllegalArgumentException) {
@@ -159,7 +169,7 @@ class CommonsNetFtpConnector internal constructor(
         val port = if (config.port > 0) config.port else config.protocol.defaultPort
 
         try {
-            client.connect(host, port)
+            client.connect(asciiHost, port)
             if (client.replyCode == FTPReply.SERVICE_NOT_AVAILABLE) {
                 throw VfsConnectionException(
                     ConnectionErrorKind.UNREACHABLE,
@@ -223,7 +233,7 @@ class CommonsNetFtpConnector internal constructor(
         }
     }
 
-    private fun mapConnectException(error: Throwable, secret: String?): VfsConnectionException {
+    internal fun mapConnectException(error: Throwable, secret: String?): VfsConnectionException {
         val causes = collectCauses(error)
         if (causes.any { isTooManyConnectionsCause(it) }) {
             return VfsConnectionException(
@@ -232,7 +242,7 @@ class CommonsNetFtpConnector internal constructor(
                 cause = sanitizeCause(error, secret)
             )
         }
-        if (causes.any { it is HostnameMismatchException }) {
+        if (causes.any { isHostnameMismatchCause(it) }) {
             return VfsConnectionException(
                 kind = ConnectionErrorKind.TLS_ERROR,
                 message = TLS_HOSTNAME_MISMATCH_MESSAGE,
@@ -240,7 +250,7 @@ class CommonsNetFtpConnector internal constructor(
             )
         }
         val kind = when {
-            causes.any { it is SSLException } -> ConnectionErrorKind.TLS_ERROR
+            causes.any { it is SSLException || it is CertificateException } -> ConnectionErrorKind.TLS_ERROR
             causes.any { isTimeoutCause(it) } -> ConnectionErrorKind.TIMEOUT
             causes.any { isUnreachableCause(it) } -> ConnectionErrorKind.UNREACHABLE
             else -> ConnectionErrorKind.UNKNOWN
@@ -250,6 +260,16 @@ class CommonsNetFtpConnector internal constructor(
             message = VfsConnectionException.defaultMessage(kind),
             cause = sanitizeCause(error, secret)
         )
+    }
+
+    internal fun isHostnameMismatchCause(t: Throwable): Boolean {
+        if (t is HostnameMismatchException) return true
+        if (t is CertificateException || t is SSLHandshakeException) {
+            val message = t.message ?: return false
+            return message.contains("No subject alternative", ignoreCase = true) ||
+                message.contains("does not match", ignoreCase = true)
+        }
+        return false
     }
 
     private fun isTooManyConnectionsCause(t: Throwable): Boolean {
