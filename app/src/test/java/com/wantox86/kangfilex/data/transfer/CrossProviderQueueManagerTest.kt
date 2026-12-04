@@ -11,8 +11,9 @@ import com.wantox86.kangfilex.domain.transfer.TransferRequest
 import com.wantox86.kangfilex.domain.vfs.VfsProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -102,7 +103,7 @@ class CrossProviderQueueManagerTest {
             assertEquals(0, providerA.openStreamCount)
             assertEquals(0, providerB.openStreamCount)
         } finally {
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
     }
 
@@ -151,7 +152,7 @@ class CrossProviderQueueManagerTest {
             assertFalse(providerB.exists("/dst/item.txt"))
             assertFalse(defaultProvider.exists("/dst/item.txt"))
         } finally {
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
     }
 
@@ -239,7 +240,7 @@ class CrossProviderQueueManagerTest {
             withTimeout(5_000L) { manager.state.first { !it.isBusy } }
             assertArrayEquals("valid".toByteArray(), providerB.readBytes("/dst/ok.txt"))
         } finally {
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
     }
 
@@ -288,7 +289,7 @@ class CrossProviderQueueManagerTest {
             withTimeout(5_000L) { manager.state.first { !it.isBusy } }
             assertFalse(providerB.exists("/dst/a.txt"))
         } finally {
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
     }
 
@@ -327,7 +328,7 @@ class CrossProviderQueueManagerTest {
             withTimeout(5_000L) { manager.state.first { !it.isBusy } }
             assertArrayEquals("regresi-phase-2".toByteArray(), defaultProvider.readBytes("/dst/legacy.txt"))
         } finally {
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
     }
 
@@ -402,7 +403,7 @@ class CrossProviderQueueManagerTest {
             assertEquals(0, providerA.openStreamCount)
             assertEquals(0, providerB.openStreamCount)
         } finally {
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
     }
 
@@ -471,8 +472,12 @@ class CrossProviderQueueManagerTest {
 
             withTimeout(5_000L) { manager.state.first { !it.isBusy } }
         } finally {
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
+    }
+
+    private suspend fun CoroutineScope.shutdownAndJoin() {
+        coroutineContext[Job]!!.cancelAndJoin()
     }
 
     private fun collectOutcomes(

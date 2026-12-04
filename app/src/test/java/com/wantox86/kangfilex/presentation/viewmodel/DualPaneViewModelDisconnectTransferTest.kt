@@ -19,9 +19,10 @@ import com.wantox86.kangfilex.domain.vfs.VfsProviderRegistry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import androidx.lifecycle.viewModelScope
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -183,10 +184,14 @@ class DualPaneViewModelDisconnectTransferTest {
             assertTrue("Cleanup delete harus terjadi sebelum disconnect: $events", deleteIdx < disconnectIdx)
         } finally {
             allowResume.countDown()
-            outcomeJob.cancel()
-            viewModel.viewModelScope.cancel()
-            queueScope.cancel()
+            outcomeJob.cancelAndJoin()
+            viewModel.viewModelScope.shutdownAndJoin()
+            queueScope.shutdownAndJoin()
         }
+    }
+
+    private suspend fun CoroutineScope.shutdownAndJoin() {
+        coroutineContext[Job]!!.cancelAndJoin()
     }
 
     private class InMemoryServerDao : ServerDao {

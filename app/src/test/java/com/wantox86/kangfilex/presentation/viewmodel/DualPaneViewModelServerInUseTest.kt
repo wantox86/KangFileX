@@ -20,9 +20,10 @@ import com.wantox86.kangfilex.presentation.ui.components.SERVER_EDIT_IN_USE_MESS
 import com.wantox86.kangfilex.presentation.ui.components.SERVER_IN_USE_WARNING
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import androidx.lifecycle.viewModelScope
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -129,8 +130,8 @@ class DualPaneViewModelServerInUseTest {
             assertFalse(harness.viewModel.isServerInUseByTransfer(otherConfig.id))
         } finally {
             allowResume.countDown()
-            harness.viewModel.viewModelScope.cancel()
-            queueScope.cancel()
+            harness.viewModel.viewModelScope.shutdownAndJoin()
+            queueScope.shutdownAndJoin()
         }
     }
 
@@ -191,8 +192,8 @@ class DualPaneViewModelServerInUseTest {
             assertFalse(harness.viewModel.isServerInUseByTransfer(srcConfig.id))
         } finally {
             allowResume.countDown()
-            harness.viewModel.viewModelScope.cancel()
-            queueScope.cancel()
+            harness.viewModel.viewModelScope.shutdownAndJoin()
+            queueScope.shutdownAndJoin()
         }
     }
 
@@ -279,8 +280,8 @@ class DualPaneViewModelServerInUseTest {
             assertFalse(harness.viewModel.isServerInUseByTransfer(idleConfig.id))
         } finally {
             allowResume.countDown()
-            harness.viewModel.viewModelScope.cancel()
-            queueScope.cancel()
+            harness.viewModel.viewModelScope.shutdownAndJoin()
+            queueScope.shutdownAndJoin()
         }
     }
 
@@ -300,6 +301,10 @@ class DualPaneViewModelServerInUseTest {
             "Server ini sedang dipakai transfer; menyimpan perubahan akan membatalkan transfer. Lanjut edit?",
             SERVER_EDIT_IN_USE_MESSAGE
         )
+    }
+
+    private suspend fun CoroutineScope.shutdownAndJoin() {
+        coroutineContext[Job]!!.cancelAndJoin()
     }
 
     private data class TestHarness(
