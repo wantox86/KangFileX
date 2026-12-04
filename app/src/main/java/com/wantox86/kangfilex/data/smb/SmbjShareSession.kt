@@ -66,16 +66,20 @@ class SmbjSessionConnector : SmbSessionConnector {
         var connection: Connection? = null
         var session: Session? = null
         var share: DiskShare? = null
-        var stage = ConnectStage.CONNECT
+        var stage = SmbConnectStage.CONNECT
 
         try {
-            connection = client.connect(host, port)
-            stage = ConnectStage.AUTHENTICATE
-            val authContext = buildAuthContext(config, secret)
-            session = connection.authenticate(authContext)
-            stage = ConnectStage.CONNECT_SHARE
-            val rawShare = session.connectShare(shareName)
-            share = rawShare as? DiskShare
+            val activeConnection = client.connect(host, port)
+            connection = activeConnection
+            stage = SmbConnectStage.AUTHENTICATE
+            val attempts = smbAuthAttempts(config, secret)
+            val activeSession = authenticateWithFallback(attempts) { ctx ->
+                activeConnection.authenticate(ctx)
+            }
+            session = activeSession
+            stage = SmbConnectStage.CONNECT_SHARE
+            val rawShare = activeSession.connectShare(shareName)
+            val diskShare = rawShare as? DiskShare
                 ?: run {
                     runCatching { rawShare.close() }
                     throw VfsConnectionException(
@@ -83,11 +87,12 @@ class SmbjSessionConnector : SmbSessionConnector {
                         "Share bukan folder penyimpanan"
                     )
                 }
+            share = diskShare
             return SmbjShareSession(
                 client = client,
-                connection = connection,
-                session = session,
-                share = share
+                connection = activeConnection,
+                session = activeSession,
+                share = diskShare
             )
         } catch (e: Throwable) {
             runCatching { share?.close() }
@@ -95,125 +100,234 @@ class SmbjSessionConnector : SmbSessionConnector {
             runCatching { connection?.close() }
             runCatching { client.close() }
             if (e is VfsConnectionException) throw e
-            throw mapConnectException(e, stage)
+            throw mapSmbConnectFailure(e, stage, anonymousMode = config.anonymous)
         }
-    }
-
-    private fun buildAuthContext(config: ServerConfig, secret: String?): AuthenticationContext {
-        if (config.anonymous) {
-            return AuthenticationContext.anonymous()
-        }
-        val username = config.username?.trim().orEmpty()
-        if (username.isEmpty()) {
-            return AuthenticationContext.guest()
-        }
-        return AuthenticationContext(
-            username,
-            secret.orEmpty().toCharArray(),
-            config.domain?.trim().orEmpty()
-        )
-    }
-
-    private fun mapConnectException(error: Throwable, stage: ConnectStage): VfsConnectionException {
-        val causes = collectCauses(error)
-
-        if (causes.any { isTimeoutCause(it) }) {
-            return VfsConnectionException(
-                kind = ConnectionErrorKind.TIMEOUT,
-                message = VfsConnectionException.defaultMessage(ConnectionErrorKind.TIMEOUT),
-                cause = error
-            )
-        }
-
-        val smbApiException = causes.filterIsInstance<SMBApiException>().firstOrNull()
-        if (smbApiException != null) {
-            val statusName = smbApiException.status?.name.orEmpty()
-            val kind = when {
-                stage == ConnectStage.AUTHENTICATE && isAuthFailureStatus(statusName) -> {
-                    ConnectionErrorKind.AUTH_FAILED
-                }
-                stage == ConnectStage.CONNECT_SHARE && statusName == "STATUS_BAD_NETWORK_NAME" -> {
-                    ConnectionErrorKind.SHARE_NOT_FOUND
-                }
-                stage == ConnectStage.CONNECT_SHARE && statusName == "STATUS_ACCESS_DENIED" -> {
-                    ConnectionErrorKind.AUTH_FAILED
-                }
-                else -> ConnectionErrorKind.UNKNOWN
-            }
-            return VfsConnectionException(
-                kind = kind,
-                message = VfsConnectionException.defaultMessage(kind),
-                cause = error
-            )
-        }
-
-        if (causes.any { isUnreachableCause(it) }) {
-            return VfsConnectionException(
-                kind = ConnectionErrorKind.UNREACHABLE,
-                message = VfsConnectionException.defaultMessage(ConnectionErrorKind.UNREACHABLE),
-                cause = error
-            )
-        }
-
-        return VfsConnectionException(
-            kind = ConnectionErrorKind.UNKNOWN,
-            message = VfsConnectionException.defaultMessage(ConnectionErrorKind.UNKNOWN),
-            cause = error
-        )
-    }
-
-    private fun collectCauses(root: Throwable): List<Throwable> {
-        val result = ArrayList<Throwable>(4)
-        var current: Throwable? = root
-        var depth = 0
-        while (current != null && depth < MAX_CAUSE_DEPTH && !result.contains(current)) {
-            result.add(current)
-            current = current.cause
-            depth++
-        }
-        return result
-    }
-
-    private fun isTimeoutCause(t: Throwable): Boolean {
-        if (t is SocketTimeoutException || t is TimeoutException) return true
-        val simpleName = t.javaClass.simpleName
-        if (simpleName.contains("Timeout", ignoreCase = true)) return true
-        if (simpleName == "TransportException") {
-            val msg = t.message.orEmpty()
-            if (msg.contains("timeout", ignoreCase = true) || msg.contains("timed out", ignoreCase = true)) {
-                return true
-            }
-        }
-        return false
-    }
-
-    private fun isUnreachableCause(t: Throwable): Boolean {
-        return t is ConnectException ||
-            t is UnknownHostException ||
-            t is NoRouteToHostException ||
-            t is SocketException
-    }
-
-    private fun isAuthFailureStatus(statusName: String): Boolean {
-        return statusName == "STATUS_LOGON_FAILURE" ||
-            statusName == "STATUS_ACCESS_DENIED" ||
-            statusName == "STATUS_ACCOUNT_DISABLED" ||
-            statusName == "STATUS_WRONG_PASSWORD" ||
-            statusName.contains("LOGON", ignoreCase = true) ||
-            statusName.contains("PASSWORD", ignoreCase = true)
-    }
-
-    private enum class ConnectStage {
-        CONNECT,
-        AUTHENTICATE,
-        CONNECT_SHARE
     }
 
     private companion object {
         const val CONNECT_TIMEOUT_SECONDS = 20L
         const val SO_TIMEOUT_SECONDS = 30L
-        const val MAX_CAUSE_DEPTH = 16
     }
+}
+
+internal enum class SmbConnectStage {
+    CONNECT,
+    AUTHENTICATE,
+    CONNECT_SHARE
+}
+
+private const val MAX_CAUSE_DEPTH = 16
+private const val ANONYMOUS_REJECTED_MESSAGE =
+    "Server menolak akses tanpa login (anonymous/guest), coba isi username dan password"
+
+/**
+ * Menyusun urutan konteks autentikasi SMB yang akan dicoba.
+ * - Mode anonymous: coba guest() terlebih dahulu lalu anonymous() sebagai fallback terakhir
+ *   (pada smbj 0.13.0 + Samba SMB3, anonymous() tidak memiliki session key sehingga memicu NPE).
+ * - Non-anonymous dengan username kosong: gunakan guest() (perilaku lama).
+ * - Non-anonymous dengan username terisi: hanya satu konteks berpassword tanpa fallback guest.
+ */
+internal fun smbAuthAttempts(
+    config: ServerConfig,
+    secret: String?
+): List<AuthenticationContext> {
+    if (config.anonymous) {
+        return listOf(
+            AuthenticationContext.guest(),
+            AuthenticationContext.anonymous()
+        )
+    }
+    val username = config.username?.trim().orEmpty()
+    if (username.isEmpty()) {
+        return listOf(AuthenticationContext.guest())
+    }
+    return listOf(
+        AuthenticationContext(
+            username,
+            secret.orEmpty().toCharArray(),
+            config.domain?.trim().orEmpty()
+        )
+    )
+}
+
+/**
+ * Mencoba autentikasi SMB secara berurutan dengan fallback hanya untuk kegagalan autentikasi
+ * yang layak dicoba ulang (status auth SMB atau NPE/IllegalStateException dari sesi anonim smbj).
+ * Kegagalan transport/jaringan/timeout langsung dilempar tanpa mencoba konteks berikutnya.
+ */
+internal fun <T> authenticateWithFallback(
+    attempts: List<AuthenticationContext>,
+    authenticate: (AuthenticationContext) -> T
+): T {
+    require(attempts.isNotEmpty()) { "Daftar percobaan autentikasi SMB tidak boleh kosong" }
+    val previousErrors = mutableListOf<Throwable>()
+    for ((index, attempt) in attempts.withIndex()) {
+        try {
+            return authenticate(attempt)
+        } catch (t: Throwable) {
+            val hasNext = index < attempts.lastIndex
+            if (hasNext && isRetryableAuthFailure(t)) {
+                previousErrors.add(t)
+                continue
+            }
+            for (prev in previousErrors) {
+                if (prev !== t) {
+                    t.addSuppressed(prev)
+                }
+            }
+            throw t
+        }
+    }
+    error("Tidak mungkin tercapai: daftar percobaan autentikasi kosong")
+}
+
+/**
+ * Memetakan kegagalan koneksi SMB menjadi [VfsConnectionException] dengan pesan bahasa Indonesia
+ * yang jelas dan bebas secret/kredensial.
+ */
+internal fun mapSmbConnectFailure(
+    error: Throwable,
+    stage: SmbConnectStage,
+    anonymousMode: Boolean
+): VfsConnectionException {
+    val causes = collectCauses(error)
+
+    if (causes.any { isTimeoutCause(it) }) {
+        return VfsConnectionException(
+            kind = ConnectionErrorKind.TIMEOUT,
+            message = VfsConnectionException.defaultMessage(ConnectionErrorKind.TIMEOUT),
+            cause = error
+        )
+    }
+
+    val smbApiException = causes.filterIsInstance<SMBApiException>().firstOrNull()
+    if (smbApiException != null) {
+        val statusName = smbApiException.status?.name.orEmpty()
+        return when {
+            stage == SmbConnectStage.AUTHENTICATE && isAuthFailureStatus(statusName) -> {
+                val message = if (anonymousMode) {
+                    ANONYMOUS_REJECTED_MESSAGE
+                } else {
+                    "Login gagal, cek username dan password"
+                }
+                VfsConnectionException(
+                    kind = ConnectionErrorKind.AUTH_FAILED,
+                    message = message,
+                    cause = error
+                )
+            }
+            stage == SmbConnectStage.CONNECT_SHARE && statusName == "STATUS_BAD_NETWORK_NAME" -> {
+                VfsConnectionException(
+                    kind = ConnectionErrorKind.SHARE_NOT_FOUND,
+                    message = VfsConnectionException.defaultMessage(ConnectionErrorKind.SHARE_NOT_FOUND),
+                    cause = error
+                )
+            }
+            stage == SmbConnectStage.CONNECT_SHARE && statusName == "STATUS_ACCESS_DENIED" -> {
+                VfsConnectionException(
+                    kind = ConnectionErrorKind.AUTH_FAILED,
+                    message = "Akses ke share ditolak, cek izin user atau guest di server",
+                    cause = error
+                )
+            }
+            else -> {
+                val displayStatus = statusName.ifEmpty { "UNKNOWN" }
+                VfsConnectionException(
+                    kind = ConnectionErrorKind.UNKNOWN,
+                    message = "Server SMB menolak permintaan ($displayStatus)",
+                    cause = error
+                )
+            }
+        }
+    }
+
+    if (stage == SmbConnectStage.AUTHENTICATE &&
+        anonymousMode &&
+        causes.any { it is NullPointerException || it is IllegalStateException }
+    ) {
+        return VfsConnectionException(
+            kind = ConnectionErrorKind.AUTH_FAILED,
+            message = ANONYMOUS_REJECTED_MESSAGE,
+            cause = error
+        )
+    }
+
+    if (causes.any { isUnreachableCause(it) }) {
+        return VfsConnectionException(
+            kind = ConnectionErrorKind.UNREACHABLE,
+            message = VfsConnectionException.defaultMessage(ConnectionErrorKind.UNREACHABLE),
+            cause = error
+        )
+    }
+
+    return VfsConnectionException(
+        kind = ConnectionErrorKind.UNKNOWN,
+        message = VfsConnectionException.defaultMessage(ConnectionErrorKind.UNKNOWN),
+        cause = error
+    )
+}
+
+private fun isRetryableAuthFailure(error: Throwable): Boolean {
+    val causes = collectCauses(error)
+    if (causes.any {
+            isTimeoutCause(it) ||
+                isUnreachableCause(it) ||
+                it.javaClass.simpleName == "TransportException"
+        }
+    ) {
+        return false
+    }
+    val smbApiException = causes.filterIsInstance<SMBApiException>().firstOrNull()
+    if (smbApiException != null) {
+        return isAuthFailureStatus(smbApiException.status?.name.orEmpty())
+    }
+    return causes.any { it is NullPointerException || it is IllegalStateException }
+}
+
+private fun collectCauses(root: Throwable): List<Throwable> {
+    val result = ArrayList<Throwable>(4)
+    var current: Throwable? = root
+    var depth = 0
+    while (current != null && depth < MAX_CAUSE_DEPTH && !result.contains(current)) {
+        result.add(current)
+        current = current.cause
+        depth++
+    }
+    return result
+}
+
+private fun isTimeoutCause(t: Throwable): Boolean {
+    if (t is SocketTimeoutException || t is TimeoutException) return true
+    val simpleName = t.javaClass.simpleName
+    if (simpleName.contains("Timeout", ignoreCase = true)) return true
+    if (simpleName == "TransportException") {
+        val msg = t.message.orEmpty()
+        if (msg.contains("timeout", ignoreCase = true) || msg.contains("timed out", ignoreCase = true)) {
+            return true
+        }
+    }
+    return false
+}
+
+private fun isUnreachableCause(t: Throwable): Boolean {
+    return t is ConnectException ||
+        t is UnknownHostException ||
+        t is NoRouteToHostException ||
+        t is SocketException
+}
+
+private fun isAuthFailureStatus(statusName: String): Boolean {
+    if (statusName.isEmpty()) return false
+    return statusName == "STATUS_LOGON_FAILURE" ||
+        statusName == "STATUS_ACCESS_DENIED" ||
+        statusName == "STATUS_WRONG_PASSWORD" ||
+        statusName == "STATUS_NO_SUCH_USER" ||
+        statusName == "STATUS_ACCOUNT_RESTRICTION" ||
+        statusName == "STATUS_ACCOUNT_DISABLED" ||
+        statusName == "STATUS_ACCOUNT_LOCKED_OUT" ||
+        statusName.startsWith("STATUS_ACCOUNT_") ||
+        statusName.contains("LOGON", ignoreCase = true) ||
+        statusName.contains("PASSWORD", ignoreCase = true)
 }
 
 class SmbjShareSession(
