@@ -185,177 +185,147 @@ fun ServerFormDialog(
                 color = KangColors.Surface,
                 tonalElevation = 6.dp
             ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 16.dp)
-            ) {
-                Text(
-                    text = titleText,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = KangColors.TextPrimary
-                )
-
-                Spacer(modifier = Modifier.height(12.dp))
-
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .weight(1f, fill = false)
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                        .padding(horizontal = 20.dp, vertical = 16.dp)
                 ) {
-                    OutlinedTextField(
-                        value = label,
-                        onValueChange = {
-                            label = it
-                            labelTouched = true
-                            clearTestResult()
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
-                        label = { Text("Label *") },
-                        placeholder = { Text("Mis. NAS Rumah", color = KangColors.TextMuted) },
-                        isError = visibleLabelError != null,
-                        supportingText = visibleLabelError?.let { err ->
-                            {
-                                Text(
-                                    text = err,
-                                    color = KangColors.ErrorRed,
-                                    style = MaterialTheme.typography.bodySmall
-                                )
-                            }
-                        },
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                        colors = serverFormTextFieldColors()
+                    Text(
+                        text = titleText,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = KangColors.TextPrimary
                     )
 
-                    OutlinedTextField(
-                        value = host,
-                        onValueChange = {
-                            host = it
-                            hostTouched = true
-                            clearTestResult()
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
-                        label = { Text("Host / IP *") },
-                        placeholder = { Text("Mis. 192.168.1.10", color = KangColors.TextMuted) },
-                        isError = visibleHostError != null,
-                        supportingText = visibleHostError?.let { err ->
-                            {
-                                Text(
-                                    text = err,
-                                    color = KangColors.ErrorRed,
-                                    style = MaterialTheme.typography.bodySmall
-                                )
-                            }
-                        },
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Uri,
-                            autoCorrectEnabled = false,
-                            imeAction = ImeAction.Next
-                        ),
-                        colors = serverFormTextFieldColors()
-                    )
+                    Spacer(modifier = Modifier.height(12.dp))
 
-                    if (!isSmb) {
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            Text(
-                                text = "Tipe Protokol",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = KangColors.TextSecondary
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            FlowRow(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                val ftpOptions = listOf(
-                                    ProtocolType.FTP to "FTP",
-                                    ProtocolType.FTPES to "FTPES (Explicit TLS)",
-                                    ProtocolType.FTPS to "FTPS (Implicit TLS)"
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = false)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = label,
+                            onValueChange = {
+                                label = it
+                                labelTouched = true
+                                clearTestResult()
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = true,
+                            label = { Text("Label *") },
+                            placeholder = { Text("Mis. NAS Rumah", color = KangColors.TextMuted) },
+                            isError = visibleLabelError != null,
+                            supportingText = visibleLabelError?.let { err ->
+                                {
+                                    Text(
+                                        text = err,
+                                        color = KangColors.ErrorRed,
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                            },
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                            colors = serverFormTextFieldColors()
+                        )
+
+                        OutlinedTextField(
+                            value = host,
+                            onValueChange = {
+                                host = it
+                                hostTouched = true
+                                clearTestResult()
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = true,
+                            label = { Text("Host / IP *") },
+                            placeholder = { Text("Mis. 192.168.1.10", color = KangColors.TextMuted) },
+                            isError = visibleHostError != null,
+                            supportingText = visibleHostError?.let { err ->
+                                {
+                                    Text(
+                                        text = err,
+                                        color = KangColors.ErrorRed,
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                            },
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Uri,
+                                autoCorrectEnabled = false,
+                                imeAction = ImeAction.Next
+                            ),
+                            colors = serverFormTextFieldColors()
+                        )
+
+                        if (!isSmb) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Text(
+                                    text = "Tipe Protokol",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = KangColors.TextSecondary
                                 )
-                                for ((option, optionLabel) in ftpOptions) {
-                                    val isSelected = protocol == option
-                                    FilterChip(
-                                        selected = isSelected,
-                                        onClick = {
-                                            protocolName = option.name
-                                            if (!portEdited) {
-                                                portText = ServerFormValidation.defaultPort(option).toString()
-                                            }
-                                            clearTestResult()
-                                        },
-                                        label = { Text(optionLabel) },
-                                        colors = FilterChipDefaults.filterChipColors(
-                                            containerColor = KangColors.SurfaceElevated,
-                                            labelColor = KangColors.TextSecondary,
-                                            selectedContainerColor = KangColors.AccentOrangeSubtle,
-                                            selectedLabelColor = KangColors.AccentOrange
-                                        ),
-                                        border = FilterChipDefaults.filterChipBorder(
-                                            enabled = true,
+                                Spacer(modifier = Modifier.height(4.dp))
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    val ftpOptions = listOf(
+                                        ProtocolType.FTP to "FTP",
+                                        ProtocolType.FTPES to "FTPES (Explicit TLS)",
+                                        ProtocolType.FTPS to "FTPS (Implicit TLS)"
+                                    )
+                                    for ((option, optionLabel) in ftpOptions) {
+                                        val isSelected = protocol == option
+                                        FilterChip(
                                             selected = isSelected,
-                                            borderColor = KangColors.Divider,
-                                            selectedBorderColor = KangColors.AccentOrange
+                                            onClick = {
+                                                protocolName = option.name
+                                                if (!portEdited) {
+                                                    portText = ServerFormValidation.defaultPort(option).toString()
+                                                }
+                                                clearTestResult()
+                                            },
+                                            label = { Text(optionLabel) },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                containerColor = KangColors.SurfaceElevated,
+                                                labelColor = KangColors.TextSecondary,
+                                                selectedContainerColor = KangColors.AccentOrangeSubtle,
+                                                selectedLabelColor = KangColors.AccentOrange
+                                            ),
+                                            border = FilterChipDefaults.filterChipBorder(
+                                                enabled = true,
+                                                selected = isSelected,
+                                                borderColor = KangColors.Divider,
+                                                selectedBorderColor = KangColors.AccentOrange
+                                            )
                                         )
-                                    )
+                                    }
                                 }
                             }
                         }
-                    }
 
-                    OutlinedTextField(
-                        value = portText,
-                        onValueChange = { newValue ->
-                            portText = newValue
-                            portEdited = newValue.isNotBlank()
-                            clearTestResult()
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
-                        label = { Text("Port") },
-                        placeholder = {
-                            Text(
-                                text = ServerFormValidation.defaultPort(protocol).toString(),
-                                color = KangColors.TextMuted
-                            )
-                        },
-                        isError = visiblePortError != null,
-                        supportingText = visiblePortError?.let { err ->
-                            {
+                        OutlinedTextField(
+                            value = portText,
+                            onValueChange = { newValue ->
+                                portText = newValue
+                                portEdited = newValue.isNotBlank()
+                                clearTestResult()
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            singleLine = true,
+                            label = { Text("Port") },
+                            placeholder = {
                                 Text(
-                                    text = err,
-                                    color = KangColors.ErrorRed,
-                                    style = MaterialTheme.typography.bodySmall
+                                    text = ServerFormValidation.defaultPort(protocol).toString(),
+                                    color = KangColors.TextMuted
                                 )
-                            }
-                        },
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Number,
-                            autoCorrectEnabled = false,
-                            imeAction = ImeAction.Next
-                        ),
-                        colors = serverFormTextFieldColors()
-                    )
-
-                    if (isSmb) {
-                        OutlinedTextField(
-                            value = shareName,
-                            onValueChange = {
-                                shareName = it
-                                shareTouched = true
-                                clearTestResult()
                             },
-                            modifier = Modifier.fillMaxWidth(),
-                            singleLine = true,
-                            label = { Text("Nama Share *") },
-                            placeholder = { Text("Mis. Media", color = KangColors.TextMuted) },
-                            isError = visibleShareError != null,
-                            supportingText = visibleShareError?.let { err ->
+                            isError = visiblePortError != null,
+                            supportingText = visiblePortError?.let { err ->
                                 {
                                     Text(
                                         text = err,
@@ -365,211 +335,241 @@ fun ServerFormDialog(
                                 }
                             },
                             keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Number,
                                 autoCorrectEnabled = false,
                                 imeAction = ImeAction.Next
                             ),
                             colors = serverFormTextFieldColors()
                         )
 
-                        OutlinedTextField(
-                            value = domain,
-                            onValueChange = {
-                                domain = it
-                                clearTestResult()
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            singleLine = true,
-                            label = { Text("Domain (opsional)") },
-                            placeholder = { Text("Mis. WORKGROUP", color = KangColors.TextMuted) },
-                            keyboardOptions = KeyboardOptions(
-                                autoCorrectEnabled = false,
-                                imeAction = ImeAction.Next
-                            ),
-                            colors = serverFormTextFieldColors()
-                        )
-                    }
-
-                    FormSwitchRow(
-                        title = "Anonymous / Guest",
-                        subtitle = if (anonymous) "Masuk tanpa username & password" else null,
-                        checked = anonymous,
-                        onCheckedChange = { checked ->
-                            anonymous = checked
-                            clearTestResult()
-                        }
-                    )
-
-                    if (protocol == ProtocolType.FTP && !anonymous) {
-                        Text(
-                            text = "Password dikirim tanpa enkripsi (FTP biasa). Gunakan FTPES/FTPS bila server mendukung.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = KangColors.ErrorRed,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
-
-                    if (!anonymous) {
-                        OutlinedTextField(
-                            value = username,
-                            onValueChange = {
-                                username = it
-                                clearTestResult()
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            singleLine = true,
-                            label = { Text("Username") },
-                            keyboardOptions = KeyboardOptions(
-                                autoCorrectEnabled = false,
-                                imeAction = ImeAction.Next
-                            ),
-                            colors = serverFormTextFieldColors()
-                        )
-
-                        OutlinedTextField(
-                            value = password,
-                            onValueChange = {
-                                password = it
-                                clearTestResult()
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            singleLine = true,
-                            label = { Text("Password") },
-                            visualTransformation = PasswordVisualTransformation(),
-                            supportingText = if (isEdit) {
-                                {
-                                    Text(
-                                        text = "Kosongkan untuk tetap memakai password lama",
-                                        color = KangColors.TextMuted,
-                                        style = MaterialTheme.typography.bodySmall
-                                    )
-                                }
-                            } else {
-                                null
-                            },
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Password,
-                                autoCorrectEnabled = false,
-                                imeAction = if (isSmb) ImeAction.Done else ImeAction.Next
-                            ),
-                            colors = serverFormTextFieldColors()
-                        )
-                    }
-
-                    if (!isSmb) {
-                        FormSwitchRow(
-                            title = "Mode Passive",
-                            subtitle = "Disarankan untuk koneksi di balik NAT/firewall",
-                            checked = passiveMode,
-                            onCheckedChange = { checked ->
-                                passiveMode = checked
-                                clearTestResult()
-                            }
-                        )
-
-                        OutlinedTextField(
-                            value = rootPath,
-                            onValueChange = {
-                                rootPath = it
-                                clearTestResult()
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            singleLine = true,
-                            label = { Text("Root Path") },
-                            placeholder = { Text("/", color = KangColors.TextMuted) },
-                            isError = visibleRootPathError != null,
-                            supportingText = visibleRootPathError?.let { err ->
-                                {
-                                    Text(
-                                        text = err,
-                                        color = KangColors.ErrorRed,
-                                        style = MaterialTheme.typography.bodySmall
-                                    )
-                                }
-                            },
-                            keyboardOptions = KeyboardOptions(
-                                autoCorrectEnabled = false,
-                                imeAction = ImeAction.Done
-                            ),
-                            colors = serverFormTextFieldColors()
-                        )
-                    }
-
-                    testResult?.let { result ->
-                        TestConnectionResultBanner(result = result)
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(12.dp))
-                HorizontalDivider(color = KangColors.Divider, thickness = 1.dp)
-                Spacer(modifier = Modifier.height(10.dp))
-
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    OutlinedButton(
-                        onClick = {
-                            attemptedSubmit = true
-                            if (errors.hasErrors) return@OutlinedButton
-                            val config = ServerFormValidation.buildConfig(formInput, serverId, editing)
-                            val pwd = if (anonymous) null else password.ifBlank { null }
-                            isTesting = true
-                            testResult = null
-                            scope.launch {
-                                try {
-                                    testResult = onTest(config, pwd)
-                                } finally {
-                                    isTesting = false
-                                }
-                            }
-                        },
-                        enabled = !isTesting,
-                        border = BorderStroke(1.dp, KangColors.Divider),
-                        colors = ButtonDefaults.outlinedButtonColors(
-                            contentColor = KangColors.TextPrimary
-                        )
-                    ) {
-                        if (isTesting) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = KangColors.AccentOrange
+                        if (isSmb) {
+                            OutlinedTextField(
+                                value = shareName,
+                                onValueChange = {
+                                    shareName = it
+                                    shareTouched = true
+                                    clearTestResult()
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true,
+                                label = { Text("Nama Share *") },
+                                placeholder = { Text("Mis. Media", color = KangColors.TextMuted) },
+                                isError = visibleShareError != null,
+                                supportingText = visibleShareError?.let { err ->
+                                    {
+                                        Text(
+                                            text = err,
+                                            color = KangColors.ErrorRed,
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                    }
+                                },
+                                keyboardOptions = KeyboardOptions(
+                                    autoCorrectEnabled = false,
+                                    imeAction = ImeAction.Next
+                                ),
+                                colors = serverFormTextFieldColors()
                             )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Menguji…")
-                        } else {
-                            Text("Test Connection")
+
+                            OutlinedTextField(
+                                value = domain,
+                                onValueChange = {
+                                    domain = it
+                                    clearTestResult()
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true,
+                                label = { Text("Domain (opsional)") },
+                                placeholder = { Text("Mis. WORKGROUP", color = KangColors.TextMuted) },
+                                keyboardOptions = KeyboardOptions(
+                                    autoCorrectEnabled = false,
+                                    imeAction = ImeAction.Next
+                                ),
+                                colors = serverFormTextFieldColors()
+                            )
+                        }
+
+                        FormSwitchRow(
+                            title = "Anonymous / Guest",
+                            subtitle = if (anonymous) "Masuk tanpa username & password" else null,
+                            checked = anonymous,
+                            onCheckedChange = { checked ->
+                                anonymous = checked
+                                clearTestResult()
+                            }
+                        )
+
+                        if (protocol == ProtocolType.FTP && !anonymous) {
+                            Text(
+                                text = "Password dikirim tanpa enkripsi (FTP biasa). Gunakan FTPES/FTPS bila server mendukung.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = KangColors.ErrorRed,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+
+                        if (!anonymous) {
+                            OutlinedTextField(
+                                value = username,
+                                onValueChange = {
+                                    username = it
+                                    clearTestResult()
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true,
+                                label = { Text("Username") },
+                                keyboardOptions = KeyboardOptions(
+                                    autoCorrectEnabled = false,
+                                    imeAction = ImeAction.Next
+                                ),
+                                colors = serverFormTextFieldColors()
+                            )
+
+                            OutlinedTextField(
+                                value = password,
+                                onValueChange = {
+                                    password = it
+                                    clearTestResult()
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true,
+                                label = { Text("Password") },
+                                visualTransformation = PasswordVisualTransformation(),
+                                supportingText = if (isEdit) {
+                                    {
+                                        Text(
+                                            text = "Kosongkan untuk tetap memakai password lama",
+                                            color = KangColors.TextMuted,
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                    }
+                                } else {
+                                    null
+                                },
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Password,
+                                    autoCorrectEnabled = false,
+                                    imeAction = if (isSmb) ImeAction.Done else ImeAction.Next
+                                ),
+                                colors = serverFormTextFieldColors()
+                            )
+                        }
+
+                        if (!isSmb) {
+                            FormSwitchRow(
+                                title = "Mode Passive",
+                                subtitle = "Disarankan untuk koneksi di balik NAT/firewall",
+                                checked = passiveMode,
+                                onCheckedChange = { checked ->
+                                    passiveMode = checked
+                                    clearTestResult()
+                                }
+                            )
+
+                            OutlinedTextField(
+                                value = rootPath,
+                                onValueChange = {
+                                    rootPath = it
+                                    clearTestResult()
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true,
+                                label = { Text("Root Path") },
+                                placeholder = { Text("/", color = KangColors.TextMuted) },
+                                isError = visibleRootPathError != null,
+                                supportingText = visibleRootPathError?.let { err ->
+                                    {
+                                        Text(
+                                            text = err,
+                                            color = KangColors.ErrorRed,
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                    }
+                                },
+                                keyboardOptions = KeyboardOptions(
+                                    autoCorrectEnabled = false,
+                                    imeAction = ImeAction.Done
+                                ),
+                                colors = serverFormTextFieldColors()
+                            )
+                        }
+
+                        testResult?.let { result ->
+                            TestConnectionResultBanner(result = result)
                         }
                     }
 
-                    TextButton(
-                        onClick = onDismiss,
-                        enabled = !isTesting
-                    ) {
-                        Text("Batal", color = KangColors.TextSecondary)
-                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+                    HorizontalDivider(color = KangColors.Divider, thickness = 1.dp)
+                    Spacer(modifier = Modifier.height(10.dp))
 
-                    Button(
-                        onClick = {
-                            attemptedSubmit = true
-                            if (errors.hasErrors) return@Button
-                            val config = ServerFormValidation.buildConfig(formInput, serverId, editing)
-                            val pwd = if (anonymous) null else password.ifBlank { null }
-                            onSave(config, pwd)
-                        },
-                        enabled = !errors.hasErrors && !isTesting,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = KangColors.AccentOrange,
-                            contentColor = KangColors.Background,
-                            disabledContainerColor = KangColors.SurfaceElevated,
-                            disabledContentColor = KangColors.TextMuted
-                        )
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("Simpan", fontWeight = FontWeight.SemiBold)
+                        OutlinedButton(
+                            onClick = {
+                                attemptedSubmit = true
+                                if (errors.hasErrors) return@OutlinedButton
+                                val config = ServerFormValidation.buildConfig(formInput, serverId, editing)
+                                val pwd = if (anonymous) null else password.ifBlank { null }
+                                isTesting = true
+                                testResult = null
+                                scope.launch {
+                                    try {
+                                        testResult = onTest(config, pwd)
+                                    } finally {
+                                        isTesting = false
+                                    }
+                                }
+                            },
+                            enabled = !isTesting,
+                            border = BorderStroke(1.dp, KangColors.Divider),
+                            colors = ButtonDefaults.outlinedButtonColors(
+                                contentColor = KangColors.TextPrimary
+                            )
+                        ) {
+                            if (isTesting) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = KangColors.AccentOrange
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text("Menguji…")
+                            } else {
+                                Text("Test Connection")
+                            }
+                        }
+
+                        TextButton(
+                            onClick = onDismiss,
+                            enabled = !isTesting
+                        ) {
+                            Text("Batal", color = KangColors.TextSecondary)
+                        }
+
+                        Button(
+                            onClick = {
+                                attemptedSubmit = true
+                                if (errors.hasErrors) return@Button
+                                val config = ServerFormValidation.buildConfig(formInput, serverId, editing)
+                                val pwd = if (anonymous) null else password.ifBlank { null }
+                                onSave(config, pwd)
+                            },
+                            enabled = !errors.hasErrors && !isTesting,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = KangColors.AccentOrange,
+                                contentColor = KangColors.Background,
+                                disabledContainerColor = KangColors.SurfaceElevated,
+                                disabledContentColor = KangColors.TextMuted
+                            )
+                        ) {
+                            Text("Simpan", fontWeight = FontWeight.SemiBold)
+                        }
                     }
                 }
-            }
             }
         }
     }
