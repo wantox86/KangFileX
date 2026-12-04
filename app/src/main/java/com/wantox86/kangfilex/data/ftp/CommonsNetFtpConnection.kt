@@ -464,6 +464,16 @@ class CommonsNetFtpConnection(
         return if (!match.isDirectory && match.size > 0L) match.size else null
     }
 
+    /**
+     * Mitigasi spekulatif sebelum penutupan kanal data TLS upload: mencoba menguras sisa
+     * record/alert TLS secara singkat (hipotesis penyebab RST/truncate di Android belum terbukti).
+     *
+     * Overhead dibatasi ketat maks ~0,15 detik per upload (bukan ~1 detik;
+     * [DATA_DRAIN_READ_TIMEOUT_MS] = 40 ms, [DATA_DRAIN_MAX_ITERATIONS] = 2,
+     * [DATA_DRAIN_MAX_DURATION_NANOS] = 150 ms) dan no-op untuk FTP biasa / bukan [SSLSocket] /
+     * soket tertutup. Jaring pengaman sebenarnya terhadap upload terpotong adalah verifikasi
+     * pasca-upload SIZE -> MLST -> listing induk di `FtpOutputStream.close()`.
+     */
     override fun prepareDataClose() {
         val socket = (client as? TrackingFtpsClient)?.lastDataSocket as? SSLSocket ?: return
         if (socket.isClosed) return
@@ -601,9 +611,9 @@ class CommonsNetFtpConnection(
 
     private companion object {
         const val TAG = "CommonsNetFtp"
-        const val DATA_DRAIN_READ_TIMEOUT_MS = 150
-        const val DATA_DRAIN_MAX_DURATION_NANOS = 800_000_000L
-        const val DATA_DRAIN_MAX_ITERATIONS = 16
+        const val DATA_DRAIN_READ_TIMEOUT_MS = 40
+        const val DATA_DRAIN_MAX_DURATION_NANOS = 150_000_000L
+        const val DATA_DRAIN_MAX_ITERATIONS = 2
         const val REPLY_FILE_ACTION_NOT_TAKEN = 450
         const val REPLY_TLS_SESSION_REUSE_REQUIRED = 522
         const val MAX_REPLY_SNIPPET_LENGTH = 120
