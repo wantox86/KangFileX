@@ -98,4 +98,12 @@ class HostNamesTest {
             HostNames.toAscii(input)
         }
     }
+
+    @Test
+    fun rejectsUnassignedUnicodeCodePoints() {
+        // U+0378 adalah code point Unicode yang belum ter-assign.
+        val hostWithUnassigned = "a\u0378.example.com"
+        assertNull(HostNames.toAscii(hostWithUnassigned))
+        assertFalse(HostNames.isValid(hostWithUnassigned))
+    }
 }

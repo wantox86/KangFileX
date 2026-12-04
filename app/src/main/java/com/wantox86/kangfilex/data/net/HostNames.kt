@@ -17,6 +17,8 @@ internal object HostNames {
      *
      * Host ASCII murni (termasuk literal IPv4, IPv6, dan `[IPv6]`) dikembalikan apa adanya
      * setelah `trim` selama memenuhi batas panjang dan tidak memuat karakter terlarang.
+     * Konversi IDN menggunakan flag `0` (tanpa [IDN.ALLOW_UNASSIGNED]) sehingga host yang
+     * mengandung code point Unicode tak-ter-assign ditolak (`null`) demi validasi lebih ketat/aman.
      */
     fun toAscii(host: String): String? {
         val trimmed = host.trim()
@@ -27,7 +29,7 @@ internal object HostNames {
             trimmed
         } else {
             try {
-                IDN.toASCII(trimmed, IDN.ALLOW_UNASSIGNED)
+                IDN.toASCII(trimmed, 0)
             } catch (_: IllegalArgumentException) {
                 return null
             } catch (_: RuntimeException) {

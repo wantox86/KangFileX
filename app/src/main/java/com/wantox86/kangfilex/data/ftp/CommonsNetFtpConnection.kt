@@ -262,12 +262,36 @@ class CommonsNetFtpConnector internal constructor(
         )
     }
 
+    /**
+     * Mengenali kegagalan ketidakcocokan hostname sertifikat TLS dari [HostnameMismatchException]
+     * atau pola pesan spesifik milik JDK `sun.security.util.HostnameChecker` (SAN DNS/IP, fallback CN),
+     * Conscrypt, dan OkHttp (`Hostname <host> not verified`), serta frasa `hostname`/`host name`
+     * yang dipasangkan dengan `does not match`. Substring generik `does not match` tanpa kata kunci
+     * host tidak dicocokkan agar error sertifikat lain tidak salah label.
+     */
     internal fun isHostnameMismatchCause(t: Throwable): Boolean {
         if (t is HostnameMismatchException) return true
-        if (t is CertificateException || t is SSLHandshakeException) {
+        if (
+            t is CertificateException ||
+            t is SSLHandshakeException ||
+            t is javax.net.ssl.SSLPeerUnverifiedException
+        ) {
             val message = t.message ?: return false
-            return message.contains("No subject alternative", ignoreCase = true) ||
-                message.contains("does not match", ignoreCase = true)
+            if (
+                message.contains("No subject alternative DNS name matching", ignoreCase = true) ||
+                message.contains("No subject alternative names matching IP address", ignoreCase = true) ||
+                message.contains("No subject alternative names present", ignoreCase = true) ||
+                message.contains("No name matching", ignoreCase = true)
+            ) {
+                return true
+            }
+            val conscryptOkHttpPattern = Regex("""hostname\s+\S+\s+not verified""", RegexOption.IGNORE_CASE)
+            val hostDoesNotMatchPattern = Regex(
+                """\bhost\s?name\b\s+(?:\S+\s+){0,4}does not match\b""",
+                RegexOption.IGNORE_CASE
+            )
+            return conscryptOkHttpPattern.containsMatchIn(message) ||
+                hostDoesNotMatchPattern.containsMatchIn(message)
         }
         return false
     }

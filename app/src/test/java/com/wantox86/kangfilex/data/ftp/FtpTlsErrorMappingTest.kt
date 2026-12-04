@@ -8,6 +8,7 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Test
 import java.security.cert.CertificateException
 import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLPeerUnverifiedException
 
 class FtpTlsErrorMappingTest {
 
@@ -30,7 +31,8 @@ class FtpTlsErrorMappingTest {
     @Test
     fun certificateExceptionWithDoesNotMatchMapsToHostnameMismatch() {
         val certHost = "ftp.corp.example"
-        val error = CertificateException("Certificate subject CN=other.example does not match $certHost")
+        // Diubah memakai kata kunci hostname karena pola generik "does not match" tanpa kata host kini ditolak.
+        val error = CertificateException("Certificate hostname does not match $certHost (CN=other.example)")
 
         val mapped = connector.mapConnectException(error, secret = null)
 
@@ -82,6 +84,75 @@ class FtpTlsErrorMappingTest {
         val notVerified = SSLHandshakeException("Hostname verification failed: peer not verified")
 
         val mapped = connector.mapConnectException(notVerified, secret = null)
+
+        assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
+        assertEquals(VfsConnectionException.defaultMessage(ConnectionErrorKind.TLS_ERROR), mapped.message)
+        assertNotEquals(TLS_HOSTNAME_MISMATCH_MESSAGE, mapped.message)
+    }
+
+    @Test
+    fun jdkIpAddressSanMismatchMapsToHostnameMismatchWithoutLeakingHost() {
+        val ipHost = "10.0.0.1"
+        val error = CertificateException("No subject alternative names matching IP address $ipHost found")
+
+        val mapped = connector.mapConnectException(error, secret = null)
+
+        assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
+        assertEquals(TLS_HOSTNAME_MISMATCH_MESSAGE, mapped.message)
+        assertFalse(mapped.message.orEmpty().contains(ipHost))
+    }
+
+    @Test
+    fun jdkNoNameMatchingCnFallbackMapsToHostnameMismatchWithoutLeakingHost() {
+        val certHost = "ftp.example"
+        val error = CertificateException("No name matching $certHost found")
+
+        val mapped = connector.mapConnectException(error, secret = null)
+
+        assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
+        assertEquals(TLS_HOSTNAME_MISMATCH_MESSAGE, mapped.message)
+        assertFalse(mapped.message.orEmpty().contains(certHost))
+    }
+
+    @Test
+    fun conscryptOkHttpHostnameNotVerifiedMapsToHostnameMismatchWithoutLeakingHost() {
+        val certHost = "ftp.example"
+        val error = SSLPeerUnverifiedException("Hostname $certHost not verified")
+
+        val mapped = connector.mapConnectException(error, secret = null)
+
+        assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
+        assertEquals(TLS_HOSTNAME_MISMATCH_MESSAGE, mapped.message)
+        assertFalse(mapped.message.orEmpty().contains(certHost))
+    }
+
+    @Test
+    fun expiredCertificateExceptionMapsToGeneralTlsError() {
+        val expired = CertificateException("NotAfter: Thu Jan 01 00:00:00 UTC 2020 certificate expired")
+
+        val mapped = connector.mapConnectException(expired, secret = null)
+
+        assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
+        assertEquals(VfsConnectionException.defaultMessage(ConnectionErrorKind.TLS_ERROR), mapped.message)
+        assertNotEquals(TLS_HOSTNAME_MISMATCH_MESSAGE, mapped.message)
+    }
+
+    @Test
+    fun genericCertificateDoesNotMatchPinnedFingerprintMapsToGeneralTlsError() {
+        val error = CertificateException("Certificate does not match the pinned fingerprint")
+
+        val mapped = connector.mapConnectException(error, secret = null)
+
+        assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
+        assertEquals(VfsConnectionException.defaultMessage(ConnectionErrorKind.TLS_ERROR), mapped.message)
+        assertNotEquals(TLS_HOSTNAME_MISMATCH_MESSAGE, mapped.message)
+    }
+
+    @Test
+    fun genericHandshakeSignatureDoesNotMatchMapsToGeneralTlsError() {
+        val error = SSLHandshakeException("Signature does not match")
+
+        val mapped = connector.mapConnectException(error, secret = null)
 
         assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
         assertEquals(VfsConnectionException.defaultMessage(ConnectionErrorKind.TLS_ERROR), mapped.message)
