@@ -56,10 +56,11 @@ fun DualPaneScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val transferState by viewModel.transferState.collectAsStateWithLifecycle()
+    val serversInUse by viewModel.serversInUse.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val leftListState = rememberLazyListState()
     val rightListState = rememberLazyListState()
-    val serverActions = remember(viewModel) {
+    val serverActions = remember(viewModel, serversInUse) {
         ServerPaneActions(
             onAddServer = viewModel::onAddServerClick,
             onServerClick = viewModel::onServerClick,
@@ -67,7 +68,7 @@ fun DualPaneScreen(
             onDisconnect = viewModel::onServerDisconnect,
             onEdit = viewModel::onEditServerClick,
             onDelete = viewModel::deleteServer,
-            isServerInUse = viewModel::isServerInUseByTransfer
+            isServerInUse = { id -> id in serversInUse }
         )
     }
 

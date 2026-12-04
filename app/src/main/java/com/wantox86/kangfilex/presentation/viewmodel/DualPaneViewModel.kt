@@ -78,6 +78,8 @@ class DualPaneViewModel(
 
     val transferState: StateFlow<TransferUiState> = transferQueueManager.state
 
+    val serversInUse: StateFlow<Set<String>> = transferQueueManager.providersInUse
+
     private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
 
@@ -660,24 +662,26 @@ class DualPaneViewModel(
     }
 
     /** Selaraskan status `connected` + root server dengan registry tanpa menyentuh DB (jalur gagal). */
-    private fun syncServerStatusFromRegistry() {
+    private suspend fun syncServerStatusFromRegistry() {
         val registry = providerRegistry ?: return
-        val connecting = connectingIds.value
-        val items = _uiState.value.servers.map { item ->
-            val status = when {
-                item.config.id in connecting -> ServerConnectionStatus.CONNECTING
-                registry.isServerConnected(item.config.id) -> ServerConnectionStatus.CONNECTED
-                else -> ServerConnectionStatus.DISCONNECTED
+        rebuildMutex.withLock {
+            val connecting = connectingIds.value
+            val items = _uiState.value.servers.map { item ->
+                val status = when {
+                    item.config.id in connecting -> ServerConnectionStatus.CONNECTING
+                    registry.isServerConnected(item.config.id) -> ServerConnectionStatus.CONNECTED
+                    else -> ServerConnectionStatus.DISCONNECTED
+                }
+                item.copy(status = status)
             }
-            item.copy(status = status)
+            val connectedRoots = items
+                .filter { registry.isServerConnected(it.config.id) }
+                .map { ServerRootInfo(it.config) }
+            _uiState.update { it.copy(servers = items) }
+            leftTree.setServerRoots(connectedRoots)
+            rightTree.setServerRoots(connectedRoots)
+            syncBothPanes()
         }
-        val connectedRoots = items
-            .filter { registry.isServerConnected(it.config.id) }
-            .map { ServerRootInfo(it.config) }
-        _uiState.update { it.copy(servers = items) }
-        leftTree.setServerRoots(connectedRoots)
-        rightTree.setServerRoots(connectedRoots)
-        syncBothPanes()
     }
 
     fun saveServer(config: ServerConfig, password: String?, onSaved: () -> Unit = {}) {

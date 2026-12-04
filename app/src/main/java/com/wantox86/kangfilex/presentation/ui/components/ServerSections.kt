@@ -425,7 +425,7 @@ private fun ServerRowItem(
     isInUse: () -> Boolean
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
-    var pendingInUseAction by remember { mutableStateOf<PendingInUseAction?>(null) }
+    var pendingInUseActionName by rememberSaveable(item.config.id) { mutableStateOf<String?>(null) }
 
     val (statusLabel, statusTextColor, statusBgColor) = when (item.status) {
         ServerConnectionStatus.CONNECTED -> Triple(
@@ -519,7 +519,7 @@ private fun ServerRowItem(
                         menuExpanded = false
                         if (isConnected) {
                             if (isInUse()) {
-                                pendingInUseAction = PendingInUseAction.DISCONNECT
+                                pendingInUseActionName = PendingInUseAction.DISCONNECT.name
                             } else {
                                 onDisconnect()
                             }
@@ -538,7 +538,7 @@ private fun ServerRowItem(
                     onClick = {
                         menuExpanded = false
                         if (isInUse()) {
-                            pendingInUseAction = PendingInUseAction.EDIT
+                            pendingInUseActionName = PendingInUseAction.EDIT.name
                         } else {
                             onEdit()
                         }
@@ -560,7 +560,9 @@ private fun ServerRowItem(
         }
     }
 
-    val activePendingAction = pendingInUseAction
+    val activePendingAction = pendingInUseActionName?.let { saved ->
+        PendingInUseAction.entries.firstOrNull { it.name == saved }
+    }
     if (activePendingAction != null) {
         when (activePendingAction) {
             PendingInUseAction.DISCONNECT -> ServerInUseConfirmDialog(
@@ -568,20 +570,20 @@ private fun ServerRowItem(
                 message = SERVER_DISCONNECT_IN_USE_MESSAGE,
                 confirmLabel = "Putuskan",
                 onConfirm = {
-                    pendingInUseAction = null
+                    pendingInUseActionName = null
                     onDisconnect()
                 },
-                onDismiss = { pendingInUseAction = null }
+                onDismiss = { pendingInUseActionName = null }
             )
             PendingInUseAction.EDIT -> ServerInUseConfirmDialog(
                 title = "Edit Server",
                 message = SERVER_EDIT_IN_USE_MESSAGE,
                 confirmLabel = "Edit",
                 onConfirm = {
-                    pendingInUseAction = null
+                    pendingInUseActionName = null
                     onEdit()
                 },
-                onDismiss = { pendingInUseAction = null }
+                onDismiss = { pendingInUseActionName = null }
             )
         }
     }
