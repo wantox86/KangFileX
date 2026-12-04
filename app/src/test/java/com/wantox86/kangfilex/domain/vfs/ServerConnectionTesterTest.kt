@@ -256,6 +256,62 @@ class ServerConnectionTesterTest {
     }
 
     @Test
+    fun testListFilesVfsConnectionExceptionPreservesKindMessageAndMasksSecret() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val testSecret = "rahasia-uji-522"
+        var createdProvider: FakeVfsProvider? = null
+        val specificMessage =
+            "Server menolak daftar folder (522): server mensyaratkan reuse sesi TLS (belum didukung)"
+
+        val factory = VfsProviderFactory { cfg, _ ->
+            FakeVfsProvider(
+                providerId = cfg.id,
+                onListFiles = {
+                    Result.failure(
+                        VfsConnectionException(ConnectionErrorKind.TLS_ERROR, specificMessage)
+                    )
+                }
+            ).also { createdProvider = it }
+        }
+
+        val tester = ServerConnectionTester(factory = factory, ioDispatcher = dispatcher)
+        val result = tester.test(ftpConfig, testSecret)
+
+        assertTrue(result is ServerTestResult.Failure)
+        val failure = result as ServerTestResult.Failure
+        assertEquals(ConnectionErrorKind.TLS_ERROR, failure.kind)
+        assertEquals(specificMessage, failure.message)
+        assertNotEquals("Terhubung, tetapi gagal membaca folder root", failure.message)
+        assertEquals(1, createdProvider?.disconnectCount)
+
+        // Pastikan secret yang kebetulan muncul di pesan error listFiles disamarkan menjadi "***"
+        var secretProvider: FakeVfsProvider? = null
+        val factoryWithSecret = VfsProviderFactory { cfg, _ ->
+            FakeVfsProvider(
+                providerId = cfg.id,
+                onListFiles = {
+                    Result.failure(
+                        VfsConnectionException(
+                            ConnectionErrorKind.TLS_ERROR,
+                            "Server menolak daftar folder (522): token $testSecret ditolak"
+                        )
+                    )
+                }
+            ).also { secretProvider = it }
+        }
+
+        val secretTester = ServerConnectionTester(factory = factoryWithSecret, ioDispatcher = dispatcher)
+        val secretResult = secretTester.test(ftpConfig, testSecret)
+
+        assertTrue(secretResult is ServerTestResult.Failure)
+        val secretFailure = secretResult as ServerTestResult.Failure
+        assertEquals(ConnectionErrorKind.TLS_ERROR, secretFailure.kind)
+        assertFalse(secretFailure.message.contains(testSecret))
+        assertTrue(secretFailure.message.contains("***"))
+        assertEquals(1, secretProvider?.disconnectCount)
+    }
+
+    @Test
     fun testTimeoutReturnsTimeoutFailureAndDisconnects() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         var createdProvider: FakeVfsProvider? = null

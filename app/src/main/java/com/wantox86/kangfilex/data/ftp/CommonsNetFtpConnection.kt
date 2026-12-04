@@ -305,19 +305,23 @@ class CommonsNetFtpConnection(
     }
 
     override fun list(path: String): List<FtpEntry> {
-        val rawFiles: Array<out FTPFile?> = if (supportsMlst()) {
-            val mlistResult: Array<out FTPFile?>? = try {
+        if (supportsMlst()) {
+            val mlistFiles: Array<out FTPFile?>? = try {
                 client.mlistDir(path)
             } catch (e: IOException) {
                 if (isConnectionException(e)) throw e
                 null
             }
-            mlistResult ?: client.listFiles(path) ?: emptyArray()
-        } else {
-            client.listFiles(path) ?: emptyArray()
+            if (mlistFiles != null) {
+                val code = client.replyCode
+                if (code !in UNSUPPORTED_COMMAND_CODES) {
+                    return evaluateListResult(path, mlistFiles, code, client.replyString)
+                }
+            }
         }
 
-        return rawFiles.mapNotNull { it?.toFtpEntry() }
+        val listFiles: Array<out FTPFile?> = client.listFiles(path) ?: emptyArray()
+        return evaluateListResult(path, listFiles, client.replyCode, client.replyString)
     }
 
     override fun exists(path: String): Boolean {
@@ -339,7 +343,11 @@ class CommonsNetFtpConnection(
         val lastSlash = trimmed.lastIndexOf('/')
         val parent = if (lastSlash <= 0) "/" else trimmed.substring(0, lastSlash)
         val name = trimmed.substring(lastSlash + 1)
-        return list(parent).any { it.name == name }
+        return try {
+            list(parent).any { it.name == name }
+        } catch (_: FileNotFoundException) {
+            false
+        }
     }
 
     override fun mkdir(path: String) {
@@ -375,10 +383,11 @@ class CommonsNetFtpConnection(
     override fun retrieveStream(path: String): InputStream {
         val stream = client.retrieveFileStream(path)
         if (stream == null) {
-            if (client.replyCode == FTPReply.FILE_UNAVAILABLE) {
+            val code = client.replyCode
+            if (code == FTPReply.FILE_UNAVAILABLE) {
                 throw FileNotFoundException("File tidak ditemukan di server: $path")
             }
-            throw IOException("Tidak bisa membuka file di server (${client.replyCode})")
+            throw IOException(formatDataChannelFailure("Tidak bisa membuka file di server", code))
         }
         return stream
     }
@@ -388,7 +397,9 @@ class CommonsNetFtpConnection(
             throw FileAlreadyExistsException(path)
         }
         return client.storeFileStream(path)
-            ?: throw IOException("Tidak bisa menulis file ke server (${client.replyCode})")
+            ?: throw IOException(
+                formatDataChannelFailure("Tidak bisa menulis file ke server", client.replyCode)
+            )
     }
 
     override fun completePendingCommand(): Boolean {
@@ -468,6 +479,83 @@ class CommonsNetFtpConnection(
         return supported
     }
 
+    private fun evaluateListResult(
+        path: String,
+        rawFiles: Array<out FTPFile?>,
+        code: Int,
+        replyText: String?
+    ): List<FtpEntry> {
+        if (FTPReply.isPositiveCompletion(code)) {
+            return rawFiles.mapNotNull { it?.toFtpEntry() }
+        }
+        if (isEmptyDirReply(code, replyText)) {
+            return emptyList()
+        }
+        throw listFailure(path, code, replyText)
+    }
+
+    private fun isEmptyDirReply(code: Int, replyText: String?): Boolean {
+        if (code != REPLY_FILE_ACTION_NOT_TAKEN && code != FTPReply.FILE_UNAVAILABLE) {
+            return false
+        }
+        val text = replyText ?: return false
+        return text.contains("no files", ignoreCase = true) ||
+            text.contains("empty", ignoreCase = true)
+    }
+
+    private fun listFailure(path: String, code: Int, replyText: String?): IOException {
+        return when (code) {
+            REPLY_TLS_SESSION_REUSE_REQUIRED -> VfsConnectionException(
+                kind = ConnectionErrorKind.TLS_ERROR,
+                message = "Server menolak daftar folder ($code): ${describeReplyCode(code, replyText)}"
+            )
+            FTPReply.FILE_UNAVAILABLE -> FileNotFoundException(
+                "Folder tidak ditemukan atau tidak bisa diakses: $path"
+            )
+            FTPReply.SERVICE_NOT_AVAILABLE -> VfsConnectionException(
+                kind = ConnectionErrorKind.UNREACHABLE,
+                message = "Server menolak daftar folder ($code): ${describeReplyCode(code, replyText)}"
+            )
+            else -> VfsConnectionException(
+                kind = ConnectionErrorKind.UNKNOWN,
+                message = "Server menolak daftar folder ($code): ${describeReplyCode(code, replyText)}"
+            )
+        }
+    }
+
+    private fun formatDataChannelFailure(prefix: String, code: Int): String {
+        val special = describeSpecialReplyCode(code)
+        return if (special != null) {
+            "$prefix ($code): $special"
+        } else {
+            "$prefix ($code)"
+        }
+    }
+
+    private fun describeReplyCode(code: Int, replyText: String?): String {
+        describeSpecialReplyCode(code)?.let { return it }
+        val cleaned = sanitizeReplyText(replyText)
+        return if (cleaned.isNotEmpty()) cleaned else "kode balasan $code"
+    }
+
+    private fun describeSpecialReplyCode(code: Int): String? = when (code) {
+        REPLY_TLS_SESSION_REUSE_REQUIRED -> TLS_SESSION_REUSE_HINT
+        else -> null
+    }
+
+    private fun sanitizeReplyText(replyText: String?): String {
+        if (replyText.isNullOrBlank()) return ""
+        val cleaned = buildString(replyText.length) {
+            for (ch in replyText) {
+                when {
+                    ch == '\r' || ch == '\n' || ch == '\t' -> append(' ')
+                    !ch.isISOControl() -> append(ch)
+                }
+            }
+        }.trim().replace(MULTI_SPACE_REGEX, " ")
+        return cleaned.take(MAX_REPLY_SNIPPET_LENGTH)
+    }
+
     private fun isConnectionException(e: IOException): Boolean {
         return e is SocketException ||
             e is EOFException ||
@@ -479,5 +567,11 @@ class CommonsNetFtpConnection(
         const val DATA_DRAIN_READ_TIMEOUT_MS = 150
         const val DATA_DRAIN_MAX_DURATION_NANOS = 800_000_000L
         const val DATA_DRAIN_MAX_ITERATIONS = 16
+        const val REPLY_FILE_ACTION_NOT_TAKEN = 450
+        const val REPLY_TLS_SESSION_REUSE_REQUIRED = 522
+        const val MAX_REPLY_SNIPPET_LENGTH = 120
+        const val TLS_SESSION_REUSE_HINT = "server mensyaratkan reuse sesi TLS (belum didukung)"
+        val UNSUPPORTED_COMMAND_CODES = setOf(500, 501, 502, 504)
+        val MULTI_SPACE_REGEX = Regex(" {2,}")
     }
 }

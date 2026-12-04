@@ -78,7 +78,7 @@ class ServerConnectionTester(
                     }
 
                     if (listResult.isFailure) {
-                        return@withTimeout mapListFailure(listResult.exceptionOrNull())
+                        return@withTimeout mapListFailure(listResult.exceptionOrNull(), secret)
                     }
 
                     ServerTestResult.Success
@@ -150,14 +150,21 @@ class ServerConnectionTester(
         }
     }
 
-    private fun mapListFailure(error: Throwable?): ServerTestResult.Failure {
-        if (isNotFoundError(error)) {
+    private fun mapListFailure(error: Throwable?, secret: String?): ServerTestResult.Failure {
+        if (error is VfsConnectionException) {
+            if (error.kind == ConnectionErrorKind.SHARE_NOT_FOUND) {
+                return ServerTestResult.Failure(
+                    kind = ConnectionErrorKind.SHARE_NOT_FOUND,
+                    message = "Folder root tidak ditemukan"
+                )
+            }
+            val fallback = VfsConnectionException.defaultMessage(error.kind)
             return ServerTestResult.Failure(
-                kind = ConnectionErrorKind.SHARE_NOT_FOUND,
-                message = "Folder root tidak ditemukan"
+                kind = error.kind,
+                message = sanitizeMessage(error.message, secret, fallback)
             )
         }
-        if (error is VfsConnectionException && error.kind == ConnectionErrorKind.SHARE_NOT_FOUND) {
+        if (isNotFoundError(error)) {
             return ServerTestResult.Failure(
                 kind = ConnectionErrorKind.SHARE_NOT_FOUND,
                 message = "Folder root tidak ditemukan"
