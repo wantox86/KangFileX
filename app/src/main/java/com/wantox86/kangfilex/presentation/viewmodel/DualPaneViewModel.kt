@@ -621,6 +621,9 @@ class DualPaneViewModel(
         }
     }
 
+    fun isServerInUseByTransfer(serverId: String): Boolean =
+        transferQueueManager.isProviderInUse(serverId)
+
     fun onServerDisconnect(serverId: String) {
         val repo = serverRepository ?: return
         val registry = providerRegistry ?: return

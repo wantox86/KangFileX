@@ -59,13 +59,21 @@ import com.wantox86.kangfilex.presentation.model.ServerConnectionStatus
 import com.wantox86.kangfilex.presentation.model.ServerUiItem
 import com.wantox86.kangfilex.presentation.ui.theme.KangColors
 
+internal const val SERVER_IN_USE_WARNING =
+    "Server ini sedang dipakai transfer; transfer akan dibatalkan."
+internal const val SERVER_DISCONNECT_IN_USE_MESSAGE =
+    "Server ini sedang dipakai transfer; transfer akan dibatalkan. Lanjut putuskan?"
+internal const val SERVER_EDIT_IN_USE_MESSAGE =
+    "Server ini sedang dipakai transfer; menyimpan perubahan akan membatalkan transfer. Lanjut edit?"
+
 data class ServerPaneActions(
     val onAddServer: (RootNetworkSection) -> Unit,
     val onServerClick: (String) -> Unit,
     val onConnect: (String) -> Unit,
     val onDisconnect: (String) -> Unit,
     val onEdit: (String) -> Unit,
-    val onDelete: (String) -> Unit
+    val onDelete: (String) -> Unit,
+    val isServerInUse: (String) -> Boolean = { false }
 )
 
 class ServerSectionsState(
@@ -188,7 +196,8 @@ fun LazyListScope.serverSections(
                     onConnect = { actions.onConnect(serverItem.config.id) },
                     onDisconnect = { actions.onDisconnect(serverItem.config.id) },
                     onEdit = { actions.onEdit(serverItem.config.id) },
-                    onDeleteRequest = { state.onRequestDelete(serverItem) }
+                    onDeleteRequest = { state.onRequestDelete(serverItem) },
+                    isInUse = { actions.isServerInUse(serverItem.config.id) }
                 )
             }
 
@@ -206,7 +215,8 @@ fun LazyListScope.serverSections(
 fun ServerDeleteConfirmDialog(
     server: ServerUiItem,
     onConfirm: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    inUse: Boolean = false
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -232,6 +242,14 @@ fun ServerDeleteConfirmDialog(
                     style = MaterialTheme.typography.bodyMedium,
                     color = KangColors.TextPrimary
                 )
+                if (inUse) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = SERVER_IN_USE_WARNING,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = KangColors.ErrorRed
+                    )
+                }
             }
         },
         confirmButton = {
@@ -251,6 +269,64 @@ fun ServerDeleteConfirmDialog(
                     )
                 ) {
                     Text("Hapus", fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ServerInUseConfirmDialog(
+    title: String,
+    message: String,
+    confirmLabel: String,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = KangColors.Surface,
+        titleContentColor = KangColors.TextPrimary,
+        textContentColor = KangColors.TextSecondary,
+        title = {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                color = KangColors.TextPrimary
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+            ) {
+                Text(
+                    text = message,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = KangColors.TextPrimary
+                )
+            }
+        },
+        confirmButton = {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                TextButton(onClick = onDismiss) {
+                    Text("Batal", color = KangColors.TextSecondary)
+                }
+                Button(
+                    onClick = onConfirm,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = KangColors.ErrorRed,
+                        contentColor = KangColors.TextPrimary
+                    )
+                ) {
+                    Text(confirmLabel, fontWeight = FontWeight.SemiBold)
                 }
             }
         }
@@ -333,6 +409,11 @@ private fun ActiveNetworkSectionHeader(
     }
 }
 
+private enum class PendingInUseAction {
+    DISCONNECT,
+    EDIT
+}
+
 @Composable
 private fun ServerRowItem(
     item: ServerUiItem,
@@ -340,9 +421,11 @@ private fun ServerRowItem(
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
     onEdit: () -> Unit,
-    onDeleteRequest: () -> Unit
+    onDeleteRequest: () -> Unit,
+    isInUse: () -> Boolean
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
+    var pendingInUseAction by remember { mutableStateOf<PendingInUseAction?>(null) }
 
     val (statusLabel, statusTextColor, statusBgColor) = when (item.status) {
         ServerConnectionStatus.CONNECTED -> Triple(
@@ -434,7 +517,15 @@ private fun ServerRowItem(
                     enabled = !isConnecting,
                     onClick = {
                         menuExpanded = false
-                        if (isConnected) onDisconnect() else onConnect()
+                        if (isConnected) {
+                            if (isInUse()) {
+                                pendingInUseAction = PendingInUseAction.DISCONNECT
+                            } else {
+                                onDisconnect()
+                            }
+                        } else {
+                            onConnect()
+                        }
                     }
                 )
                 DropdownMenuItem(
@@ -446,7 +537,11 @@ private fun ServerRowItem(
                     },
                     onClick = {
                         menuExpanded = false
-                        onEdit()
+                        if (isInUse()) {
+                            pendingInUseAction = PendingInUseAction.EDIT
+                        } else {
+                            onEdit()
+                        }
                     }
                 )
                 DropdownMenuItem(
@@ -462,6 +557,32 @@ private fun ServerRowItem(
                     }
                 )
             }
+        }
+    }
+
+    val activePendingAction = pendingInUseAction
+    if (activePendingAction != null) {
+        when (activePendingAction) {
+            PendingInUseAction.DISCONNECT -> ServerInUseConfirmDialog(
+                title = "Putuskan Server",
+                message = SERVER_DISCONNECT_IN_USE_MESSAGE,
+                confirmLabel = "Putuskan",
+                onConfirm = {
+                    pendingInUseAction = null
+                    onDisconnect()
+                },
+                onDismiss = { pendingInUseAction = null }
+            )
+            PendingInUseAction.EDIT -> ServerInUseConfirmDialog(
+                title = "Edit Server",
+                message = SERVER_EDIT_IN_USE_MESSAGE,
+                confirmLabel = "Edit",
+                onConfirm = {
+                    pendingInUseAction = null
+                    onEdit()
+                },
+                onDismiss = { pendingInUseAction = null }
+            )
         }
     }
 }

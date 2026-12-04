@@ -66,7 +66,8 @@ fun DualPaneScreen(
             onConnect = viewModel::onServerConnect,
             onDisconnect = viewModel::onServerDisconnect,
             onEdit = viewModel::onEditServerClick,
-            onDelete = viewModel::deleteServer
+            onDelete = viewModel::deleteServer,
+            isServerInUse = viewModel::isServerInUseByTransfer
         )
     }
 
