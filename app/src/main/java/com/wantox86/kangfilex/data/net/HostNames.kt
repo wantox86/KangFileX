@@ -19,6 +19,11 @@ internal object HostNames {
      * setelah `trim` selama memenuhi batas panjang dan tidak memuat karakter terlarang.
      * Konversi IDN menggunakan flag `0` (tanpa [IDN.ALLOW_UNASSIGNED]) sehingga host yang
      * mengandung code point Unicode tak-ter-assign ditolak (`null`) demi validasi lebih ketat/aman.
+     *
+     * Validasi sengaja LONGGAR untuk karakter nama host non-terlarang: `_`, `!`, dan label
+     * berawalan `-` tidak ditolak karena nama NetBIOS/Docker dengan `_` sah dipakai di LAN.
+     * Fungsi ini murni dan murah (O(n); IDN hanya dipanggil untuk host non-ASCII) sehingga
+     * aman dipanggil per ketikan dari form.
      */
     fun toAscii(host: String): String? {
         val trimmed = host.trim()
