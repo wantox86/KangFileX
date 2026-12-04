@@ -32,6 +32,7 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class TransferJobUi(
     val jobId: String,
@@ -50,11 +51,13 @@ sealed interface TransferOutcome {
 
     data class Failed(
         override val jobId: String,
-        val message: String
+        val message: String,
+        val leftoverPartials: List<String> = emptyList()
     ) : TransferOutcome
 
     data class Cancelled(
-        override val jobId: String
+        override val jobId: String,
+        val leftoverPartials: List<String> = emptyList()
     ) : TransferOutcome
 }
 
@@ -86,6 +89,10 @@ class TransferQueueManager(
     private var activeExecutionJob: Job? = null
     // ID job yang sedang dijalankan worker (di-set saat poll non-null, di-reset setelah job selesai).
     private var activeJobId: String? = null
+    // Request job yang sedang aktif agar dapat memeriksa keterkaitan provider saat disconnect.
+    private var activeRequest: TransferRequest? = null
+    // Sinyal selesai eksekusi job aktif (termasuk cleanup NonCancellable) untuk ditunggu oleh cancelJobsUsing.
+    private var activeJobDone: CompletableDeferred<Unit>? = null
     // ID job yang menjadi target pembatalan, agar batal untuk job lama tidak mengenai job berikutnya.
     private var cancelRequestedJobId: String? = null
     // True pada celah antar-job (setelah satu job selesai hingga worker poll job berikutnya).
@@ -210,17 +217,101 @@ class TransferQueueManager(
         _state.update { it.copy(isProgressDialogVisible = visible) }
     }
 
+    /**
+     * Mengembalikan `true` bila ada job aktif atau job di antrean yang memakai [providerId]
+     * sebagai sumber maupun tujuan. Aman dipanggil dari thread mana pun.
+     */
+    fun isProviderInUse(providerId: String): Boolean = synchronized(lock) {
+        val current = activeRequest
+        (current != null && requestUsesProvider(current, providerId)) ||
+            queue.any { requestUsesProvider(it, providerId) }
+    }
+
+    /**
+     * Membatalkan seluruh job antre dan job aktif yang memakai [providerId] sebelum provider
+     * diputus/ditutup, serta menunggu job aktif benar-benar selesai (termasuk cleanup parsial).
+     * Tidak pernah melempar karena timeout; mengembalikan `true` jika selesai tepat waktu.
+     */
+    suspend fun cancelJobsUsing(providerId: String, timeoutMs: Long = 10_000L): Boolean {
+        val removedQueued = mutableListOf<TransferRequest>()
+        var jobToCancel: Job? = null
+        var conflictToCancel: CompletableDeferred<ConflictDecision>? = null
+        var activeDoneToAwait: CompletableDeferred<Unit>? = null
+
+        synchronized(lock) {
+            val iterator = queue.iterator()
+            while (iterator.hasNext()) {
+                val queued = iterator.next()
+                if (requestUsesProvider(queued, providerId)) {
+                    iterator.remove()
+                    removedQueued.add(queued)
+                }
+            }
+            if (removedQueued.isNotEmpty()) {
+                _state.update { current ->
+                    current.copy(queuedCount = queue.size)
+                }
+            }
+
+            val currentActive = activeRequest
+            val currentActiveId = activeJobId
+            if (currentActive != null &&
+                currentActiveId != null &&
+                requestUsesProvider(currentActive, providerId)
+            ) {
+                cancelRequestedJobId = currentActiveId
+                jobToCancel = activeExecutionJob
+                conflictToCancel = pendingConflictDeferred
+                pendingConflictDeferred = null
+                activeDoneToAwait = activeJobDone
+                _state.update { it.copy(pendingConflict = null) }
+            }
+        }
+
+        conflictToCancel?.cancel()
+        jobToCancel?.cancel()
+
+        for (removed in removedQueued) {
+            val failedOutcome = TransferOutcome.Failed(
+                jobId = removed.jobId,
+                message = "Transfer dibatalkan: server dilepas/diputus sebelum transfer dimulai"
+            )
+            _notificationOutcomes.trySend(failedOutcome)
+            outcomeSignal.trySend(Unit)
+            _outcomes.emit(failedOutcome)
+        }
+
+        val doneSignal = activeDoneToAwait ?: return true
+        val finished = withTimeoutOrNull(timeoutMs.coerceAtLeast(0L)) {
+            doneSignal.await()
+            true
+        }
+        return finished == true
+    }
+
+    private fun requestUsesProvider(request: TransferRequest, providerId: String): Boolean {
+        if (request.sources.any { it.providerId == providerId }) {
+            return true
+        }
+        val sourceFallbackId = request.sources.firstOrNull()?.providerId ?: vfsProvider.providerId
+        val effectiveDestProviderId = request.destProviderId ?: sourceFallbackId
+        return effectiveDestProviderId == providerId
+    }
+
     private suspend fun processQueue() {
         val me = currentCoroutineContext()[Job]
         try {
             while (true) {
                 currentCoroutineContext().ensureActive()
-                val nextRequest: TransferRequest = synchronized(lock) {
+                val nextEntry: Pair<TransferRequest, CompletableDeferred<Unit>> = synchronized(lock) {
                     val polled = queue.removeFirstOrNull()
                     if (polled == null) {
                         workerJob = null
                         activeExecutionJob = null
                         activeJobId = null
+                        activeRequest = null
+                        activeJobDone?.complete(Unit)
+                        activeJobDone = null
                         cancelRequestedJobId = null
                         betweenJobs = false
                         _state.update {
@@ -236,7 +327,10 @@ class TransferQueueManager(
                     // Jangan reset cancelRequestedJobId saat poll: cancelActive() yang masuk
                     // sebelum worker sempat mengambil request harus tetap membatalkan job ini
                     // melalui cancelImmediately di runSingleJob().
+                    val doneSignal = CompletableDeferred<Unit>()
                     activeJobId = polled.jobId
+                    activeRequest = polled
+                    activeJobDone = doneSignal
                     betweenJobs = false
                     _state.update { current ->
                         current.copy(
@@ -250,10 +344,10 @@ class TransferQueueManager(
                             isProgressDialogVisible = true
                         )
                     }
-                    polled
+                    polled to doneSignal
                 }
 
-                runSingleJob(nextRequest)
+                runSingleJob(nextEntry.first, nextEntry.second)
             }
         } finally {
             synchronized(lock) {
@@ -266,6 +360,9 @@ class TransferQueueManager(
                     }
                     activeExecutionJob = null
                     activeJobId = null
+                    activeRequest = null
+                    activeJobDone?.complete(Unit)
+                    activeJobDone = null
                     cancelRequestedJobId = null
                     betweenJobs = false
                     pendingConflictDeferred?.cancel()
@@ -280,114 +377,134 @@ class TransferQueueManager(
         return resolver(providerId) ?: vfsProvider.takeIf { it.providerId == providerId }
     }
 
-    private suspend fun runSingleJob(request: TransferRequest) {
+    private suspend fun runSingleJob(
+        request: TransferRequest,
+        doneSignal: CompletableDeferred<Unit>
+    ) {
         var outcome: TransferOutcome? = null
 
-        // Resolusi provider sumber & tujuan per job dari VfsFile.providerId / destProviderId.
-        val sourceProviderIds = request.sources.map { it.providerId }.distinct()
-        val sourceProviderId = sourceProviderIds.firstOrNull() ?: vfsProvider.providerId
-        val destProviderId = request.destProviderId ?: sourceProviderId
-        val sourceProvider = if (sourceProviderIds.size > 1) null else resolveProvider(sourceProviderId)
-        val destProvider = resolveProvider(destProviderId)
-        val resolveError: String? = when {
-            sourceProviderIds.size > 1 -> "Sumber transfer harus berasal dari satu provider"
-            sourceProvider == null -> "Server sumber tidak terhubung"
-            destProvider == null -> "Server tujuan tidak terhubung"
-            else -> null
-        }
-        val engine = if (resolveError == null && sourceProvider != null && destProvider != null) {
-            TransferEngine(
-                sourceProvider = sourceProvider,
-                destProvider = destProvider,
-                bufferSize = engineBufferSize,
-                ioDispatcher = ioDispatcher
-            )
-        } else {
-            null
-        }
-
-        val executionJob = scope.launch {
-            try {
-                if (engine == null) {
-                    throw TransferException(resolveError ?: "Provider transfer tidak tersedia")
-                }
-                val result = engine.execute(
-                    request = request,
-                    onProgress = { progress ->
-                        _state.update { current ->
-                            val active = current.activeJob
-                            if (active != null && active.jobId == request.jobId) {
-                                current.copy(activeJob = active.copy(progress = progress))
-                            } else {
-                                current
-                            }
-                        }
-                    },
-                    onConflict = { info ->
-                        awaitConflictDecision(request.jobId, info)
-                    }
+        val finalOutcome: TransferOutcome? = try {
+            // Resolusi provider sumber & tujuan per job dari VfsFile.providerId / destProviderId.
+            val sourceProviderIds = request.sources.map { it.providerId }.distinct()
+            val sourceProviderId = sourceProviderIds.firstOrNull() ?: vfsProvider.providerId
+            val destProviderId = request.destProviderId ?: sourceProviderId
+            val sourceProvider = if (sourceProviderIds.size > 1) null else resolveProvider(sourceProviderId)
+            val destProvider = resolveProvider(destProviderId)
+            val resolveError: String? = when {
+                sourceProviderIds.size > 1 -> "Sumber transfer harus berasal dari satu provider"
+                sourceProvider == null -> "Server sumber tidak terhubung"
+                destProvider == null -> "Server tujuan tidak terhubung"
+                else -> null
+            }
+            val engine = if (resolveError == null && sourceProvider != null && destProvider != null) {
+                TransferEngine(
+                    sourceProvider = sourceProvider,
+                    destProvider = destProvider,
+                    bufferSize = engineBufferSize,
+                    ioDispatcher = ioDispatcher
                 )
-                outcome = TransferOutcome.Completed(
-                    jobId = request.jobId,
-                    operation = request.operation,
-                    result = result
-                )
-            } catch (ce: CancellationException) {
-                val userCancelled = synchronized(lock) { cancelRequestedJobId == request.jobId }
-                if (userCancelled && scope.isActive) {
-                    outcome = TransferOutcome.Cancelled(request.jobId)
-                } else {
-                    throw ce
-                }
-            } catch (e: Exception) {
-                val message = e.message?.takeIf { it.isNotBlank() }
-                    ?: "Transfer gagal karena kesalahan tidak diketahui"
-                outcome = TransferOutcome.Failed(
-                    jobId = request.jobId,
-                    message = message
-                )
-            }
-        }
-
-        val cancelImmediately = synchronized(lock) {
-            activeExecutionJob = executionJob
-            cancelRequestedJobId == request.jobId
-        }
-        if (cancelImmediately) {
-            executionJob.cancel()
-        }
-
-        try {
-            executionJob.join()
-        } finally {
-            val conflictToCancel = synchronized(lock) {
-                if (activeExecutionJob === executionJob) {
-                    activeExecutionJob = null
-                }
-                val pending = pendingConflictDeferred
-                pendingConflictDeferred = null
-                _state.update { it.copy(pendingConflict = null) }
-                pending
-            }
-            conflictToCancel?.cancel()
-        }
-
-        currentCoroutineContext().ensureActive()
-
-        val finalOutcome = synchronized(lock) {
-            val wasCancelled = cancelRequestedJobId == request.jobId
-            if (wasCancelled) {
-                cancelRequestedJobId = null
-            }
-            if (activeJobId == request.jobId) {
-                activeJobId = null
-            }
-            betweenJobs = true
-            outcome ?: if (wasCancelled) {
-                TransferOutcome.Cancelled(request.jobId)
             } else {
                 null
             }
+
+            val executionJob = scope.launch {
+                try {
+                    if (engine == null) {
+                        throw TransferException(resolveError ?: "Provider transfer tidak tersedia")
+                    }
+                    val result = engine.execute(
+                        request = request,
+                        onProgress = { progress ->
+                            _state.update { current ->
+                                val active = current.activeJob
+                                if (active != null && active.jobId == request.jobId) {
+                                    current.copy(activeJob = active.copy(progress = progress))
+                                } else {
+                                    current
+                                }
+                            }
+                        },
+                        onConflict = { info ->
+                            awaitConflictDecision(request.jobId, info)
+                        }
+                    )
+                    outcome = TransferOutcome.Completed(
+                        jobId = request.jobId,
+                        operation = request.operation,
+                        result = result
+                    )
+                } catch (ce: CancellationException) {
+                    val userCancelled = synchronized(lock) { cancelRequestedJobId == request.jobId }
+                    if (userCancelled && scope.isActive) {
+                        outcome = TransferOutcome.Cancelled(request.jobId)
+                    } else {
+                        throw ce
+                    }
+                } catch (e: Exception) {
+                    val message = e.message?.takeIf { it.isNotBlank() }
+                        ?: "Transfer gagal karena kesalahan tidak diketahui"
+                    outcome = TransferOutcome.Failed(
+                        jobId = request.jobId,
+                        message = message
+                    )
+                }
+            }
+
+            val cancelImmediately = synchronized(lock) {
+                activeExecutionJob = executionJob
+                cancelRequestedJobId == request.jobId
+            }
+            if (cancelImmediately) {
+                executionJob.cancel()
+            }
+
+            try {
+                executionJob.join()
+            } finally {
+                val conflictToCancel = synchronized(lock) {
+                    if (activeExecutionJob === executionJob) {
+                        activeExecutionJob = null
+                    }
+                    val pending = pendingConflictDeferred
+                    pendingConflictDeferred = null
+                    _state.update { it.copy(pendingConflict = null) }
+                    pending
+                }
+                conflictToCancel?.cancel()
+            }
+
+            currentCoroutineContext().ensureActive()
+
+            val partials = engine?.leftoverPartials.orEmpty()
+
+            synchronized(lock) {
+                val wasCancelled = cancelRequestedJobId == request.jobId
+                if (wasCancelled) {
+                    cancelRequestedJobId = null
+                }
+                if (activeJobId == request.jobId) {
+                    activeJobId = null
+                    activeRequest = null
+                    if (activeJobDone === doneSignal) {
+                        activeJobDone = null
+                    }
+                }
+                betweenJobs = true
+                val resolved = outcome ?: if (wasCancelled) {
+                    TransferOutcome.Cancelled(request.jobId)
+                } else {
+                    null
+                }
+                when (resolved) {
+                    is TransferOutcome.Cancelled ->
+                        if (partials.isNotEmpty()) resolved.copy(leftoverPartials = partials) else resolved
+                    is TransferOutcome.Failed ->
+                        if (partials.isNotEmpty()) resolved.copy(leftoverPartials = partials) else resolved
+                    else -> resolved
+                }
+            }
+        } finally {
+            doneSignal.complete(Unit)
         }
 
         if (finalOutcome != null) {

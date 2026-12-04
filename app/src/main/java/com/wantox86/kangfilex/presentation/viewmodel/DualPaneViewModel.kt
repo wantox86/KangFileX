@@ -629,7 +629,10 @@ class DualPaneViewModel(
                 val label = withContext(ioDispatcher) { repo.getServer(serverId)?.label }
                     ?: _uiState.value.servers.firstOrNull { it.config.id == serverId }?.config?.label
                     ?: serverId
-                withContext(ioDispatcher) { registry.disconnectServer(serverId) }
+                withContext(ioDispatcher) {
+                    transferQueueManager.cancelJobsUsing(serverId)
+                    registry.disconnectServer(serverId)
+                }
                 rebuildServerState()
                 _events.tryEmit(UiEvent.ShowSnackbar("Terputus dari $label"))
             } catch (ce: CancellationException) {
@@ -675,7 +678,10 @@ class DualPaneViewModel(
         viewModelScope.launch(mainDispatcher) {
             try {
                 if (registry.isServerConnected(config.id)) {
-                    withContext(ioDispatcher) { registry.disconnectServer(config.id) }
+                    withContext(ioDispatcher) {
+                        transferQueueManager.cancelJobsUsing(config.id)
+                        registry.disconnectServer(config.id)
+                    }
                 }
                 withContext(ioDispatcher) { repo.save(config, password) }
                 rebuildServerState()
@@ -702,7 +708,10 @@ class DualPaneViewModel(
                 val label = withContext(ioDispatcher) { repo.getServer(serverId)?.label }
                     ?: _uiState.value.servers.firstOrNull { it.config.id == serverId }?.config?.label
                 if (registry.isServerConnected(serverId)) {
-                    withContext(ioDispatcher) { registry.disconnectServer(serverId) }
+                    withContext(ioDispatcher) {
+                        transferQueueManager.cancelJobsUsing(serverId)
+                        registry.disconnectServer(serverId)
+                    }
                 }
                 withContext(ioDispatcher) { repo.delete(serverId) }
                 rebuildServerState()
@@ -842,10 +851,32 @@ class DualPaneViewModel(
                     base
                 }
             }
-            is TransferOutcome.Failed -> outcome.message
-            is TransferOutcome.Cancelled -> "Transfer dibatalkan"
+            is TransferOutcome.Failed -> {
+                if (outcome.leftoverPartials.isNotEmpty()) {
+                    "${outcome.message}. ${formatLeftoverPartialsSummary(outcome.leftoverPartials)}"
+                } else {
+                    outcome.message
+                }
+            }
+            is TransferOutcome.Cancelled -> {
+                if (outcome.leftoverPartials.isNotEmpty()) {
+                    "Transfer dibatalkan. ${formatLeftoverPartialsSummary(outcome.leftoverPartials)}"
+                } else {
+                    "Transfer dibatalkan"
+                }
+            }
         }
         _events.tryEmit(UiEvent.ShowSnackbar(message))
+    }
+
+    private fun formatLeftoverPartialsSummary(partials: List<String>): String {
+        val shown = partials.take(3).joinToString(", ")
+        val remaining = partials.size - 3
+        return if (remaining > 0) {
+            "File parsial tertinggal di tujuan: $shown dan $remaining lainnya"
+        } else {
+            "File parsial tertinggal di tujuan: $shown"
+        }
     }
 
     private suspend fun refreshBothPanesInternal() {
