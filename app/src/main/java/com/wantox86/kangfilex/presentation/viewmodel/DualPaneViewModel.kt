@@ -28,7 +28,9 @@ import com.wantox86.kangfilex.presentation.model.FileOpDialogState
 import com.wantox86.kangfilex.presentation.model.MainUiState
 import com.wantox86.kangfilex.presentation.model.PaneId
 import com.wantox86.kangfilex.presentation.model.PaneUiState
+import com.wantox86.kangfilex.presentation.model.PendingServerAction
 import com.wantox86.kangfilex.presentation.model.RootNetworkSection
+import com.wantox86.kangfilex.presentation.model.ServerActionKind
 import com.wantox86.kangfilex.presentation.model.ServerConnectionStatus
 import com.wantox86.kangfilex.presentation.model.ServerFormState
 import com.wantox86.kangfilex.presentation.model.ServerUiItem
@@ -543,6 +545,50 @@ class DualPaneViewModel(
         _uiState.update { it.copy(serverForm = null) }
     }
 
+    fun onServerDeleteRequested(serverId: String) {
+        _uiState.update { state ->
+            if (state.servers.none { it.config.id == serverId }) {
+                state
+            } else {
+                state.copy(pendingServerAction = PendingServerAction(serverId, ServerActionKind.DELETE))
+            }
+        }
+    }
+
+    fun onServerDisconnectRequested(serverId: String) {
+        if (isServerInUseByTransfer(serverId)) {
+            _uiState.update {
+                it.copy(pendingServerAction = PendingServerAction(serverId, ServerActionKind.DISCONNECT))
+            }
+        } else {
+            onServerDisconnect(serverId)
+        }
+    }
+
+    fun onServerEditRequested(serverId: String) {
+        if (isServerInUseByTransfer(serverId)) {
+            _uiState.update {
+                it.copy(pendingServerAction = PendingServerAction(serverId, ServerActionKind.EDIT))
+            }
+        } else {
+            onEditServerClick(serverId)
+        }
+    }
+
+    fun onServerActionConfirm() {
+        val pending = _uiState.value.pendingServerAction ?: return
+        _uiState.update { it.copy(pendingServerAction = null) }
+        when (pending.kind) {
+            ServerActionKind.DELETE -> deleteServer(pending.serverId)
+            ServerActionKind.DISCONNECT -> onServerDisconnect(pending.serverId)
+            ServerActionKind.EDIT -> onEditServerClick(pending.serverId)
+        }
+    }
+
+    fun onServerActionDismiss() {
+        _uiState.update { it.copy(pendingServerAction = null) }
+    }
+
     suspend fun testServerConnection(config: ServerConfig, password: String?): ServerTestResult {
         val factory = providerFactory
             ?: return ServerTestResult.Failure(
@@ -689,7 +735,12 @@ class DualPaneViewModel(
             val connectedRoots = items
                 .filter { registry.isServerConnected(it.config.id) }
                 .map { ServerRootInfo(it.config) }
-            _uiState.update { it.copy(servers = items) }
+            _uiState.update { state ->
+                val pending = state.pendingServerAction?.takeIf { action ->
+                    items.any { it.config.id == action.serverId }
+                }
+                state.copy(servers = items, pendingServerAction = pending)
+            }
             leftTree.setServerRoots(connectedRoots)
             rightTree.setServerRoots(connectedRoots)
             syncBothPanes()
@@ -776,7 +827,12 @@ class DualPaneViewModel(
         val connectedRoots = configs
             .filter { registry.isServerConnected(it.id) }
             .map(::ServerRootInfo)
-        _uiState.update { it.copy(servers = items) }
+        _uiState.update { state ->
+            val pending = state.pendingServerAction?.takeIf { action ->
+                items.any { it.config.id == action.serverId }
+            }
+            state.copy(servers = items, pendingServerAction = pending)
+        }
         leftTree.setServerRoots(connectedRoots)
         rightTree.setServerRoots(connectedRoots)
         syncBothPanes()

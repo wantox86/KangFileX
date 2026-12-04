@@ -54,7 +54,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.wantox86.kangfilex.domain.model.displayUri
 import com.wantox86.kangfilex.presentation.model.PaneId
+import com.wantox86.kangfilex.presentation.model.PendingServerAction
 import com.wantox86.kangfilex.presentation.model.RootNetworkSection
+import com.wantox86.kangfilex.presentation.model.ServerActionKind
 import com.wantox86.kangfilex.presentation.model.ServerConnectionStatus
 import com.wantox86.kangfilex.presentation.model.ServerUiItem
 import com.wantox86.kangfilex.presentation.ui.theme.KangColors
@@ -72,16 +74,12 @@ data class ServerPaneActions(
     val onConnect: (String) -> Unit,
     val onDisconnect: (String) -> Unit,
     val onEdit: (String) -> Unit,
-    val onDelete: (String) -> Unit,
-    val isServerInUse: (String) -> Boolean = { false }
+    val onDeleteRequest: (String) -> Unit
 )
 
 class ServerSectionsState(
     private val expandedMap: Map<RootNetworkSection, Boolean>,
-    private val onToggleSection: (RootNetworkSection) -> Unit,
-    val pendingDelete: ServerUiItem?,
-    val onRequestDelete: (ServerUiItem) -> Unit,
-    val onDismissDelete: () -> Unit
+    private val onToggleSection: (RootNetworkSection) -> Unit
 ) {
     fun isExpanded(section: RootNetworkSection): Boolean = expandedMap[section] == true
     fun toggle(section: RootNetworkSection) = onToggleSection(section)
@@ -125,13 +123,6 @@ fun rememberServerSectionsState(
         }
     }
 
-    var pendingDeleteId by rememberSaveable(paneId, "pending_delete") {
-        mutableStateOf<String?>(null)
-    }
-    val pendingDelete = remember(pendingDeleteId, servers) {
-        pendingDeleteId?.let { id -> servers.firstOrNull { it.config.id == id } }
-    }
-
     return ServerSectionsState(
         expandedMap = mapOf(
             RootNetworkSection.SMB to smbExpanded,
@@ -149,10 +140,7 @@ fun rememberServerSectionsState(
                 }
                 RootNetworkSection.SFTP -> Unit
             }
-        },
-        pendingDelete = pendingDelete,
-        onRequestDelete = { pendingDeleteId = it.config.id },
-        onDismissDelete = { pendingDeleteId = null }
+        }
     )
 }
 
@@ -196,8 +184,7 @@ fun LazyListScope.serverSections(
                     onConnect = { actions.onConnect(serverItem.config.id) },
                     onDisconnect = { actions.onDisconnect(serverItem.config.id) },
                     onEdit = { actions.onEdit(serverItem.config.id) },
-                    onDeleteRequest = { state.onRequestDelete(serverItem) },
-                    isInUse = { actions.isServerInUse(serverItem.config.id) }
+                    onDeleteRequest = { actions.onDeleteRequest(serverItem.config.id) }
                 )
             }
 
@@ -334,6 +321,40 @@ fun ServerInUseConfirmDialog(
 }
 
 @Composable
+fun ServerActionDialogHost(
+    pending: PendingServerAction?,
+    servers: List<ServerUiItem>,
+    serversInUse: Set<String>,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    if (pending == null) return
+    val server = servers.firstOrNull { it.config.id == pending.serverId } ?: return
+    when (pending.kind) {
+        ServerActionKind.DELETE -> ServerDeleteConfirmDialog(
+            server = server,
+            onConfirm = onConfirm,
+            onDismiss = onDismiss,
+            inUse = pending.serverId in serversInUse
+        )
+        ServerActionKind.DISCONNECT -> ServerInUseConfirmDialog(
+            title = "Putuskan Server",
+            message = SERVER_DISCONNECT_IN_USE_MESSAGE,
+            confirmLabel = "Putuskan",
+            onConfirm = onConfirm,
+            onDismiss = onDismiss
+        )
+        ServerActionKind.EDIT -> ServerInUseConfirmDialog(
+            title = "Edit Server",
+            message = SERVER_EDIT_IN_USE_MESSAGE,
+            confirmLabel = "Edit",
+            onConfirm = onConfirm,
+            onDismiss = onDismiss
+        )
+    }
+}
+
+@Composable
 private fun ActiveNetworkSectionHeader(
     section: RootNetworkSection,
     serverCount: Int,
@@ -409,11 +430,6 @@ private fun ActiveNetworkSectionHeader(
     }
 }
 
-private enum class PendingInUseAction {
-    DISCONNECT,
-    EDIT
-}
-
 @Composable
 private fun ServerRowItem(
     item: ServerUiItem,
@@ -421,11 +437,9 @@ private fun ServerRowItem(
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
     onEdit: () -> Unit,
-    onDeleteRequest: () -> Unit,
-    isInUse: () -> Boolean
+    onDeleteRequest: () -> Unit
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
-    var pendingInUseActionName by rememberSaveable(item.config.id) { mutableStateOf<String?>(null) }
 
     val (statusLabel, statusTextColor, statusBgColor) = when (item.status) {
         ServerConnectionStatus.CONNECTED -> Triple(
@@ -518,11 +532,7 @@ private fun ServerRowItem(
                     onClick = {
                         menuExpanded = false
                         if (isConnected) {
-                            if (isInUse()) {
-                                pendingInUseActionName = PendingInUseAction.DISCONNECT.name
-                            } else {
-                                onDisconnect()
-                            }
+                            onDisconnect()
                         } else {
                             onConnect()
                         }
@@ -537,11 +547,7 @@ private fun ServerRowItem(
                     },
                     onClick = {
                         menuExpanded = false
-                        if (isInUse()) {
-                            pendingInUseActionName = PendingInUseAction.EDIT.name
-                        } else {
-                            onEdit()
-                        }
+                        onEdit()
                     }
                 )
                 DropdownMenuItem(
@@ -557,34 +563,6 @@ private fun ServerRowItem(
                     }
                 )
             }
-        }
-    }
-
-    val activePendingAction = pendingInUseActionName?.let { saved ->
-        PendingInUseAction.entries.firstOrNull { it.name == saved }
-    }
-    if (activePendingAction != null) {
-        when (activePendingAction) {
-            PendingInUseAction.DISCONNECT -> ServerInUseConfirmDialog(
-                title = "Putuskan Server",
-                message = SERVER_DISCONNECT_IN_USE_MESSAGE,
-                confirmLabel = "Putuskan",
-                onConfirm = {
-                    pendingInUseActionName = null
-                    onDisconnect()
-                },
-                onDismiss = { pendingInUseActionName = null }
-            )
-            PendingInUseAction.EDIT -> ServerInUseConfirmDialog(
-                title = "Edit Server",
-                message = SERVER_EDIT_IN_USE_MESSAGE,
-                confirmLabel = "Edit",
-                onConfirm = {
-                    pendingInUseActionName = null
-                    onEdit()
-                },
-                onDismiss = { pendingInUseActionName = null }
-            )
         }
     }
 }

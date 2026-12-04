@@ -138,17 +138,4 @@ fun FilePane(
             }
         }
     }
-
-    serverSectionsState.pendingDelete?.let { target ->
-        val inUse = serverActions.isServerInUse(target.config.id)
-        ServerDeleteConfirmDialog(
-            server = target,
-            inUse = inUse,
-            onConfirm = {
-                serverSectionsState.onDismissDelete()
-                serverActions.onDelete(target.config.id)
-            },
-            onDismiss = serverSectionsState.onDismissDelete
-        )
-    }
 }

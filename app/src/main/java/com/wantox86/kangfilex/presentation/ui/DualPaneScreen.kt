@@ -40,6 +40,7 @@ import com.wantox86.kangfilex.presentation.ui.components.CenterActionBar
 import com.wantox86.kangfilex.presentation.ui.components.FileOpDialogHost
 import com.wantox86.kangfilex.presentation.ui.components.FilePane
 import com.wantox86.kangfilex.presentation.ui.components.KangTopBar
+import com.wantox86.kangfilex.presentation.ui.components.ServerActionDialogHost
 import com.wantox86.kangfilex.presentation.ui.components.ServerFormDialog
 import com.wantox86.kangfilex.presentation.ui.components.ServerPaneActions
 import com.wantox86.kangfilex.presentation.ui.components.TransferDialogsHost
@@ -60,15 +61,14 @@ fun DualPaneScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     val leftListState = rememberLazyListState()
     val rightListState = rememberLazyListState()
-    val serverActions = remember(viewModel, serversInUse) {
+    val serverActions = remember(viewModel) {
         ServerPaneActions(
             onAddServer = viewModel::onAddServerClick,
             onServerClick = viewModel::onServerClick,
             onConnect = viewModel::onServerConnect,
-            onDisconnect = viewModel::onServerDisconnect,
-            onEdit = viewModel::onEditServerClick,
-            onDelete = viewModel::deleteServer,
-            isServerInUse = { id -> id in serversInUse }
+            onDisconnect = viewModel::onServerDisconnectRequested,
+            onEdit = viewModel::onServerEditRequested,
+            onDeleteRequest = viewModel::onServerDeleteRequested
         )
     }
 
@@ -183,6 +183,14 @@ fun DualPaneScreen(
             onTest = { config, password -> viewModel.testServerConnection(config, password) }
         )
     }
+
+    ServerActionDialogHost(
+        pending = uiState.pendingServerAction,
+        servers = uiState.servers,
+        serversInUse = serversInUse,
+        onConfirm = viewModel::onServerActionConfirm,
+        onDismiss = viewModel::onServerActionDismiss
+    )
 }
 
 @Composable
