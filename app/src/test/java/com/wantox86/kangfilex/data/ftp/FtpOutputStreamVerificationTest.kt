@@ -6,6 +6,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -178,6 +179,39 @@ class FtpOutputStreamVerificationTest {
         assertEquals("Upload FTP gagal diselesaikan server", thrown?.message)
         assertTrue("size tidak boleh dipanggil bila completePendingCommand false", connection.sizeRequestedPaths.isEmpty())
         assertTrue("deleteFile tidak boleh dipanggil bila completePendingCommand false", connection.deletedPaths.isEmpty())
+        assertEquals(1, connection.closeCount)
+    }
+
+    @Test
+    fun closeThrowsFileMissingAndAttemptsDeleteWhenSizeThrowsFileNotFound() {
+        val events = mutableListOf<String>()
+        val connection = VerifyingFtpConnection(
+            events = events,
+            completeResult = true,
+            sizeProvider = { path -> throw FileNotFoundException("File tidak ditemukan di server: $path") }
+        )
+        val stream = FtpOutputStream(
+            delegate = recordingOutputStream(ByteArrayOutputStream(), events),
+            connection = connection,
+            ownsConnection = true,
+            path = "/upload/hilang.bin"
+        )
+
+        stream.write("data-hilang".toByteArray())
+
+        var thrown: IOException? = null
+        try {
+            stream.close()
+        } catch (e: IOException) {
+            thrown = e
+        }
+
+        assertNotNull("close() harus melempar IOException saat file tidak ditemukan di server", thrown)
+        assertTrue(
+            "Pesan error harus memuat 'file tidak ditemukan di server setelah diunggah', tetapi mendapat: ${thrown?.message}",
+            thrown?.message?.contains("file tidak ditemukan di server setelah diunggah") == true
+        )
+        assertEquals(listOf("/upload/hilang.bin"), connection.deletedPaths)
         assertEquals(1, connection.closeCount)
     }
 

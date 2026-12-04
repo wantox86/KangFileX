@@ -1,5 +1,6 @@
 package com.wantox86.kangfilex.data.ftp
 
+import android.util.Log
 import com.wantox86.kangfilex.domain.model.ProtocolType
 import com.wantox86.kangfilex.domain.model.ServerConfig
 import com.wantox86.kangfilex.domain.vfs.ConnectionErrorKind
@@ -407,25 +408,60 @@ class CommonsNetFtpConnection(
     }
 
     override fun size(path: String): Long? {
-        val replyCode = client.sendCommand("SIZE", path)
-        return when (replyCode) {
-            FTPReply.FILE_STATUS -> {
-                val reply = client.replyString?.trim() ?: return null
-                if (!reply.startsWith("213 ")) return null
-                reply.removePrefix("213 ").trim().toLongOrNull()?.takeIf { it >= 0L }
-            }
-            500, 501, 502, 504 -> {
-                if (!supportsMlst()) return null
-                val file = try {
-                    client.mlistFile(path)
-                } catch (e: IOException) {
-                    if (isConnectionException(e)) throw e
-                    null
-                }
-                file?.size?.takeIf { it >= 0L }
-            }
-            else -> null
+        val code = client.sendCommand("SIZE", path)
+        if (code == FTPReply.FILE_STATUS) {
+            parseSizeReply(client.replyString)?.let { return it }
         }
+
+        trySizeViaMlst(path)?.let { return it }
+
+        return verifySizeViaParentListing(path)
+    }
+
+    private fun parseSizeReply(replyString: String?): Long? {
+        val reply = replyString?.trim() ?: return null
+        if (!reply.startsWith("213 ")) return null
+        return reply.removePrefix("213 ").trim().toLongOrNull()?.takeIf { it >= 0L }
+    }
+
+    private fun trySizeViaMlst(path: String): Long? {
+        if (!supportsMlst()) return null
+        val file = try {
+            client.mlistFile(path)
+        } catch (e: IOException) {
+            if (isConnectionException(e)) throw e
+            return null
+        }
+        val replyCode = client.replyCode
+        if (file != null && FTPReply.isPositiveCompletion(replyCode)) {
+            return file.size.takeIf { it >= 0L }
+        }
+        if (replyCode == FTPReply.FILE_UNAVAILABLE) {
+            throw FileNotFoundException("File tidak ditemukan di server: $path")
+        }
+        return null
+    }
+
+    private fun verifySizeViaParentListing(path: String): Long? {
+        val trimmed = path.trimEnd('/')
+        if (trimmed.isEmpty()) return null
+        val lastSlash = trimmed.lastIndexOf('/')
+        val parent = if (lastSlash <= 0) "/" else trimmed.substring(0, lastSlash)
+        val name = trimmed.substring(lastSlash + 1)
+
+        val entries = try {
+            list(parent)
+        } catch (e: IOException) {
+            if (isConnectionException(e)) throw e
+            runCatching {
+                Log.w(TAG, "Gagal memuat daftar folder induk saat verifikasi ukuran file")
+            }
+            return null
+        }
+
+        val match = entries.firstOrNull { it.name == name }
+            ?: throw FileNotFoundException("File tidak ditemukan di server: $path")
+        return if (!match.isDirectory && match.size > 0L) match.size else null
     }
 
     override fun prepareDataClose() {
@@ -564,6 +600,7 @@ class CommonsNetFtpConnection(
     }
 
     private companion object {
+        const val TAG = "CommonsNetFtp"
         const val DATA_DRAIN_READ_TIMEOUT_MS = 150
         const val DATA_DRAIN_MAX_DURATION_NANOS = 800_000_000L
         const val DATA_DRAIN_MAX_ITERATIONS = 16
