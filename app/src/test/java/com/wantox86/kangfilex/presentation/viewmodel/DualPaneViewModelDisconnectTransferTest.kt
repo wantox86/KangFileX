@@ -20,6 +20,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -183,6 +184,7 @@ class DualPaneViewModelDisconnectTransferTest {
         } finally {
             allowResume.countDown()
             outcomeJob.cancel()
+            viewModel.viewModelScope.cancel()
             queueScope.cancel()
         }
     }

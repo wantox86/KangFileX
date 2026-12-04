@@ -48,6 +48,8 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.util.UUID
 
@@ -80,6 +82,9 @@ class DualPaneViewModel(
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
 
     private val connectingIds = MutableStateFlow<Set<String>>(emptySet())
+
+    // Serialisasi rebuildServerState: tanpa ini dua rebuild bisa interleave dan snapshot lama menimpa yang baru.
+    private val rebuildMutex = Mutex()
 
     private var initializedAfterGrant = false
 
@@ -738,6 +743,10 @@ class DualPaneViewModel(
     private suspend fun rebuildServerState() {
         val repo = serverRepository ?: return
         val registry = providerRegistry ?: return
+        rebuildMutex.withLock { rebuildServerStateLocked(repo, registry) }
+    }
+
+    private suspend fun rebuildServerStateLocked(repo: ServerRepository, registry: VfsProviderRegistry) {
         val configs = withContext(ioDispatcher) { repo.getServers() }
         val connecting = connectingIds.value
         val items = configs.map { config ->

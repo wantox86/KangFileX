@@ -21,6 +21,7 @@ import com.wantox86.kangfilex.presentation.ui.components.SERVER_IN_USE_WARNING
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -128,6 +129,7 @@ class DualPaneViewModelServerInUseTest {
             assertFalse(harness.viewModel.isServerInUseByTransfer(otherConfig.id))
         } finally {
             allowResume.countDown()
+            harness.viewModel.viewModelScope.cancel()
             queueScope.cancel()
         }
     }
@@ -189,6 +191,7 @@ class DualPaneViewModelServerInUseTest {
             assertFalse(harness.viewModel.isServerInUseByTransfer(srcConfig.id))
         } finally {
             allowResume.countDown()
+            harness.viewModel.viewModelScope.cancel()
             queueScope.cancel()
         }
     }
@@ -276,6 +279,7 @@ class DualPaneViewModelServerInUseTest {
             assertFalse(harness.viewModel.isServerInUseByTransfer(idleConfig.id))
         } finally {
             allowResume.countDown()
+            harness.viewModel.viewModelScope.cancel()
             queueScope.cancel()
         }
     }
