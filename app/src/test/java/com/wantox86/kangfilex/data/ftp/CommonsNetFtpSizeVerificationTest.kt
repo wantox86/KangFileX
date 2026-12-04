@@ -1,5 +1,6 @@
 package com.wantox86.kangfilex.data.ftp
 
+import com.wantox86.kangfilex.domain.vfs.UploadUnverifiedException
 import org.apache.commons.net.ftp.FTPClient
 import org.apache.commons.net.ftp.FTPCmd
 import org.apache.commons.net.ftp.FTPFile
@@ -291,9 +292,13 @@ class CommonsNetFtpSizeVerificationTest {
             thrown = e
         }
 
-        assertNotNull("Harus melempar IOException saat file tidak ada di listing induk", thrown)
+        assertNotNull("Harus melempar UploadUnverifiedException saat file tidak ada di listing induk", thrown)
+        assertTrue(
+            "Exception harus bertipe UploadUnverifiedException, tetapi mendapat: ${thrown?.javaClass?.name}",
+            thrown is UploadUnverifiedException
+        )
         assertEquals(
-            "Upload tidak dapat diverifikasi: file tidak ditemukan di server setelah diunggah",
+            "Upload tidak dapat diverifikasi: file tidak ditemukan di server setelah diunggah. Periksa server secara manual.",
             thrown?.message
         )
         assertTrue("deleteFile tidak boleh dipanggil saat file tidak ditemukan di listing", deletedPaths.isEmpty())
@@ -624,5 +629,79 @@ class CommonsNetFtpSizeVerificationTest {
         uploadAndClose(conn, payloadSize = 0, path = "/dir/empty.bin")
 
         assertTrue("deleteFile tidak boleh dipanggil saat upload sah 0 byte cocok dengan listing 0 byte", deletedPaths.isEmpty())
+    }
+
+    @Test
+    fun nonAsciiMissingFromNonEmptyListingWithMojibakeReturnsNullAndSucceeds() {
+        val deletedPaths = mutableListOf<String>()
+        val client = fakeClient(
+            mlstSupported = false,
+            deletedPaths = deletedPaths,
+            onSize = { 550 to "550 SIZE not allowed\r\n" },
+            onListFiles = {
+                Triple(
+                    arrayOf(ftpFile("laporan-\u00C3\u00A9.txt", size = 10L)),
+                    226,
+                    "226 Directory send OK.\r\n"
+                )
+            }
+        )
+        val conn = CommonsNetFtpConnection(client)
+
+        assertNull(
+            "Nama non-ASCII yang tidak cocok di listing (beda charset/mojibake) harus mengembalikan null",
+            conn.size("/dir/laporan-\u00E9.txt")
+        )
+        uploadAndClose(conn, payloadSize = 10, path = "/dir/laporan-\u00E9.txt")
+
+        assertTrue("deleteFile tidak boleh dipanggil untuk nama non-ASCII beda charset", deletedPaths.isEmpty())
+    }
+
+    @Test
+    fun asciiMissingFromNonEmptyListingStillThrowsFileNotFound() {
+        val client = fakeClient(
+            mlstSupported = false,
+            onSize = { 550 to "550 SIZE not allowed\r\n" },
+            onListFiles = {
+                Triple(
+                    arrayOf(ftpFile("other.txt", size = 10L)),
+                    226,
+                    "226 Directory send OK.\r\n"
+                )
+            }
+        )
+        val conn = CommonsNetFtpConnection(client)
+
+        var thrown: FileNotFoundException? = null
+        try {
+            conn.size("/dir/laporan-ascii.txt")
+        } catch (e: FileNotFoundException) {
+            thrown = e
+        }
+
+        assertNotNull("Nama ASCII yang tidak ada di listing non-kosong harus tetap melempar FileNotFoundException", thrown)
+    }
+
+    @Test
+    fun nonAsciiMatchingViaNfcNfdStillReturnsSize() {
+        val deletedPaths = mutableListOf<String>()
+        val client = fakeClient(
+            mlstSupported = false,
+            deletedPaths = deletedPaths,
+            onSize = { 550 to "550 SIZE not allowed\r\n" },
+            onListFiles = {
+                Triple(
+                    arrayOf(ftpFile("laporan-e\u0301.txt", size = 10L)),
+                    226,
+                    "226 Directory send OK.\r\n"
+                )
+            }
+        )
+        val conn = CommonsNetFtpConnection(client)
+
+        assertEquals(10L, conn.size("/dir/laporan-\u00E9.txt"))
+        uploadAndClose(conn, payloadSize = 10, path = "/dir/laporan-\u00E9.txt")
+
+        assertTrue("deleteFile tidak boleh dipanggil saat nama non-ASCII cocok via NFC/NFD", deletedPaths.isEmpty())
     }
 }

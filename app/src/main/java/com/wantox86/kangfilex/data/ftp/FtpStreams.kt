@@ -1,6 +1,7 @@
 package com.wantox86.kangfilex.data.ftp
 
 import android.util.Log
+import com.wantox86.kangfilex.domain.vfs.UploadUnverifiedException
 import java.io.FileNotFoundException
 import java.io.FilterInputStream
 import java.io.FilterOutputStream
@@ -79,12 +80,21 @@ class FtpInputStream(
  *
  * Setelah transfer selesai dan [path] tersedia, [close] menjalankan verifikasi upload bertingkat
  * melalui [FtpConnection.size] (SIZE -> MLST -> listing folder induk):
- * - Bila ukuran remote diketahui dan berbeda dari jumlah byte yang ditulis, [close] mencoba
- *   menghapus file secara best-effort lalu melempar [IOException].
- * - Bila file tidak ditemukan di server ([FileNotFoundException]), [close] melempar [IOException]
- *   tanpa menghapus file di server (menghindari penghapusan destruktif akibat false-negative).
+ * - Bila ukuran remote diketahui dan berbeda dari jumlah byte yang ditulis (mismatch terbukti),
+ *   [close] mencoba menghapus file secara best-effort (`DELE` via [FtpConnection.deleteFile]) lalu
+ *   melempar [IOException] biasa; pemanggil (`TransferEngine.processFile`) juga tetap menjalankan
+ *   cleanup file parsial.
+ * - Bila file tidak ditemukan di server ([FileNotFoundException]), [close] melempar
+ *   [UploadUnverifiedException] tanpa menghapus file di server (`DELE` tidak dipanggil oleh stream
+ *   maupun `TransferEngine.processFile`), guna menghindari penghapusan destruktif pada false-negative.
  * - Bila verifikasi tidak bisa dibuktikan ([FtpConnection.size] mengembalikan `null` atau gagal
  *   karena galat non-[FileNotFoundException]), verifikasi dilewati.
+ *
+ * Catatan batasan yang diterima:
+ * - Mismatch ukuran dihitung dari ukuran remote yang bisa basi (mis. cache listing atau frontend
+ *   asinkron pada server), sehingga `DELE` dapat salah sasaran pada kasus langka.
+ * - Verifikasi lewat listing penuh folder induk (ketika SIZE dan MLST tidak berguna) menambah
+ *   biaya jaringan dan parsing per upload.
  *
  * Catatan: pemanggilan [close] pada upload yang dibatalkan atau gagal di tengah jalan dapat menutup
  * transfer parsial seolah selesai normal sehingga server memotong file pada ukuran parsial.
@@ -159,8 +169,8 @@ class FtpOutputStream(
                 }
                 when {
                     missing -> {
-                        firstError = IOException(
-                            "Upload tidak dapat diverifikasi: file tidak ditemukan di server setelah diunggah"
+                        firstError = UploadUnverifiedException(
+                            "Upload tidak dapat diverifikasi: file tidak ditemukan di server setelah diunggah. Periksa server secara manual."
                         )
                     }
                     remote != null && remote != bytesWritten -> {

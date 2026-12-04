@@ -1,6 +1,8 @@
 package com.wantox86.kangfilex.data.ftp
 
+import com.wantox86.kangfilex.domain.vfs.UploadUnverifiedException
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -67,6 +69,10 @@ class FtpOutputStreamVerificationTest {
         }
 
         assertNotNull("close() harus melempar IOException saat ukuran di server lebih kecil", thrown)
+        assertFalse(
+            "Mismatch ukuran harus melempar IOException biasa, bukan UploadUnverifiedException",
+            thrown is UploadUnverifiedException
+        )
         assertTrue(
             "Pesan error harus memuat jumlah byte server dan lokal, tetapi mendapat: ${thrown?.message}",
             thrown?.message?.contains("Upload tidak lengkap: server menerima 16384 dari 200000 byte") == true
@@ -206,9 +212,13 @@ class FtpOutputStreamVerificationTest {
             thrown = e
         }
 
-        assertNotNull("close() harus melempar IOException saat file tidak ditemukan di server", thrown)
+        assertNotNull("close() harus melempar UploadUnverifiedException saat file tidak ditemukan di server", thrown)
+        assertTrue(
+            "Exception harus bertipe UploadUnverifiedException, tetapi mendapat: ${thrown?.javaClass?.name}",
+            thrown is UploadUnverifiedException
+        )
         assertEquals(
-            "Upload tidak dapat diverifikasi: file tidak ditemukan di server setelah diunggah",
+            "Upload tidak dapat diverifikasi: file tidak ditemukan di server setelah diunggah. Periksa server secara manual.",
             thrown?.message
         )
         assertTrue("deleteFile tidak boleh dipanggil saat file tidak ditemukan di server", connection.deletedPaths.isEmpty())
@@ -240,6 +250,10 @@ class FtpOutputStreamVerificationTest {
         }
 
         assertNotNull("close() harus melempar IOException saat remote 0 byte tetapi ditulis > 0 byte", thrown)
+        assertFalse(
+            "Mismatch ukuran harus melempar IOException biasa, bukan UploadUnverifiedException",
+            thrown is UploadUnverifiedException
+        )
         assertEquals(
             "Upload tidak lengkap: server menerima 0 dari 10 byte",
             thrown?.message

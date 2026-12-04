@@ -428,6 +428,15 @@ class CommonsNetFtpConnection(
         return client.completePendingCommand()
     }
 
+    /**
+     * Memverifikasi ukuran file di server secara bertingkat: `SIZE` -> `MLST` -> listing folder induk.
+     *
+     * Pada fallback listing induk, mengembalikan `null` ("tak terbukti") bila listing kosong,
+     * nama file adalah dotfile, atau nama memuat karakter non-ASCII yang tidak cocok di listing
+     * (server dapat mengembalikan nama dengan charset/encoding berbeda seperti UTF-8 vs Latin-1
+     * atau listing terbatas). Hanya nama ASCII non-dot yang absen pada listing non-kosong yang
+     * melempar [FileNotFoundException].
+     */
     override fun size(path: String): Long? {
         val code = client.sendCommand("SIZE", path)
         if (code == FTPReply.FILE_STATUS) {
@@ -480,7 +489,7 @@ class CommonsNetFtpConnection(
 
         val match = findMatchingEntry(entries, name)
         if (match == null) {
-            if (entries.isEmpty() || name.startsWith('.')) {
+            if (entries.isEmpty() || name.startsWith('.') || name.any { it.code > 0x7F }) {
                 return null
             }
             throw FileNotFoundException("File tidak ditemukan di server: $path")

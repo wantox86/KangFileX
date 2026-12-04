@@ -46,10 +46,12 @@ interface FtpConnection : Closeable {
      *   sebagai bukti server melaporkan ukuran).
      * - Mengembalikan `null` bila ukuran/keberadaan file tidak bisa dibuktikan secara meyakinkan
      *   (mis. MLST 550 yang ambigu, listing gagal/kosong, dotfile yang tidak muncul di listing,
-     *   atau ukuran 0 tanpa bukti pelaporan ukuran) sehingga verifikasi dilewati.
+     *   nama file non-ASCII yang tidak cocok di listing karena potensi perbedaan charset/encoding
+     *   seperti UTF-8 vs Latin-1 atau listing terbatas, atau ukuran 0 tanpa bukti pelaporan ukuran)
+     *   sehingga verifikasi dilewati.
      * - Melempar [java.io.FileNotFoundException] hanya bila listing induk berhasil, non-kosong,
-     *   nama file bukan dotfile, dan tidak ada entri yang cocok (persis, case-insensitive, maupun
-     *   normalisasi Unicode NFC/NFD).
+     *   nama file ASCII dan bukan dotfile, serta tidak ada entri yang cocok (persis, case-insensitive,
+     *   maupun normalisasi Unicode NFC/NFD).
      */
     fun size(path: String): Long? = null
 

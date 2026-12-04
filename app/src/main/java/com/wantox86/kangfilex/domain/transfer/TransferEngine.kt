@@ -1,6 +1,7 @@
 package com.wantox86.kangfilex.domain.transfer
 
 import com.wantox86.kangfilex.domain.model.VfsFile
+import com.wantox86.kangfilex.domain.vfs.UploadUnverifiedException
 import com.wantox86.kangfilex.domain.vfs.VfsProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -196,6 +197,21 @@ class TransferEngine(
         return false
     }
 
+    private fun findUploadUnverified(error: Throwable): UploadUnverifiedException? {
+        var current: Throwable? = error
+        var depth = 0
+        while (current != null && depth < 16) {
+            if (current is UploadUnverifiedException) {
+                return current
+            }
+            val next = current.cause
+            if (next === current) break
+            current = next
+            depth++
+        }
+        return null
+    }
+
     private fun isFileNotFound(error: Throwable): Boolean {
         var current: Throwable? = error
         var depth = 0
@@ -382,10 +398,15 @@ class TransferEngine(
         /**
          * Menyalin satu file secara streaming dari sumber ke tujuan.
          *
+         * Jika terjadi [UploadUnverifiedException] (termasuk pada rantai `cause`), berkas tujuan
+         * TIDAK dihapus oleh cleanup karena belum terbukti parsial; penghitung byte tetap di-rollback,
+         * error dicatat, dan pada operasi [TransferOperation.MOVE] sumber tidak dihapus.
+         *
          * Batasan yang diketahui (known limitation): pada mode [ConflictAction.OVERWRITE],
          * file tujuan lama sudah ter-truncate saat stream output dibuka. Akibatnya, jika
-         * transfer dibatalkan atau gagal di tengah jalan, file tujuan (termasuk isi lamanya)
-         * akan dihapus bersama sisa parsial sesuai spesifikasi penghapusan file parsial.
+         * transfer dibatalkan atau gagal di tengah jalan (selain [UploadUnverifiedException]),
+         * file tujuan (termasuk isi lamanya) akan dihapus bersama sisa parsial sesuai spesifikasi
+         * penghapusan file parsial.
          */
         private suspend fun processFile(
             source: VfsFile,
@@ -423,15 +444,17 @@ class TransferEngine(
                 }
                 throw ce
             } catch (e: Exception) {
+                val unverified = findUploadUnverified(e)
                 var partialLeftBehind = false
-                if (outputOpened) {
+                if (outputOpened && unverified == null) {
                     partialLeftBehind = withContext(NonCancellable) {
                         !cleanupPartial(destFilePath, displayName)
                     }
                 }
                 transferredBytes -= copiedBytesForFile
                 progressBytes -= copiedBytesForFile
-                errors.add("Gagal menyalin '${source.name}': ${e.message ?: "kesalahan I/O"}")
+                val errorMessage = unverified?.message ?: e.message ?: "kesalahan I/O"
+                errors.add("Gagal menyalin '${source.name}': $errorMessage")
                 if (partialLeftBehind) {
                     errors.add("File parsial tertinggal di tujuan: $displayName")
                 }
