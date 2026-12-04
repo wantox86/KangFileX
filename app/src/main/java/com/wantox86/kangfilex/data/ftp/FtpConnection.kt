@@ -37,12 +37,19 @@ interface FtpConnection : Closeable {
     fun completePendingCommand(): Boolean
 
     /**
-     * Memverifikasi dan mengembalikan ukuran file di server dalam byte (mode BINARY).
+     * Memverifikasi dan mengembalikan ukuran file di server dalam byte (mode BINARY)
+     * secara konservatif melalui jalur SIZE -> MLST -> listing folder induk.
      *
      * Kontrak hasil:
-     * - Mengembalikan ukuran file (>= 0) bila ukuran dapat diketahui dari server.
-     * - Mengembalikan `null` bila ukuran/keberadaan file tidak bisa dibuktikan sehingga verifikasi dilewati.
-     * - Melempar [java.io.FileNotFoundException] bila server terbukti tidak memiliki file tersebut.
+     * - Mengembalikan ukuran file (>= 0) bila ukuran dapat diketahui secara andal dari server
+     *   (untuk hasil listing berukuran 0 byte, hanya dikembalikan `0L` bila ada file lain berukuran > 0
+     *   sebagai bukti server melaporkan ukuran).
+     * - Mengembalikan `null` bila ukuran/keberadaan file tidak bisa dibuktikan secara meyakinkan
+     *   (mis. MLST 550 yang ambigu, listing gagal/kosong, dotfile yang tidak muncul di listing,
+     *   atau ukuran 0 tanpa bukti pelaporan ukuran) sehingga verifikasi dilewati.
+     * - Melempar [java.io.FileNotFoundException] hanya bila listing induk berhasil, non-kosong,
+     *   nama file bukan dotfile, dan tidak ada entri yang cocok (persis, case-insensitive, maupun
+     *   normalisasi Unicode NFC/NFD).
      */
     fun size(path: String): Long? = null
 

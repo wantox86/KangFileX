@@ -26,6 +26,7 @@ import java.net.UnknownHostException
 import java.nio.file.FileAlreadyExistsException
 import java.security.GeneralSecurityException
 import java.security.KeyStore
+import java.text.Normalizer
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLSocket
@@ -436,9 +437,7 @@ class CommonsNetFtpConnection(
         if (file != null && FTPReply.isPositiveCompletion(replyCode)) {
             return file.size.takeIf { it >= 0L }
         }
-        if (replyCode == FTPReply.FILE_UNAVAILABLE) {
-            throw FileNotFoundException("File tidak ditemukan di server: $path")
-        }
+        // Balasan 550 pada MLST bisa ambigu (mis. pembatasan izin); lanjutkan ke listing induk.
         return null
     }
 
@@ -459,9 +458,33 @@ class CommonsNetFtpConnection(
             return null
         }
 
-        val match = entries.firstOrNull { it.name == name }
-            ?: throw FileNotFoundException("File tidak ditemukan di server: $path")
-        return if (!match.isDirectory && match.size > 0L) match.size else null
+        val match = findMatchingEntry(entries, name)
+        if (match == null) {
+            if (entries.isEmpty() || name.startsWith('.')) {
+                return null
+            }
+            throw FileNotFoundException("File tidak ditemukan di server: $path")
+        }
+
+        if (match.isDirectory) return null
+        if (match.size > 0L) return match.size
+
+        // Ukuran 0 di listing hanya dipercaya bila ada file lain berukuran > 0 sebagai bukti pelaporan ukuran.
+        val hasOtherSizedFile = entries.any { it !== match && !it.isDirectory && it.size > 0L }
+        return if (hasOtherSizedFile) 0L else null
+    }
+
+    private fun findMatchingEntry(entries: List<FtpEntry>, name: String): FtpEntry? {
+        entries.firstOrNull { it.name == name }?.let { return it }
+        entries.firstOrNull { it.name.equals(name, ignoreCase = true) }?.let { return it }
+        val normalizedTarget = Normalizer.normalize(name, Normalizer.Form.NFC)
+        entries.firstOrNull {
+            Normalizer.normalize(it.name, Normalizer.Form.NFC) == normalizedTarget
+        }?.let { return it }
+        return entries.firstOrNull {
+            Normalizer.normalize(it.name, Normalizer.Form.NFC)
+                .equals(normalizedTarget, ignoreCase = true)
+        }
     }
 
     /**
@@ -472,7 +495,8 @@ class CommonsNetFtpConnection(
      * [DATA_DRAIN_READ_TIMEOUT_MS] = 40 ms, [DATA_DRAIN_MAX_ITERATIONS] = 2,
      * [DATA_DRAIN_MAX_DURATION_NANOS] = 150 ms) dan no-op untuk FTP biasa / bukan [SSLSocket] /
      * soket tertutup. Jaring pengaman sebenarnya terhadap upload terpotong adalah verifikasi
-     * pasca-upload SIZE -> MLST -> listing induk di `FtpOutputStream.close()`.
+     * pasca-upload konservatif SIZE -> MLST -> listing induk di `FtpOutputStream.close()`
+     * (menghapus file remote hanya saat ketidakcocokan ukuran terbukti).
      */
     override fun prepareDataClose() {
         val socket = (client as? TrackingFtpsClient)?.lastDataSocket as? SSLSocket ?: return

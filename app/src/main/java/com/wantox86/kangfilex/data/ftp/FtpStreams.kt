@@ -79,9 +79,10 @@ class FtpInputStream(
  *
  * Setelah transfer selesai dan [path] tersedia, [close] menjalankan verifikasi upload bertingkat
  * melalui [FtpConnection.size] (SIZE -> MLST -> listing folder induk):
- * - Bila file terbukti hilang di server ([FileNotFoundException]) atau ukuran remote berbeda dari
- *   jumlah byte yang ditulis, [close] mencoba menghapus file secara best-effort lalu melempar
- *   [IOException].
+ * - Bila ukuran remote diketahui dan berbeda dari jumlah byte yang ditulis, [close] mencoba
+ *   menghapus file secara best-effort lalu melempar [IOException].
+ * - Bila file tidak ditemukan di server ([FileNotFoundException]), [close] melempar [IOException]
+ *   tanpa menghapus file di server (menghindari penghapusan destruktif akibat false-negative).
  * - Bila verifikasi tidak bisa dibuktikan ([FtpConnection.size] mengembalikan `null` atau gagal
  *   karena galat non-[FileNotFoundException]), verifikasi dilewati.
  *
@@ -156,22 +157,23 @@ class FtpOutputStream(
                     }
                     null
                 }
-                val verifyError: IOException? = when {
-                    missing -> IOException(
-                        "Upload tidak lengkap: file tidak ditemukan di server setelah diunggah"
-                    )
-                    remote != null && remote != bytesWritten -> IOException(
-                        "Upload tidak lengkap: server menerima $remote dari $bytesWritten byte"
-                    )
-                    else -> null
-                }
-                if (verifyError != null) {
-                    try {
-                        connection.deleteFile(verifyPath)
-                    } catch (deleteError: Throwable) {
-                        verifyError.addSuppressed(deleteError)
+                when {
+                    missing -> {
+                        firstError = IOException(
+                            "Upload tidak dapat diverifikasi: file tidak ditemukan di server setelah diunggah"
+                        )
                     }
-                    firstError = verifyError
+                    remote != null && remote != bytesWritten -> {
+                        val verifyError = IOException(
+                            "Upload tidak lengkap: server menerima $remote dari $bytesWritten byte"
+                        )
+                        try {
+                            connection.deleteFile(verifyPath)
+                        } catch (deleteError: Throwable) {
+                            verifyError.addSuppressed(deleteError)
+                        }
+                        firstError = verifyError
+                    }
                 }
             }
         } finally {
