@@ -254,6 +254,11 @@ class TransferForegroundService : Service() {
                     "Penyalinan"
                 }
                 val result = outcome.result
+                val completedTitle = if (result.errors.isNotEmpty()) {
+                    "$actionLabel selesai dengan kesalahan"
+                } else {
+                    "$actionLabel selesai"
+                }
                 val summary = when {
                     result.errors.isNotEmpty() ->
                         "${result.filesTransferred} file selesai, ${result.errors.size} gagal"
@@ -262,16 +267,26 @@ class TransferForegroundService : Service() {
                     else ->
                         "${result.filesTransferred} file (${Formatters.formatFileSize(result.bytesTransferred)})"
                 }
-                Triple(android.R.drawable.stat_sys_download_done, "$actionLabel selesai", summary)
+                Triple(android.R.drawable.stat_sys_download_done, completedTitle, summary)
             }
             is TransferOutcome.Failed -> {
-                Triple(android.R.drawable.stat_notify_error, "Transfer gagal", outcome.message)
+                val body = if (outcome.leftoverPartials.isNotEmpty()) {
+                    "${outcome.message}. ${formatLeftoverPartialsSummary(outcome.leftoverPartials)}"
+                } else {
+                    outcome.message
+                }
+                Triple(android.R.drawable.stat_notify_error, "Transfer gagal", body)
             }
             is TransferOutcome.Cancelled -> {
+                val body = if (outcome.leftoverPartials.isNotEmpty()) {
+                    "Operasi transfer dihentikan oleh pengguna. ${formatLeftoverPartialsSummary(outcome.leftoverPartials)}"
+                } else {
+                    "Operasi transfer dihentikan oleh pengguna"
+                }
                 Triple(
                     android.R.drawable.ic_menu_close_clear_cancel,
                     "Transfer dibatalkan",
-                    "Operasi transfer dihentikan oleh pengguna"
+                    body
                 )
             }
         }
@@ -286,6 +301,16 @@ class TransferForegroundService : Service() {
             .setOngoing(false)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
+    }
+
+    private fun formatLeftoverPartialsSummary(partials: List<String>): String {
+        val shown = partials.take(3).joinToString(", ")
+        val remaining = partials.size - 3
+        return if (remaining > 0) {
+            "File parsial tertinggal di tujuan: $shown dan $remaining lainnya"
+        } else {
+            "File parsial tertinggal di tujuan: $shown"
+        }
     }
 
     private fun createMainActivityPendingIntent(): PendingIntent {

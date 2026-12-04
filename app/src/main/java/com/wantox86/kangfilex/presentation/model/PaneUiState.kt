@@ -14,7 +14,9 @@ data class PaneUiState(
     val isAllInFocusedDirSelected: Boolean = false,
     val isClearActionMode: Boolean = false,
     val isLoading: Boolean = false,
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val focusedProviderId: String? = null,
+    val focusedDisplayUri: String? = null
 ) {
     val selectedCount: Int get() = selectedIds.size
     val hasSelection: Boolean get() = selectedIds.isNotEmpty()
@@ -26,7 +28,9 @@ data class MainUiState(
     val activePane: PaneId = PaneId.LEFT,
     val hasStoragePermission: Boolean = false,
     val clipboard: ClipboardState? = null,
-    val fileOpDialog: FileOpDialogState? = null
+    val fileOpDialog: FileOpDialogState? = null,
+    val servers: List<ServerUiItem> = emptyList(),
+    val serverForm: ServerFormState? = null
 ) {
     val hasClipboardItems: Boolean get() = clipboard?.items?.isNotEmpty() == true
 

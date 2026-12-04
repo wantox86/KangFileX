@@ -39,7 +39,8 @@ data class TransferRequest(
     val jobId: String,
     val operation: TransferOperation,
     val sources: List<VfsFile>,
-    val destDirPath: String
+    val destDirPath: String,
+    val destProviderId: String? = null
 )
 
 data class TransferResult(

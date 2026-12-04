@@ -6,8 +6,12 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import java.io.FileNotFoundException
+import java.nio.file.NoSuchFileException
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.coroutines.coroutineContext
 
 class TransferEngine(
@@ -15,8 +19,15 @@ class TransferEngine(
     private val destProvider: VfsProvider = sourceProvider,
     private val bufferSize: Int = DEFAULT_BUFFER_SIZE,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val nowMillis: () -> Long = System::currentTimeMillis
+    private val nowMillis: () -> Long = System::currentTimeMillis,
+    private val cleanupBackoffMs: List<Long> = listOf(300L, 1000L, 2000L)
 ) {
+
+    private val _leftoverPartials = CopyOnWriteArrayList<String>()
+
+    /** Daftar file parsial di tujuan yang gagal dihapus setelah semua percobaan cleanup (tanpa secret). */
+    val leftoverPartials: List<String>
+        get() = _leftoverPartials.toList()
 
     init {
         require(bufferSize > 0) { "Ukuran buffer harus lebih besar dari 0" }
@@ -27,6 +38,7 @@ class TransferEngine(
         onProgress: (TransferProgress) -> Unit = {},
         onConflict: suspend (ConflictInfo) -> ConflictDecision
     ): TransferResult = withContext(ioDispatcher) {
+        _leftoverPartials.clear()
         if (request.sources.isEmpty()) {
             throw TransferException("Daftar file sumber tidak boleh kosong")
         }
@@ -151,6 +163,52 @@ class TransferEngine(
             return !destFile.isDirectory && destFile.size == expectedSize
         }
         return destProvider.exists(destPath)
+    }
+
+    /**
+     * Menghapus file parsial di tujuan dengan retry + backoff di dalam konteks NonCancellable.
+     * Mengembalikan `true` jika file berhasil dihapus atau sudah tidak ada di tujuan.
+     */
+    private suspend fun cleanupPartial(destFilePath: String, displayName: String): Boolean {
+        val maxAttempts = 1 + cleanupBackoffMs.size
+        for (attempt in 0 until maxAttempts) {
+            val outcome: Result<Unit> = try {
+                destProvider.delete(destFilePath, recursive = false)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                Result.failure(t)
+            }
+
+            if (outcome.isSuccess) {
+                return true
+            }
+            val failure = outcome.exceptionOrNull()
+            if (failure != null && isFileNotFound(failure)) {
+                return true
+            }
+
+            if (attempt < cleanupBackoffMs.size) {
+                delay(cleanupBackoffMs[attempt].coerceAtLeast(0L))
+            }
+        }
+        _leftoverPartials.add("$displayName ($destFilePath)")
+        return false
+    }
+
+    private fun isFileNotFound(error: Throwable): Boolean {
+        var current: Throwable? = error
+        var depth = 0
+        while (current != null && depth < 16) {
+            if (current is FileNotFoundException || current is NoSuchFileException) {
+                return true
+            }
+            val next = current.cause
+            if (next === current) break
+            current = next
+            depth++
+        }
+        return false
     }
 
     private inner class ExecutionSession(
@@ -336,6 +394,7 @@ class TransferEngine(
         ): Boolean {
             var outputOpened = false
             var copiedBytesForFile = 0L
+            val displayName = ConflictResolver.fileName(destFilePath).ifEmpty { source.name }
             try {
                 sourceProvider.openInputStream(source.path).use { input ->
                     destProvider.openOutputStream(destFilePath, overwrite).use { output ->
@@ -359,19 +418,23 @@ class TransferEngine(
             } catch (ce: CancellationException) {
                 if (outputOpened) {
                     withContext(NonCancellable) {
-                        runCatching { destProvider.delete(destFilePath, recursive = false) }
+                        cleanupPartial(destFilePath, displayName)
                     }
                 }
                 throw ce
             } catch (e: Exception) {
+                var partialLeftBehind = false
                 if (outputOpened) {
-                    withContext(NonCancellable) {
-                        runCatching { destProvider.delete(destFilePath, recursive = false) }
+                    partialLeftBehind = withContext(NonCancellable) {
+                        !cleanupPartial(destFilePath, displayName)
                     }
                 }
                 transferredBytes -= copiedBytesForFile
                 progressBytes -= copiedBytesForFile
                 errors.add("Gagal menyalin '${source.name}': ${e.message ?: "kesalahan I/O"}")
+                if (partialLeftBehind) {
+                    errors.add("File parsial tertinggal di tujuan: $displayName")
+                }
                 return false
             }
 
