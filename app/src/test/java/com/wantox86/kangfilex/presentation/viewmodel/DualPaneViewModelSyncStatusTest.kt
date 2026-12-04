@@ -20,8 +20,9 @@ import com.wantox86.kangfilex.presentation.model.ServerConnectionStatus
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -162,8 +163,8 @@ class DualPaneViewModelSyncStatusTest {
             assertTrue(messages.none { it.contains("rahasia") })
         } finally {
             releaseRebuildGetAll.complete(Unit)
-            eventJob.cancel()
-            viewModel.viewModelScope.cancel()
+            eventJob.cancelAndJoin()
+            viewModel.viewModelScope.coroutineContext[Job]?.cancelAndJoin()
             queueJob.cancel()
             queueJob.join()
         }
@@ -250,7 +251,7 @@ class DualPaneViewModelSyncStatusTest {
             assertFalse(viewModel.isServerInUseByTransfer(smbConfig.id))
         } finally {
             releaseTransfer.complete(Unit)
-            viewModel.viewModelScope.cancel()
+            viewModel.viewModelScope.coroutineContext[Job]?.cancelAndJoin()
             queueJob.cancel()
             queueJob.join()
         }

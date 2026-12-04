@@ -23,6 +23,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -45,6 +46,7 @@ import java.nio.file.FileAlreadyExistsException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -120,11 +122,15 @@ class DualPaneViewModelDisconnectTransferTest {
             engineBufferSize = 1024,
             providerResolver = { id -> registry.findProvider(id) }
         )
+        val mainExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "vm-main-test").apply { isDaemon = true }
+        }
+        val mainDispatcher = mainExecutor.asCoroutineDispatcher()
         val viewModel = DualPaneViewModel(
             vfsProvider = localProvider,
             storageVolumeProvider = volumeProvider,
             transferQueueManager = queueManager,
-            mainDispatcher = Dispatchers.Default,
+            mainDispatcher = mainDispatcher,
             ioDispatcher = Dispatchers.IO,
             providerRegistry = registry,
             serverRepository = repository,
@@ -211,6 +217,7 @@ class DualPaneViewModelDisconnectTransferTest {
             outcomeJob.cancelAndJoin()
             viewModel.viewModelScope.shutdownAndJoin()
             queueScope.shutdownAndJoin()
+            mainDispatcher.close()
         }
     }
 
