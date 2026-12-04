@@ -1,5 +1,6 @@
 package com.wantox86.kangfilex.data.ftp
 
+import android.util.Log
 import java.io.FilterInputStream
 import java.io.FilterOutputStream
 import java.io.IOException
@@ -83,17 +84,28 @@ class FtpInputStream(
 class FtpOutputStream(
     delegate: OutputStream,
     private val connection: FtpConnection,
-    private val ownsConnection: Boolean
+    private val ownsConnection: Boolean,
+    private val path: String? = null
 ) : FilterOutputStream(delegate) {
 
     private val closed = AtomicBoolean(false)
 
+    @Volatile
+    private var bytesWritten: Long = 0L
+
+    override fun write(b: Int) {
+        out.write(b)
+        bytesWritten++
+    }
+
     override fun write(b: ByteArray) {
         out.write(b)
+        bytesWritten += b.size
     }
 
     override fun write(b: ByteArray, off: Int, len: Int) {
         out.write(b, off, len)
+        bytesWritten += len
     }
 
     override fun close() {
@@ -105,6 +117,7 @@ class FtpOutputStream(
             } catch (t: Throwable) {
                 firstError = t
             }
+            runCatching { connection.prepareDataClose() }
             try {
                 out.close()
             } catch (t: Throwable) {
@@ -120,6 +133,23 @@ class FtpOutputStream(
                 val err = IOException("Upload FTP gagal diselesaikan server")
                 if (firstError == null) firstError = err else firstError.addSuppressed(err)
             }
+            val verifyPath = path
+            if (firstError == null && verifyPath != null) {
+                val remote = try {
+                    connection.size(verifyPath)
+                } catch (t: Throwable) {
+                    runCatching {
+                        Log.w(TAG, "Gagal memverifikasi ukuran file setelah upload", t)
+                    }
+                    null
+                }
+                if (remote != null && remote != bytesWritten) {
+                    runCatching { connection.deleteFile(verifyPath) }
+                    firstError = IOException(
+                        "Upload tidak lengkap: server menerima $remote dari $bytesWritten byte"
+                    )
+                }
+            }
         } finally {
             if (ownsConnection) {
                 try {
@@ -133,5 +163,9 @@ class FtpOutputStream(
             if (firstError is IOException) throw firstError
             throw IOException("Gagal menutup stream tulis FTP", firstError)
         }
+    }
+
+    private companion object {
+        const val TAG = "FtpOutputStream"
     }
 }

@@ -36,6 +36,18 @@ interface FtpConnection : Closeable {
     /** Mengembalikan true bila transfer terakhir sukses (balasan 226/250). */
     fun completePendingCommand(): Boolean
 
+    /**
+     * Ukuran file di server dalam byte (mode BINARY); mengembalikan `null` bila server
+     * tidak mendukung SIZE maupun MLST sehingga tidak bisa diverifikasi.
+     */
+    fun size(path: String): Long? = null
+
+    /**
+     * Dipanggil tepat sebelum stream data upload ditutup; untuk TLS menguras input soket data
+     * supaya penutupan tidak memicu RST.
+     */
+    fun prepareDataClose() {}
+
     override fun close()
 }
 

@@ -18,6 +18,7 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.ConnectException
 import java.net.NoRouteToHostException
+import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.net.UnknownHostException
@@ -26,6 +27,7 @@ import java.security.GeneralSecurityException
 import java.security.KeyStore
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLException
+import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
@@ -40,6 +42,24 @@ internal fun platformTrustManager(): X509TrustManager {
         .filterIsInstance<X509TrustManager>()
         .firstOrNull()
         ?: throw GeneralSecurityException("Trust manager platform tidak tersedia")
+}
+
+/**
+ * Subclass [FTPSClient] yang mencatat soket kanal data terakhir sehingga input soket TLS
+ * dapat dikuras secara singkat sebelum ditutup pada akhir upload.
+ */
+internal class TrackingFtpsClient(implicit: Boolean) : FTPSClient(implicit) {
+
+    @Volatile
+    var lastDataSocket: Socket? = null
+        private set
+
+    @Throws(IOException::class)
+    override fun _openDataConnection_(command: String, arg: String?): Socket? {
+        val socket = super._openDataConnection_(command, arg)
+        lastDataSocket = socket
+        return socket
+    }
 }
 
 object FtpClientFactory {
@@ -61,14 +81,14 @@ object FtpClientFactory {
     ): FTPClient {
         val client: FTPClient = when (config.protocol) {
             ProtocolType.FTP -> FTPClient()
-            ProtocolType.FTPES -> FTPSClient(false).apply {
+            ProtocolType.FTPES -> TrackingFtpsClient(false).apply {
                 trustManager = HostBoundTrustManager(
                     delegate = baseTrustManager ?: platformTrustManager(),
                     expectedHost = config.host.trim()
                 )
                 isEndpointCheckingEnabled = true
             }
-            ProtocolType.FTPS -> FTPSClient(true).apply {
+            ProtocolType.FTPS -> TrackingFtpsClient(true).apply {
                 trustManager = HostBoundTrustManager(
                     delegate = baseTrustManager ?: platformTrustManager(),
                     expectedHost = config.host.trim()
@@ -375,6 +395,57 @@ class CommonsNetFtpConnection(
         return client.completePendingCommand()
     }
 
+    override fun size(path: String): Long? {
+        val replyCode = client.sendCommand("SIZE", path)
+        return when (replyCode) {
+            FTPReply.FILE_STATUS -> {
+                val reply = client.replyString?.trim() ?: return null
+                if (!reply.startsWith("213 ")) return null
+                reply.removePrefix("213 ").trim().toLongOrNull()?.takeIf { it >= 0L }
+            }
+            500, 501, 502, 504 -> {
+                if (!supportsMlst()) return null
+                val file = try {
+                    client.mlistFile(path)
+                } catch (e: IOException) {
+                    if (isConnectionException(e)) throw e
+                    null
+                }
+                file?.size?.takeIf { it >= 0L }
+            }
+            else -> null
+        }
+    }
+
+    override fun prepareDataClose() {
+        val socket = (client as? TrackingFtpsClient)?.lastDataSocket as? SSLSocket ?: return
+        if (socket.isClosed) return
+
+        val previousTimeout = runCatching { socket.soTimeout }.getOrNull()
+        try {
+            socket.soTimeout = DATA_DRAIN_READ_TIMEOUT_MS
+            val input = socket.inputStream
+            val buf = ByteArray(1024)
+            val deadlineNanos = System.nanoTime() + DATA_DRAIN_MAX_DURATION_NANOS
+            var iterations = 0
+            while (iterations < DATA_DRAIN_MAX_ITERATIONS && System.nanoTime() < deadlineNanos) {
+                iterations++
+                val read = input.read(buf)
+                if (read == -1) break
+            }
+        } catch (_: Throwable) {
+            // Timeout / EOF / kesalahan saat menguras sisa record TLS adalah kondisi normal.
+        } finally {
+            if (previousTimeout != null) {
+                runCatching {
+                    if (!socket.isClosed) {
+                        socket.soTimeout = previousTimeout
+                    }
+                }
+            }
+        }
+    }
+
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         runCatching {
@@ -402,5 +473,11 @@ class CommonsNetFtpConnection(
             e is EOFException ||
             e is SocketTimeoutException ||
             e is FTPConnectionClosedException
+    }
+
+    private companion object {
+        const val DATA_DRAIN_READ_TIMEOUT_MS = 150
+        const val DATA_DRAIN_MAX_DURATION_NANOS = 800_000_000L
+        const val DATA_DRAIN_MAX_ITERATIONS = 16
     }
 }

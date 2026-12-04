@@ -127,7 +127,7 @@ class FtpVfsProvider(
             val dedicated = openDedicatedConnection()
             try {
                 val rawStream = dedicated.storeStream(normalized, overwrite)
-                FtpOutputStream(rawStream, dedicated, ownsConnection = true)
+                FtpOutputStream(rawStream, dedicated, ownsConnection = true, path = normalized)
             } catch (t: Throwable) {
                 runCatching { dedicated.close() }
                 throw t
