@@ -7,8 +7,10 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -16,11 +18,10 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.systemBars
-import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
@@ -52,10 +53,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -69,6 +72,21 @@ import com.wantox86.kangfilex.presentation.model.ServerFormState
 import com.wantox86.kangfilex.presentation.model.ServerFormValidation
 import com.wantox86.kangfilex.presentation.ui.theme.KangColors
 import kotlinx.coroutines.launch
+
+/**
+ * Ambang tinggi layar (dp) di bawahnya form memakai layout kompak.
+ *
+ * Keputusan menggunakan tinggi layar (`LocalConfiguration.current.screenHeightDp`, tidak
+ * terpengaruh keyboard) alih-alih tinggi area terlihat agar cabang layout tidak berpindah saat
+ * keyboard muncul (pindah cabang membuat field kehilangan fokus sehingga keyboard menutup sendiri).
+ * Ambang 600dp membuat semua orientasi landscape ponsel (≈360-450dp) dan layar kecil memakai layout
+ * kompak, sedangkan portrait ponsel (≥640dp) tetap memakai layout biasa dengan sisa ruang ≥ ±340dp
+ * saat keyboard terbuka sehingga baris tombol tetap muat.
+ */
+internal const val COMPACT_FORM_SCREEN_HEIGHT_DP = 600
+
+internal fun isCompactFormHeight(screenHeightDp: Int): Boolean =
+    screenHeightDp < COMPACT_FORM_SCREEN_HEIGHT_DP
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -134,7 +152,7 @@ fun ServerFormDialog(
         passiveMode = passiveMode,
         rootPath = rootPath
     )
-    val errors = ServerFormValidation.validate(formInput)
+    val errors = remember(formInput) { ServerFormValidation.validate(formInput) }
 
     val visibleLabelError = if (attemptedSubmit || labelTouched) errors.label else null
     val visibleHostError = if (attemptedSubmit || hostTouched) errors.host else null
@@ -152,60 +170,36 @@ fun ServerFormDialog(
         testResult = null
     }
 
-    Dialog(
-        onDismissRequest = {
-            if (!isTesting) onDismiss()
-        },
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false
-        )
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null
-                ) {
-                    if (!isTesting) onDismiss()
+    val scrollState = rememberScrollState()
+    val compact = isCompactFormHeight(LocalConfiguration.current.screenHeightDp)
+
+    val onTestClick: () -> Unit = {
+        attemptedSubmit = true
+        if (!errors.hasErrors) {
+            val config = ServerFormValidation.buildConfig(formInput, serverId, editing)
+            val pwd = if (anonymous) null else password.ifBlank { null }
+            isTesting = true
+            testResult = null
+            scope.launch {
+                try {
+                    testResult = onTest(config, pwd)
+                } finally {
+                    isTesting = false
                 }
-                .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.ime))
-                .padding(vertical = 8.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth(0.94f)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) { },
-                shape = RoundedCornerShape(16.dp),
-                color = KangColors.Surface,
-                tonalElevation = 6.dp
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 16.dp)
-                ) {
-                    Text(
-                        text = titleText,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = KangColors.TextPrimary
-                    )
+            }
+        }
+    }
 
-                    Spacer(modifier = Modifier.height(12.dp))
+    val onSaveClick: () -> Unit = {
+        attemptedSubmit = true
+        if (!errors.hasErrors) {
+            val config = ServerFormValidation.buildConfig(formInput, serverId, editing)
+            val pwd = if (anonymous) null else password.ifBlank { null }
+            onSave(config, pwd)
+        }
+    }
 
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f, fill = false)
-                            .verticalScroll(rememberScrollState()),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
+    val fieldsContent: @Composable ColumnScope.() -> Unit = {
                         OutlinedTextField(
                             value = label,
                             onValueChange = {
@@ -497,79 +491,266 @@ fun ServerFormDialog(
                         testResult?.let { result ->
                             TestConnectionResultBanner(result = result)
                         }
-                    }
+    }
 
-                    Spacer(modifier = Modifier.height(12.dp))
-                    HorizontalDivider(color = KangColors.Divider, thickness = 1.dp)
-                    Spacer(modifier = Modifier.height(10.dp))
+    Dialog(
+        onDismissRequest = {
+            if (!isTesting) onDismiss()
+        },
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
+    ) {
+        val imeVisible = WindowInsets.isImeVisible
 
-                    FlowRow(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null
+                ) {
+                    if (!isTesting) onDismiss()
+                }
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .let { base ->
+                    if (compact) base.padding(horizontal = 8.dp) else base.padding(vertical = 8.dp)
+                },
+            contentAlignment = if (!compact && imeVisible) Alignment.BottomCenter else Alignment.Center
+        ) {
+            if (compact) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) { },
+                    shape = RoundedCornerShape(12.dp),
+                    color = KangColors.Surface,
+                    tonalElevation = 6.dp
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 16.dp, vertical = 8.dp)
                     ) {
-                        OutlinedButton(
-                            onClick = {
-                                attemptedSubmit = true
-                                if (errors.hasErrors) return@OutlinedButton
-                                val config = ServerFormValidation.buildConfig(formInput, serverId, editing)
-                                val pwd = if (anonymous) null else password.ifBlank { null }
-                                isTesting = true
-                                testResult = null
-                                scope.launch {
-                                    try {
-                                        testResult = onTest(config, pwd)
-                                    } finally {
-                                        isTesting = false
-                                    }
-                                }
-                            },
-                            enabled = !isTesting,
-                            border = BorderStroke(1.dp, KangColors.Divider),
-                            colors = ButtonDefaults.outlinedButtonColors(
-                                contentColor = KangColors.TextPrimary
-                            )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            if (isTesting) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = KangColors.AccentOrange
-                                )
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Menguji…")
-                            } else {
-                                Text("Test Connection")
-                            }
+                            Text(
+                                text = titleText,
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = KangColors.TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            ServerFormActions(
+                                isTesting = isTesting,
+                                saveEnabled = !errors.hasErrors && !isTesting,
+                                compact = true,
+                                onTest = onTestClick,
+                                onCancel = onDismiss,
+                                onSave = onSaveClick
+                            )
                         }
 
-                        TextButton(
-                            onClick = onDismiss,
-                            enabled = !isTesting
-                        ) {
-                            Text("Batal", color = KangColors.TextSecondary)
-                        }
+                        HorizontalDivider(color = KangColors.Divider, thickness = 1.dp)
+                        Spacer(modifier = Modifier.height(6.dp))
 
-                        Button(
-                            onClick = {
-                                attemptedSubmit = true
-                                if (errors.hasErrors) return@Button
-                                val config = ServerFormValidation.buildConfig(formInput, serverId, editing)
-                                val pwd = if (anonymous) null else password.ifBlank { null }
-                                onSave(config, pwd)
-                            },
-                            enabled = !errors.hasErrors && !isTesting,
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = KangColors.AccentOrange,
-                                contentColor = KangColors.Background,
-                                disabledContainerColor = KangColors.SurfaceElevated,
-                                disabledContentColor = KangColors.TextMuted
-                            )
-                        ) {
-                            Text("Simpan", fontWeight = FontWeight.SemiBold)
-                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .verticalScroll(scrollState),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            content = fieldsContent
+                        )
                     }
                 }
+            } else {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth(0.94f)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) { },
+                    shape = RoundedCornerShape(16.dp),
+                    color = KangColors.Surface,
+                    tonalElevation = 6.dp
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp, vertical = 16.dp)
+                    ) {
+                        Text(
+                            text = titleText,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = KangColors.TextPrimary
+                        )
+
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f, fill = false)
+                                .verticalScroll(scrollState),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            content = fieldsContent
+                        )
+
+                        Spacer(modifier = Modifier.height(12.dp))
+                        HorizontalDivider(color = KangColors.Divider, thickness = 1.dp)
+                        Spacer(modifier = Modifier.height(10.dp))
+
+                        ServerFormActions(
+                            isTesting = isTesting,
+                            saveEnabled = !errors.hasErrors && !isTesting,
+                            compact = false,
+                            onTest = onTestClick,
+                            onCancel = onDismiss,
+                            onSave = onSaveClick
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ServerFormActions(
+    isTesting: Boolean,
+    saveEnabled: Boolean,
+    compact: Boolean,
+    onTest: () -> Unit,
+    onCancel: () -> Unit,
+    onSave: () -> Unit
+) {
+    if (compact) {
+        val compactPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+        val compactModifier = Modifier.heightIn(min = 40.dp)
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedButton(
+                onClick = onTest,
+                enabled = !isTesting,
+                modifier = compactModifier,
+                contentPadding = compactPadding,
+                border = BorderStroke(1.dp, KangColors.Divider),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = KangColors.TextPrimary
+                )
+            ) {
+                if (isTesting) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = KangColors.AccentOrange
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Menguji…",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                } else {
+                    Text(
+                        text = "Test",
+                        style = MaterialTheme.typography.labelLarge
+                    )
+                }
+            }
+
+            TextButton(
+                onClick = onCancel,
+                enabled = !isTesting,
+                modifier = compactModifier,
+                contentPadding = compactPadding
+            ) {
+                Text(
+                    text = "Batal",
+                    color = KangColors.TextSecondary,
+                    style = MaterialTheme.typography.labelLarge
+                )
+            }
+
+            Button(
+                onClick = onSave,
+                enabled = saveEnabled,
+                modifier = compactModifier,
+                contentPadding = compactPadding,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = KangColors.AccentOrange,
+                    contentColor = KangColors.Background,
+                    disabledContainerColor = KangColors.SurfaceElevated,
+                    disabledContentColor = KangColors.TextMuted
+                )
+            ) {
+                Text(
+                    text = "Simpan",
+                    fontWeight = FontWeight.SemiBold,
+                    style = MaterialTheme.typography.labelLarge
+                )
+            }
+        }
+    } else {
+        FlowRow(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedButton(
+                onClick = onTest,
+                enabled = !isTesting,
+                border = BorderStroke(1.dp, KangColors.Divider),
+                colors = ButtonDefaults.outlinedButtonColors(
+                    contentColor = KangColors.TextPrimary
+                )
+            ) {
+                if (isTesting) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = KangColors.AccentOrange
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text("Menguji…")
+                } else {
+                    Text("Test Connection")
+                }
+            }
+
+            TextButton(
+                onClick = onCancel,
+                enabled = !isTesting
+            ) {
+                Text("Batal", color = KangColors.TextSecondary)
+            }
+
+            Button(
+                onClick = onSave,
+                enabled = saveEnabled,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = KangColors.AccentOrange,
+                    contentColor = KangColors.Background,
+                    disabledContainerColor = KangColors.SurfaceElevated,
+                    disabledContentColor = KangColors.TextMuted
+                )
+            ) {
+                Text("Simpan", fontWeight = FontWeight.SemiBold)
             }
         }
     }
