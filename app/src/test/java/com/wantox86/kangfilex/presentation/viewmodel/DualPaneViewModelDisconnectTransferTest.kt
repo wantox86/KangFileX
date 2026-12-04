@@ -16,6 +16,7 @@ import com.wantox86.kangfilex.domain.transfer.TransferRequest
 import com.wantox86.kangfilex.domain.vfs.VfsProvider
 import com.wantox86.kangfilex.domain.vfs.VfsProviderFactory
 import com.wantox86.kangfilex.domain.vfs.VfsProviderRegistry
+import com.wantox86.kangfilex.presentation.model.ServerConnectionStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -176,6 +177,26 @@ class DualPaneViewModelDisconnectTransferTest {
 
             assertFalse(registry.isServerConnected(smbConfig.id))
             assertFalse(remoteProvider.exists("/dst/upload.bin"))
+
+            val disconnectedState = withTimeout(5_000L) {
+                viewModel.uiState.first { state ->
+                    state.servers.firstOrNull { it.config.id == smbConfig.id }?.status ==
+                        ServerConnectionStatus.DISCONNECTED
+                }
+            }
+            val connectedInRegistry = registry.isServerConnected(smbConfig.id)
+            val serverItem = disconnectedState.servers.first { it.config.id == smbConfig.id }
+            assertFalse(connectedInRegistry)
+            assertEquals(ServerConnectionStatus.DISCONNECTED, serverItem.status)
+            assertEquals(connectedInRegistry, serverItem.status == ServerConnectionStatus.CONNECTED)
+            assertEquals(
+                connectedInRegistry,
+                disconnectedState.leftPane.nodes.any { it.file.providerId == smbConfig.id }
+            )
+            assertEquals(
+                connectedInRegistry,
+                disconnectedState.rightPane.nodes.any { it.file.providerId == smbConfig.id }
+            )
 
             val deleteIdx = events.indexOf("delete")
             val disconnectIdx = events.indexOf("disconnect")

@@ -45,6 +45,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -102,9 +103,20 @@ class DualPaneViewModel(
                     serverRepository.observeServers(),
                     providerRegistry.connectedServerIds,
                     connectingIds
-                ) { _, _, _ -> Unit }.collect {
-                    rebuildServerState()
-                }
+                ) { _, _, _ -> Unit }
+                    .catch { error ->
+                        if (error is CancellationException) throw error
+                        _events.tryEmit(UiEvent.ShowSnackbar("Gagal memuat daftar server"))
+                    }
+                    .collect {
+                        try {
+                            rebuildServerState()
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Exception) {
+                            _events.tryEmit(UiEvent.ShowSnackbar("Gagal memuat daftar server"))
+                        }
+                    }
             }
         }
     }
