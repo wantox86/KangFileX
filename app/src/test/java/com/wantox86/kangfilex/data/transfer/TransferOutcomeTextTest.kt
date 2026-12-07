@@ -342,4 +342,176 @@ class TransferOutcomeTextTest {
         assertTrue(report.items.first().endsWith("\u2026"))
         assertEquals("dan 6 lainnya", report.items.last())
     }
+
+    @Test
+    fun completedWithPartialsOnlyDoesNotSayZeroGagal() {
+        val outcome = TransferOutcome.Completed(
+            jobId = "job-partial-only",
+            operation = TransferOperation.COPY,
+            result = TransferResult(
+                filesTransferred = 5,
+                filesSkipped = 0,
+                bytesTransferred = 1024L,
+                errors = listOf("File parsial tertinggal di tujuan: a.bin")
+            )
+        )
+
+        val expectedSummary = "5 file selesai, 1 file parsial tertinggal di tujuan"
+        val notif = TransferOutcomeTexts.notification(outcome)
+        assertEquals("Penyalinan selesai dengan kesalahan", notif.title)
+        assertTrue(notif.collapsed.contains(expectedSummary))
+        assertFalse(notif.collapsed.contains("0 gagal"))
+
+        val report = TransferOutcomeTexts.report(outcome)
+        assertNotNull(report)
+        assertEquals(expectedSummary, report!!.summary)
+
+        assertEquals("5 file selesai, 1 file parsial tertinggal", TransferOutcomeTexts.snackbar(outcome))
+    }
+
+    @Test
+    fun completedWithPartialsOnlyAndSkippedIncludesSkipped() {
+        val outcome = TransferOutcome.Completed(
+            jobId = "job-partial-only-skip",
+            operation = TransferOperation.COPY,
+            result = TransferResult(
+                filesTransferred = 5,
+                filesSkipped = 2,
+                bytesTransferred = 2048L,
+                errors = listOf(
+                    "File parsial tertinggal di tujuan: a.bin",
+                    "File parsial tertinggal di tujuan: b.bin"
+                )
+            )
+        )
+
+        val expectedSummary = "5 file selesai, 2 file parsial tertinggal di tujuan, 2 dilewati"
+        val notif = TransferOutcomeTexts.notification(outcome)
+        assertEquals(expectedSummary, notif.collapsed)
+        assertFalse(notif.collapsed.contains("0 gagal"))
+
+        val report = TransferOutcomeTexts.report(outcome)
+        assertNotNull(report)
+        assertEquals(expectedSummary, report!!.summary)
+
+        assertEquals(
+            "5 file selesai (2 dilewati), 2 file parsial tertinggal",
+            TransferOutcomeTexts.snackbar(outcome)
+        )
+    }
+
+    @Test
+    fun failedSnackbarTruncatesLongMessageTo160Chars() {
+        val longMessage = "x".repeat(500)
+        val noPartials = TransferOutcome.Failed(
+            jobId = "job-fail-long-1",
+            message = longMessage
+        )
+        val snackbarNoPartials = TransferOutcomeTexts.snackbar(noPartials)
+        assertTrue(snackbarNoPartials.length <= 160)
+        assertTrue(snackbarNoPartials.endsWith("\u2026"))
+
+        val withPartials = TransferOutcome.Failed(
+            jobId = "job-fail-long-2",
+            message = longMessage,
+            leftoverPartials = listOf("a.bin")
+        )
+        val snackbarWithPartials = TransferOutcomeTexts.snackbar(withPartials)
+        val expectedSuffix = ". ${TransferOutcomeTexts.PARTIAL_PREFIX}a.bin"
+        assertTrue(snackbarWithPartials.endsWith(expectedSuffix))
+        val messagePart = snackbarWithPartials.removeSuffix(expectedSuffix)
+        assertTrue(messagePart.length <= 160)
+        assertTrue(messagePart.endsWith("\u2026"))
+
+        val shortFailed = TransferOutcome.Failed(
+            jobId = "job-fail-short",
+            message = "Koneksi terputus"
+        )
+        assertEquals("Koneksi terputus", TransferOutcomeTexts.snackbar(shortFailed))
+    }
+
+    @Test
+    fun reportPrioritizesPartialsWhenExceedingMaxItems() {
+        val failures = (1..250).map { idx -> "Gagal #$idx" }
+        val partials = (1..3).map { idx -> "${TransferOutcomeTexts.PARTIAL_PREFIX}p$idx.bin" }
+        val outcome = TransferOutcome.Completed(
+            jobId = "job-prio-partials",
+            operation = TransferOperation.COPY,
+            result = TransferResult(
+                filesTransferred = 0,
+                filesSkipped = 0,
+                bytesTransferred = 0L,
+                errors = failures + partials
+            )
+        )
+
+        val report = TransferOutcomeTexts.report(outcome)!!
+        assertEquals(TransferOutcomeTexts.MAX_REPORT_ITEMS, report.items.size)
+        for (partial in partials) {
+            assertTrue("Expected partial in report: $partial", report.items.contains(partial))
+        }
+        assertEquals("dan 54 lainnya", report.items.last())
+    }
+
+    @Test
+    fun reportPreservesFailuresBeforePartialsWhenUnderMaxItems() {
+        val failures = (1..5).map { idx -> "Gagal #$idx" }
+        val partials = (1..30).map { idx -> "${TransferOutcomeTexts.PARTIAL_PREFIX}p$idx.bin" }
+        val outcome = TransferOutcome.Completed(
+            jobId = "job-under-max",
+            operation = TransferOperation.COPY,
+            result = TransferResult(
+                filesTransferred = 0,
+                filesSkipped = 0,
+                bytesTransferred = 0L,
+                errors = failures + partials
+            )
+        )
+
+        val report = TransferOutcomeTexts.report(outcome)!!
+        assertEquals(35, report.items.size)
+        assertEquals(failures, report.items.take(5))
+        assertEquals(partials, report.items.drop(5))
+    }
+
+    @Test
+    fun reportCapsMixedLargeFailuresAndPartialsAtMaxItems() {
+        val failures150 = (1..150).map { idx -> "Gagal #$idx" }
+        val partials100 = (1..100).map { idx -> "${TransferOutcomeTexts.PARTIAL_PREFIX}p$idx.bin" }
+        val outcome150 = TransferOutcome.Completed(
+            jobId = "job-mixed-150-100",
+            operation = TransferOperation.COPY,
+            result = TransferResult(
+                filesTransferred = 0,
+                filesSkipped = 0,
+                bytesTransferred = 0L,
+                errors = failures150 + partials100
+            )
+        )
+
+        val report150 = TransferOutcomeTexts.report(outcome150)!!
+        assertEquals(TransferOutcomeTexts.MAX_REPORT_ITEMS, report150.items.size)
+        val keptPartials150 = report150.items.count { it.startsWith(TransferOutcomeTexts.PARTIAL_PREFIX) }
+        assertTrue(keptPartials150 >= 20)
+        assertEquals(49, keptPartials150)
+        assertEquals("dan 51 lainnya", report150.items.last())
+
+        val failures200 = (1..200).map { idx -> "Gagal #$idx" }
+        val outcome200 = TransferOutcome.Completed(
+            jobId = "job-mixed-200-100",
+            operation = TransferOperation.COPY,
+            result = TransferResult(
+                filesTransferred = 0,
+                filesSkipped = 0,
+                bytesTransferred = 0L,
+                errors = failures200 + partials100
+            )
+        )
+
+        val report200 = TransferOutcomeTexts.report(outcome200)!!
+        assertEquals(TransferOutcomeTexts.MAX_REPORT_ITEMS, report200.items.size)
+        val keptPartials200 = report200.items.count { it.startsWith(TransferOutcomeTexts.PARTIAL_PREFIX) }
+        assertEquals(20, keptPartials200)
+        assertEquals("dan 101 lainnya", report200.items.last())
+    }
 }

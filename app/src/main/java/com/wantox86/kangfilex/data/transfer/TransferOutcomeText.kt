@@ -29,6 +29,7 @@ object TransferOutcomeTexts {
     private const val MAX_COLLAPSED_CHARS = 160
     private const val MAX_FAILED_EXPANDED_CHARS = 400
     private const val MAX_PARTIALS_SHOWN = 3
+    private const val MAX_PARTIALS_IN_REPORT = 20
     private const val MAX_PARTIAL_NAME_CHARS = 60
     private const val BULLET_PREFIX = "\u2022 "
     private const val TITLE_FAILED = "Transfer gagal"
@@ -44,20 +45,23 @@ object TransferOutcomeTexts {
     fun snackbar(outcome: TransferOutcome): String = when (outcome) {
         is TransferOutcome.Completed -> {
             val result = outcome.result
-            val (failures, _) = splitCompletedErrors(result.errors)
+            val (failures, partials) = splitCompletedErrors(result.errors)
             val base = if (result.filesSkipped > 0) {
                 "${result.filesTransferred} file selesai (${result.filesSkipped} dilewati)"
             } else {
                 "${result.filesTransferred} file selesai"
             }
-            if (failures.isNotEmpty()) {
-                "$base, ${failures.size} gagal"
-            } else {
-                base
+            when {
+                failures.isNotEmpty() -> "$base, ${failures.size} gagal"
+                partials.isNotEmpty() -> "$base, ${partials.size} file parsial tertinggal"
+                else -> base
             }
         }
         is TransferOutcome.Failed -> {
-            val message = TransferFailureMessages.sanitize(outcome.message)
+            val message = TransferFailureMessages.truncate(
+                TransferFailureMessages.sanitize(outcome.message),
+                MAX_COLLAPSED_CHARS
+            )
             val partials = sanitizePartials(outcome.leftoverPartials)
             if (partials.isNotEmpty()) {
                 "$message. ${formatPartialsSummary(partials)}"
@@ -81,38 +85,36 @@ object TransferOutcomeTexts {
             if (failures.isEmpty() && partials.isEmpty()) {
                 null
             } else {
-                val rawItems = buildList(failures.size + partials.size) {
-                    for (failure in failures) {
-                        add(TransferFailureMessages.truncate(failure, MAX_REPORT_ITEM_CHARS))
-                    }
-                    for (partial in partials) {
-                        add(TransferFailureMessages.truncate("$PARTIAL_PREFIX$partial", MAX_REPORT_ITEM_CHARS))
-                    }
+                val failureItems = failures.map { failure ->
+                    TransferFailureMessages.truncate(failure, MAX_REPORT_ITEM_CHARS)
+                }
+                val partialItems = partials.map { partial ->
+                    TransferFailureMessages.truncate("$PARTIAL_PREFIX$partial", MAX_REPORT_ITEM_CHARS)
                 }
                 TransferReport(
                     jobId = outcome.jobId,
                     title = completedTitle(outcome.operation, hasProblems = true),
-                    summary = completedFailureSummary(outcome.result, failures.size),
-                    items = capReportItems(rawItems)
+                    summary = completedFailureSummary(outcome.result, failures.size, partials.size),
+                    items = capReportItems(failureItems, partialItems)
                 )
             }
         }
         is TransferOutcome.Failed -> {
             val message = TransferFailureMessages.sanitize(outcome.message)
             val partials = sanitizePartials(outcome.leftoverPartials)
-            val rawItems = buildList(1 + partials.size) {
-                if (message.isNotEmpty()) {
-                    add(TransferFailureMessages.truncate(message, MAX_REPORT_ITEM_CHARS))
-                }
-                for (partial in partials) {
-                    add(TransferFailureMessages.truncate("$PARTIAL_PREFIX$partial", MAX_REPORT_ITEM_CHARS))
-                }
+            val failureItems = if (message.isNotEmpty()) {
+                listOf(TransferFailureMessages.truncate(message, MAX_REPORT_ITEM_CHARS))
+            } else {
+                emptyList()
+            }
+            val partialItems = partials.map { partial ->
+                TransferFailureMessages.truncate("$PARTIAL_PREFIX$partial", MAX_REPORT_ITEM_CHARS)
             }
             TransferReport(
                 jobId = outcome.jobId,
                 title = TITLE_FAILED,
                 summary = TITLE_FAILED,
-                items = capReportItems(rawItems)
+                items = capReportItems(failureItems, partialItems)
             )
         }
         is TransferOutcome.Cancelled -> {
@@ -120,14 +122,14 @@ object TransferOutcomeTexts {
             if (partials.isEmpty()) {
                 null
             } else {
-                val rawItems = partials.map { partial ->
+                val partialItems = partials.map { partial ->
                     TransferFailureMessages.truncate("$PARTIAL_PREFIX$partial", MAX_REPORT_ITEM_CHARS)
                 }
                 TransferReport(
                     jobId = outcome.jobId,
                     title = TITLE_CANCELLED,
                     summary = TITLE_CANCELLED,
-                    items = capReportItems(rawItems)
+                    items = capReportItems(emptyList(), partialItems)
                 )
             }
         }
@@ -152,7 +154,7 @@ object TransferOutcomeTexts {
             )
         }
 
-        val summary = completedFailureSummary(result, failures.size)
+        val summary = completedFailureSummary(result, failures.size, partials.size)
         val collapsed = if (failures.size == 1) {
             val firstReason = TransferFailureMessages.truncate(failures.first(), MAX_LINE_CHARS)
             TransferFailureMessages.truncate("$summary: $firstReason", MAX_COLLAPSED_CHARS)
@@ -234,9 +236,17 @@ object TransferOutcomeTexts {
         }
     }
 
-    private fun completedFailureSummary(result: TransferResult, failureCount: Int): String =
+    private fun completedFailureSummary(
+        result: TransferResult,
+        failureCount: Int,
+        partialCount: Int
+    ): String =
         buildString {
-            append("${result.filesTransferred} file selesai, $failureCount gagal")
+            if (failureCount == 0 && partialCount > 0) {
+                append("${result.filesTransferred} file selesai, $partialCount file parsial tertinggal di tujuan")
+            } else {
+                append("${result.filesTransferred} file selesai, $failureCount gagal")
+            }
             if (result.filesSkipped > 0) {
                 append(", ${result.filesSkipped} dilewati")
             }
@@ -281,10 +291,15 @@ object TransferOutcomeTexts {
         }
     }
 
-    private fun capReportItems(items: List<String>): List<String> {
-        if (items.size <= MAX_REPORT_ITEMS) return items
-        val keepCount = MAX_REPORT_ITEMS - 1
-        val remaining = items.size - keepCount
-        return items.take(keepCount) + "dan $remaining lainnya"
+    private fun capReportItems(failures: List<String>, partials: List<String>): List<String> {
+        val total = failures.size + partials.size
+        if (total <= MAX_REPORT_ITEMS) return failures + partials
+        val available = MAX_REPORT_ITEMS - 1
+        val minPartials = minOf(partials.size, MAX_PARTIALS_IN_REPORT)
+        val slotFailures = available - minPartials
+        val failuresKept = failures.take(slotFailures)
+        val partialsKept = partials.take(available - failuresKept.size)
+        val remaining = total - (partialsKept.size + failuresKept.size)
+        return partialsKept + failuresKept + "dan $remaining lainnya"
     }
 }
