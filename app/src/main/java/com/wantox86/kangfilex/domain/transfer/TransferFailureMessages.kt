@@ -44,6 +44,19 @@ object TransferFailureMessages {
     private val MULTI_SPACE_REGEX = Regex("""\s+""")
     private val DANGLING_TAIL_CHARS = setOf('\u200D', '\uFE0E', '\uFE0F')
 
+    private const val MAX_FILE_NOT_FOUND_INPUT = 2048
+    private const val DEFAULT_MAX_FILE_NAME = 80
+    private val INTERNAL_NOT_FOUND_PREFIX_REGEX = Regex(
+        """^\s*(?:file|berkas)\s+tidak\s+ditemukan\s*:\s*""",
+        RegexOption.IGNORE_CASE
+    )
+    private val ANDROID_FAILED_SUFFIX_REGEX = Regex(
+        """\s*:\s*(?:open|close|read|write|stat|create|rename|delete|unlink|mkdir)\s+failed\b.*$""",
+        setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+    )
+    private val ERRNO_SUFFIX_REGEX = Regex(""": [A-Z]{4,}\b.*$""", RegexOption.DOT_MATCHES_ALL)
+    private val EIO_WORD_REGEX = Regex("""\beio\b""")
+
     fun describe(error: Throwable): String {
         val chain = collectCauseChain(error)
 
@@ -74,21 +87,7 @@ object TransferFailureMessages {
 
         val notFound = chain.firstOrNull { it is FileNotFoundException }
         if (notFound != null) {
-            val raw = notFound.message.orEmpty()
-            val lower = raw.lowercase()
-            val withoutSuffix = TRAILING_PAREN_REGEX.replace(raw, "")
-            val nameStart = maxOf(withoutSuffix.lastIndexOf('/'), withoutSuffix.lastIndexOf('\\')) + 1
-            val name = sanitize(withoutSuffix.substring(nameStart))
-            return when {
-                lower.contains("permission denied") || lower.contains("eacces") ->
-                    if (name.isNotEmpty()) "Izin akses ditolak: $name" else "Izin akses ditolak"
-                lower.contains("no space left") || lower.contains("enospc") ->
-                    "Ruang penyimpanan penuh"
-                lower.contains("read-only file system") || lower.contains("erofs") ->
-                    "Penyimpanan hanya-baca"
-                name.isNotEmpty() -> "$FILE_NOT_FOUND_PREFIX: $name"
-                else -> FILE_NOT_FOUND_PREFIX
-            }
+            return describeFileNotFound(notFound)
         }
 
         return sanitize(error.message.orEmpty()).ifEmpty { DEFAULT_IO_ERROR }
@@ -135,6 +134,59 @@ object TransferFailureMessages {
         if (end > 0 && Character.isHighSurrogate(text[end - 1])) end -= 1
         while (end > 0 && text[end - 1] in DANGLING_TAIL_CHARS) end -= 1
         return text.substring(0, end) + ELLIPSIS
+    }
+
+    fun truncateName(name: String, max: Int = DEFAULT_MAX_FILE_NAME): String {
+        if (max < 8) return truncate(name, max)
+        if (name.length <= max) return name
+        val dotIndex = name.lastIndexOf('.')
+        val ext = if (dotIndex > 0 && name.length - dotIndex <= 10) {
+            name.substring(dotIndex)
+        } else {
+            ""
+        }
+        val rawTailLen = if (ext.isNotEmpty()) ext.length + 4 else 8
+        val tailLen = rawTailLen.coerceAtMost(max - 2)
+        val headLen = max - 1 - tailLen
+        var head = name.take(headLen)
+        if (head.isNotEmpty() && Character.isHighSurrogate(head.last())) {
+            head = head.dropLast(1)
+        }
+        var tail = name.takeLast(tailLen)
+        if (tail.isNotEmpty() && Character.isLowSurrogate(tail.first())) {
+            tail = tail.drop(1)
+        }
+        return head + ELLIPSIS + tail
+    }
+
+    private fun describeFileNotFound(notFound: Throwable): String {
+        val raw = notFound.message.orEmpty().take(MAX_FILE_NOT_FOUND_INPUT)
+        val lower = raw.lowercase()
+        val withoutPrefix = INTERNAL_NOT_FOUND_PREFIX_REGEX.replace(raw, "")
+        val withoutFailedSuffix = ANDROID_FAILED_SUFFIX_REGEX.replace(withoutPrefix, "")
+        val withoutParen = TRAILING_PAREN_REGEX.replace(withoutFailedSuffix, "")
+        val nameStart = maxOf(withoutParen.lastIndexOf('/'), withoutParen.lastIndexOf('\\')) + 1
+        val lastSegment = ERRNO_SUFFIX_REGEX.replace(withoutParen.substring(nameStart), "")
+        val name = truncateName(sanitize(lastSegment))
+        return when {
+            lower.contains("permission denied") || lower.contains("eacces") ->
+                if (name.isNotEmpty()) "Izin akses ditolak: $name" else "Izin akses ditolak"
+            lower.contains("no space left") || lower.contains("enospc") ->
+                "Ruang penyimpanan penuh"
+            lower.contains("read-only file system") || lower.contains("erofs") ->
+                "Penyimpanan hanya-baca"
+            EIO_WORD_REGEX.containsMatchIn(lower) ||
+                lower.contains("i/o error") ||
+                lower.contains("input/output error") ||
+                lower.contains("close failed") ->
+                if (name.isNotEmpty()) {
+                    "Kesalahan I/O (disk/penyimpanan) saat memproses: $name"
+                } else {
+                    "Kesalahan I/O (disk/penyimpanan)"
+                }
+            name.isNotEmpty() -> "$FILE_NOT_FOUND_PREFIX: $name"
+            else -> FILE_NOT_FOUND_PREFIX
+        }
     }
 
     private fun collectCauseChain(root: Throwable): List<Throwable> {

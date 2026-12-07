@@ -400,4 +400,126 @@ class TransferFailureMessagesTest {
         val nonAsciiZwj = "\u03B1\u200D\u03B2"
         assertEquals(nonAsciiZwj, TransferFailureMessages.sanitize(nonAsciiZwj))
     }
+
+    @Test
+    fun describeFileNotFoundHandlesAndroidEnoentEaccesAndEio() {
+        assertEquals(
+            "Berkas tidak ditemukan: x.txt",
+            TransferFailureMessages.describe(
+                FileNotFoundException("/storage/emulated/0/x.txt: open failed: ENOENT (No such file or directory)")
+            )
+        )
+        assertEquals(
+            "Izin akses ditolak: x.txt",
+            TransferFailureMessages.describe(
+                FileNotFoundException("/storage/emulated/0/x.txt: open failed: EACCES (Permission denied)")
+            )
+        )
+        assertEquals(
+            "Kesalahan I/O (disk/penyimpanan) saat memproses: x.txt",
+            TransferFailureMessages.describe(
+                FileNotFoundException("/storage/emulated/0/x.txt: close failed: EIO (I/O error)")
+            )
+        )
+        assertEquals(
+            "Kesalahan I/O (disk/penyimpanan)",
+            TransferFailureMessages.describe(
+                FileNotFoundException(": close failed: EIO (I/O error)")
+            )
+        )
+        assertEquals(
+            "Berkas tidak ditemukan: meio.txt",
+            TransferFailureMessages.describe(FileNotFoundException("/data/meio.txt"))
+        )
+    }
+
+    @Test
+    fun describeFileNotFoundStripsInternalDuplicatePrefix() {
+        assertEquals(
+            "Berkas tidak ditemukan: a.txt",
+            TransferFailureMessages.describe(FileNotFoundException("File tidak ditemukan: a.txt"))
+        )
+        assertEquals(
+            "Berkas tidak ditemukan: a.txt",
+            TransferFailureMessages.describe(FileNotFoundException("Berkas tidak ditemukan: a.txt"))
+        )
+        assertEquals(
+            "Berkas tidak ditemukan: a.txt",
+            TransferFailureMessages.describe(FileNotFoundException("berkas tidak ditemukan: /storage/emulated/0/a.txt"))
+        )
+    }
+
+    @Test
+    fun truncateNamePreservesExtensionAndHandlesShortNames() {
+        val longName210 = "a".repeat(206) + ".mp4"
+        val truncated210 = TransferFailureMessages.truncateName(longName210)
+        assertTrue("panjang harus <= 80: ${truncated210.length}", truncated210.length <= 80)
+        assertTrue(truncated210.contains("\u2026"))
+        assertTrue(truncated210.endsWith(".mp4"))
+
+        val longName204 = "a".repeat(200) + ".mp4"
+        val truncated204 = TransferFailureMessages.truncateName(longName204)
+        assertTrue("panjang harus <= 80: ${truncated204.length}", truncated204.length <= 80)
+        assertTrue(truncated204.contains("\u2026"))
+        assertTrue(truncated204.endsWith(".mp4"))
+
+        val exact80 = "a".repeat(80)
+        assertEquals(exact80, TransferFailureMessages.truncateName(exact80))
+        assertEquals("dokumen.pdf", TransferFailureMessages.truncateName("dokumen.pdf"))
+
+        val patterned = "abcdef" + "m".repeat(100) + "xyz.txt"
+        val truncatedPatterned = TransferFailureMessages.truncateName(patterned)
+        assertTrue(truncatedPatterned.length <= 80)
+        assertTrue(truncatedPatterned.startsWith("abcdef"))
+        assertTrue(truncatedPatterned.contains("\u2026"))
+        assertTrue(truncatedPatterned.endsWith("xyz.txt"))
+
+        assertEquals("abcde\u2026", TransferFailureMessages.truncateName("abcdefghij.txt", 6))
+    }
+
+    @Test
+    fun truncateNameDoesNotLeaveLoneSurrogatesAtBoundary() {
+        val cases = listOf(
+            "a".repeat(76) + "\uD83D\uDE00".repeat(5) + ".txt",
+            "a".repeat(70) + "\uD83D\uDE00".repeat(10) + ".txt",
+            "a".repeat(75) + "\uD83D\uDE00".repeat(5) + "x.txt"
+        )
+        for (input in cases) {
+            val result = TransferFailureMessages.truncateName(input)
+            assertTrue("panjang harus <= 80: ${result.length}", result.length <= 80)
+            assertTrue(result.contains("\u2026"))
+            assertTrue(result.endsWith(".txt"))
+            assertNoLoneSurrogates(result)
+        }
+    }
+
+    @Test
+    fun describeFileNotFoundTruncatesLongFileName() {
+        val longName = "a".repeat(206) + ".mp4"
+        val result = TransferFailureMessages.describe(
+            FileNotFoundException("/storage/emulated/0/$longName: open failed: ENOENT (No such file or directory)")
+        )
+        assertTrue(result.startsWith("Berkas tidak ditemukan: "))
+        val displayedName = result.removePrefix("Berkas tidak ditemukan: ")
+        assertTrue("nama terpotong harus <= 80: ${displayedName.length}", displayedName.length <= 80)
+        assertTrue(displayedName.contains("\u2026"))
+        assertTrue(displayedName.endsWith(".mp4"))
+    }
+
+    private fun assertNoLoneSurrogates(text: String) {
+        for (i in text.indices) {
+            val ch = text[i]
+            if (Character.isHighSurrogate(ch)) {
+                assertTrue(
+                    "High surrogate yatim pada indeks $i",
+                    i + 1 < text.length && Character.isLowSurrogate(text[i + 1])
+                )
+            } else if (Character.isLowSurrogate(ch)) {
+                assertTrue(
+                    "Low surrogate yatim pada indeks $i",
+                    i > 0 && Character.isHighSurrogate(text[i - 1])
+                )
+            }
+        }
+    }
 }

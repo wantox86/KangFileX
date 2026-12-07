@@ -454,7 +454,7 @@ class TransferEngine(
                 transferredBytes -= copiedBytesForFile
                 progressBytes -= copiedBytesForFile
                 val errorMessage = TransferFailureMessages.describe(e)
-                errors.add("Gagal menyalin '${source.name}': $errorMessage")
+                errors.add("Gagal menyalin '${TransferFailureMessages.truncateName(source.name)}': $errorMessage")
                 if (partialLeftBehind) {
                     errors.add("File parsial tertinggal di tujuan: $displayName")
                 }
