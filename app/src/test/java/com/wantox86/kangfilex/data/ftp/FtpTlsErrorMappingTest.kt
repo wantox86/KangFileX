@@ -12,6 +12,7 @@ import java.net.SocketTimeoutException
 import java.security.cert.CertPathBuilderException
 import java.security.cert.CertPathValidatorException
 import java.security.cert.CertificateException
+import java.security.cert.CertificateExpiredException
 import java.security.cert.PKIXReason
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
@@ -328,5 +329,93 @@ class FtpTlsErrorMappingTest {
 
         assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
         assertEquals(TLS_HOSTNAME_MISMATCH_MESSAGE, mapped.message)
+    }
+
+    @Test
+    fun androidConscryptNoSubjectAltNamesMatchMapsToHostnameMismatchWithoutLeakingRawMessage() {
+        val certCause = CertificateException("No subjectAltNames on the certificate match")
+        val handshake = SSLHandshakeException("No subjectAltNames on the certificate match").apply {
+            initCause(certCause)
+        }
+
+        val mapped = connector.mapConnectException(handshake, secret = null)
+
+        assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
+        assertEquals(TLS_HOSTNAME_MISMATCH_MESSAGE, mapped.message)
+        assertFalse(mapped.message.orEmpty().contains("subjectAltNames", ignoreCase = true))
+    }
+
+    @Test
+    fun androidConscryptNoSubjectAltNamesMatchIsCaseInsensitive() {
+        val certCause = CertificateException("NO SUBJECTALTNAMES ON THE CERTIFICATE MATCH")
+        val handshake = SSLHandshakeException("NO SUBJECTALTNAMES ON THE CERTIFICATE MATCH").apply {
+            initCause(certCause)
+        }
+
+        val mapped = connector.mapConnectException(handshake, secret = null)
+
+        assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
+        assertEquals(TLS_HOSTNAME_MISMATCH_MESSAGE, mapped.message)
+        assertFalse(mapped.message.orEmpty().contains("subjectAltNames", ignoreCase = true))
+    }
+
+    @Test
+    fun androidSelfSignedChainWithCertPathValidatorRemainsUntrustedEvenWithNoSanMessage() {
+        val validatorCause = CertPathValidatorException(
+            "Trust anchor for certification path not found."
+        )
+        val certCause = CertificateException("No subjectAltNames on the certificate match").apply {
+            initCause(validatorCause)
+        }
+        val handshake = SSLHandshakeException("Handshake failed").apply {
+            initCause(certCause)
+        }
+
+        val mapped = connector.mapConnectException(handshake, secret = null)
+
+        assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
+        assertEquals(TLS_UNTRUSTED_MESSAGE, mapped.message)
+        assertNotEquals(TLS_HOSTNAME_MISMATCH_MESSAGE, mapped.message)
+    }
+
+    @Test
+    fun androidExpiredChainRemainsExpiredEvenWithNoSanMessage() {
+        val expiredCause = CertificateExpiredException("NotAfter: x")
+        val certCause = CertificateException("No subjectAltNames on the certificate match").apply {
+            initCause(expiredCause)
+        }
+        val handshake = SSLHandshakeException("Handshake failed").apply {
+            initCause(certCause)
+        }
+
+        val mapped = connector.mapConnectException(handshake, secret = null)
+
+        assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
+        assertEquals(TLS_EXPIRED_MESSAGE, mapped.message)
+        assertNotEquals(TLS_HOSTNAME_MISMATCH_MESSAGE, mapped.message)
+    }
+
+    @Test
+    fun unrelatedCertificateExceptionInHandshakeDoesNotMapToHostnameMismatch() {
+        val certCause = CertificateException("Some other failure")
+        val handshake = SSLHandshakeException("Handshake failed").apply {
+            initCause(certCause)
+        }
+
+        val mapped = connector.mapConnectException(handshake, secret = null)
+
+        assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
+        assertEquals(VfsConnectionException.defaultMessage(ConnectionErrorKind.TLS_ERROR), mapped.message)
+        assertNotEquals(TLS_HOSTNAME_MISMATCH_MESSAGE, mapped.message)
+    }
+
+    @Test
+    fun unableToParseTlsPacketHeaderMapsToProtocolMismatchMessage() {
+        val error = SSLException("Unable to parse TLS packet header")
+
+        val mapped = connector.mapConnectException(error, secret = null)
+
+        assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
+        assertEquals(TLS_PROTOCOL_MISMATCH_MESSAGE, mapped.message)
     }
 }

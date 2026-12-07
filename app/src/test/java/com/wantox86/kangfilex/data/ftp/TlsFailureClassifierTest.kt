@@ -231,4 +231,37 @@ class TlsFailureClassifierTest {
 
         assertEquals(7, separatorCount)
     }
+
+    @Test
+    fun unableToParseTlsPacketHeaderClassifiesAsProtocolCaseInsensitively() {
+        assertEquals(
+            TlsFailureKind.PROTOCOL,
+            TlsFailureClassifier.classify(
+                collectCauses(SSLException("Unable to parse TLS packet header"))
+            )
+        )
+        assertEquals(
+            TlsFailureKind.PROTOCOL,
+            TlsFailureClassifier.classify(
+                collectCauses(SSLException("UNABLE TO PARSE TLS PACKET HEADER"))
+            )
+        )
+    }
+
+    @Test
+    fun unableToParseTlsPacketHeaderWithCertificateExceptionCauseClassifiesAsOther() {
+        val error = SSLException("Unable to parse TLS packet header").apply {
+            initCause(CertificateException("x"))
+        }
+
+        assertEquals(TlsFailureKind.OTHER, TlsFailureClassifier.classify(collectCauses(error)))
+    }
+
+    @Test
+    fun unrelatedSslExceptionMessageClassifiesAsOther() {
+        assertEquals(
+            TlsFailureKind.OTHER,
+            TlsFailureClassifier.classify(collectCauses(SSLException("Something else")))
+        )
+    }
 }

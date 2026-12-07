@@ -62,13 +62,16 @@ internal enum class TlsFailureKind {
  *     dan cause bertipe [CertPathBuilderException].
  *   - `commons-net` `FTPSClient` melempar [SSLException] langsung (bukan subkelas) dengan
  *     `replyString` (mis. `530 ...` atau `534 ...`) saat perintah `AUTH TLS` ditolak server.
+ * - **Terverifikasi dari probe Android (QA-H)**:
+ *   - [SSLException] dengan pesan `Unable to parse TLS packet header` saat FTPS implicit
+ *     menghubungi port non-TLS (dipetakan ke [TlsFailureKind.PROTOCOL]).
  * - **Belum terverifikasi di Android (menunggu QA emulator)**:
- *   - Pesan persis Conscrypt/Android untuk sertifikat maupun kegagalan protokol/port TLS belum
- *     dikonfirmasi langsung di perangkat.
+ *   - Pesan persis Conscrypt/Android lain untuk sertifikat maupun kegagalan protokol/port TLS
+ *     belum seluruhnya dikonfirmasi langsung di perangkat.
  *   - Pola `Trust anchor for certification path not found` (dikenal dari
  *     [CertPathValidatorException] pada Conscrypt `TrustManagerImpl` dengan reason
  *     [PKIXReason.NO_TRUST_ANCHOR]), `certificate expired`, dan pola pesan ketidakcocokan
- *     protokol/record TLS bersifat dugaan yang belum dikonfirmasi di perangkat; karena itu
+ *     protokol/record TLS lainnya bersifat dugaan yang belum dikonfirmasi di perangkat; karena itu
  *     pemetaan utama tetap berbasis tipe exception.
  */
 internal object TlsFailureClassifier {
@@ -80,9 +83,16 @@ internal object TlsFailureClassifier {
 
     private val FTP_ERROR_REPLY_PREFIX_REGEX = Regex("""^\s*[45]\d\d\b""")
 
+    /**
+     * Pola pesan ketidakcocokan protokol/port TLS pada [IOException] (dicocokkan case-insensitive).
+     *
+     * Pola `"unable to parse tls packet header"` terbukti dari probe Android (QA-H) pada
+     * [SSLException] saat FTPS implicit menghubungi port non-TLS.
+     */
     private val PROTOCOL_MISMATCH_PATTERNS = listOf(
         "unsupported or unrecognized ssl message",
         "not an ssl/tls record",
+        "unable to parse tls packet header",
         "unexpected end of stream",
         "remote host terminated the handshake",
         "connection reset",
