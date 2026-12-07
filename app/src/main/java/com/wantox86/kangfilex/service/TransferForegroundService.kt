@@ -126,6 +126,8 @@ class TransferForegroundService : Service() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = getSystemService(NotificationManager::class.java) ?: return
 
+        // Pengaturan channel yang sudah dibuat tidak bisa diubah ulang oleh aplikasi;
+        // visibility tingkat-notifikasi pada builder tetap berlaku untuk channel lama.
         val progressChannel = NotificationChannel(
             CHANNEL_ID_PROGRESS,
             "Progres Transfer",
@@ -133,6 +135,7 @@ class TransferForegroundService : Service() {
         ).apply {
             description = "Menampilkan progres penyalinan dan pemindahan file"
             setShowBadge(false)
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
 
         val resultChannel = NotificationChannel(
@@ -141,6 +144,7 @@ class TransferForegroundService : Service() {
             NotificationManager.IMPORTANCE_LOW
         ).apply {
             description = "Ringkasan hasil transfer file yang selesai, gagal, atau dibatalkan"
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
 
         nm.createNotificationChannel(progressChannel)
@@ -216,6 +220,14 @@ class TransferForegroundService : Service() {
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(
+                buildPublicNotification(
+                    CHANNEL_ID_PROGRESS,
+                    android.R.drawable.stat_sys_download,
+                    TransferNotificationPublicText.RUNNING
+                )
+            )
             .addAction(
                 android.R.drawable.ic_menu_close_clear_cancel,
                 "Batal",
@@ -245,6 +257,10 @@ class TransferForegroundService : Service() {
         return builder.build()
     }
 
+    /**
+     * Membangun notifikasi hasil transfer dengan visibility privat dan versi publik generik
+     * agar nama berkas, alasan kegagalan, maupun pesan server tidak tampil di lock screen.
+     */
     private fun buildResultNotification(outcome: TransferOutcome): Notification {
         val text = TransferOutcomeTexts.notification(outcome)
         val icon = when (outcome) {
@@ -262,8 +278,26 @@ class TransferForegroundService : Service() {
             .setAutoCancel(true)
             .setOngoing(false)
             .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(
+                buildPublicNotification(
+                    CHANNEL_ID_RESULT,
+                    icon,
+                    TransferNotificationPublicText.forOutcome(outcome)
+                )
+            )
             .build()
     }
+
+    private fun buildPublicNotification(
+        channelId: String,
+        smallIcon: Int,
+        title: String
+    ): Notification = NotificationCompat.Builder(this, channelId)
+        .setSmallIcon(smallIcon)
+        .setContentTitle(title)
+        .setSilent(true)
+        .build()
 
     private fun createMainActivityPendingIntent(): PendingIntent {
         val openIntent = Intent(this, MainActivity::class.java).apply {
