@@ -32,7 +32,7 @@ object TransferFailureMessages {
         RegexOption.IGNORE_CASE
     )
     private val SECRET_PAIR_REGEX = Regex(
-        """(["']?)((?:[\w-]{0,40}(?:password|passwd|token|secret|api[-_]?key)[\w-]{0,40})|(?<![A-Za-z0-9])(?:[A-Za-z0-9]{1,20}[_-]){0,3}(?:pass|pwd)(?:[_-][A-Za-z0-9]{1,20}){0,3}(?![A-Za-z0-9]))(["']?)\s*[=:]\s*(?:"(?:[^"\\]|\\.)*+(?:"|\z)|'(?:[^'\\]|\\.)*+(?:'|\z)|[^\s&;,'")\]]+)""",
+        """(["']?)((?:[\w-]{0,40}(?:password|passwd|token|secret|api[-_]?key)[\w-]{0,40})|(?<![A-Za-z0-9])(?:[A-Za-z0-9]{1,20}[_-]){0,3}(?:pass|pwd)(?:[_-][A-Za-z0-9]{1,20}){0,3}(?![A-Za-z0-9]))(["']?)\s*[=:]\s*(?:"(?:[^"\\]|\\[\s\S]?)*+(?:"|\z)|'(?:[^'\\]|\\[\s\S]?)*+(?:'|\z)|[^\s&;,'")\]]+)""",
         RegexOption.IGNORE_CASE
     )
     private val AUTH_USER_REGEX = Regex(
@@ -45,6 +45,7 @@ object TransferFailureMessages {
     private val DANGLING_TAIL_CHARS = setOf('\u200D', '\uFE0E', '\uFE0F')
 
     private const val MAX_FILE_NOT_FOUND_INPUT = 2048
+    private const val IO_TAIL_WINDOW = 512
     private const val DEFAULT_MAX_FILE_NAME = 80
     private val INTERNAL_NOT_FOUND_PREFIX_REGEX = Regex(
         """^\s*(?:file|berkas)\s+tidak\s+ditemukan\s*:\s*""",
@@ -213,7 +214,12 @@ object TransferFailureMessages {
         isFileNotFound: Boolean,
         omitNameMatching: String?
     ): String? {
-        val bounded = rawMessage.take(MAX_FILE_NOT_FOUND_INPUT)
+        // Pesan panjang: sisakan ekor (tempat errno berada) supaya klasifikasi tidak salah.
+        val bounded = if (rawMessage.length <= MAX_FILE_NOT_FOUND_INPUT) {
+            rawMessage
+        } else {
+            rawMessage.take(MAX_FILE_NOT_FOUND_INPUT - IO_TAIL_WINDOW) + rawMessage.takeLast(IO_TAIL_WINDOW)
+        }
         val normalized = INTERNAL_NOT_FOUND_PREFIX_REGEX.replace(bounded, "").trim()
 
         val tailMatch = ANDROID_FAILED_TAIL_REGEX.find(normalized)
@@ -232,8 +238,10 @@ object TransferFailureMessages {
         } else {
             normalized
         }
-        val nameStart = maxOf(head.lastIndexOf('/'), head.lastIndexOf('\\')) + 1
-        val nameFromMessage = truncateName(sanitize(head.substring(nameStart)))
+        // Sanitasi dulu (kredensial ber-'/' tersamar), baru ambil segmen terakhir.
+        val safeHead = sanitize(head)
+        val nameStart = maxOf(safeHead.lastIndexOf('/'), safeHead.lastIndexOf('\\')) + 1
+        val nameFromMessage = truncateName(safeHead.substring(nameStart))
         val resolvedName = nameFromMessage.ifEmpty {
             contextName?.let { truncateName(sanitize(it)) }.orEmpty()
         }

@@ -750,6 +750,56 @@ class TransferFailureMessagesTest {
         )
     }
 
+    @Test
+    fun sanitizeMasksQuotedValueEndingWithBackslash() {
+        assertEquals("password=***", TransferFailureMessages.sanitize("password=\"abc\\"))
+        assertEquals("password=***", TransferFailureMessages.sanitize("password='abc\\"))
+    }
+
+    @Test
+    fun sanitizeMasksQuotedValueWithBackslashBeforeLineSeparator() {
+        val result = TransferFailureMessages.sanitize("password=\"ab\\\u2028cd\" tail")
+        assertEquals("password=*** tail", result)
+        assertFalse(result.contains("cd"))
+        assertEquals("password=*** tail", TransferFailureMessages.sanitize("password=\"ab cd\" tail"))
+    }
+
+    @Test
+    fun sanitizeKeepsExistingEscapedQuoteBehaviour() {
+        assertEquals("\"token\"=***", TransferFailureMessages.sanitize("\"token\": \"a\\\"b\""))
+        assertEquals("password=*** tail", TransferFailureMessages.sanitize("password=\"a\\\"b c\" tail"))
+    }
+
+    @Test
+    fun sanitizeCompletesQuicklyOnAdversarialBackslashes4096() {
+        val result = TransferFailureMessages.sanitize("password=\"" + "\\".repeat(2047))
+        assertTrue(result.length <= 4096)
+        assertEquals("password=***", result)
+    }
+
+    @Test
+    fun describeLongMessageKeepsErrnoTailForPermissionDenied() {
+        val msg = "/" + "a".repeat(3000) + ": open failed: EACCES (Permission denied)"
+        val result = TransferFailureMessages.describe(java.io.IOException(msg))
+        assertTrue(result, result.startsWith("Izin akses ditolak"))
+        assertTrue(result.length < 200)
+    }
+
+    @Test
+    fun describeLongMessageKeepsErrnoTailForNoSpace() {
+        val msg = "/" + "a".repeat(3000) + ": write failed: ENOSPC (No space left on device)"
+        assertEquals("Ruang penyimpanan penuh", TransferFailureMessages.describe(java.io.IOException(msg)))
+    }
+
+    @Test
+    fun describeFileNotFoundDoesNotLeakSlashInUrlPassword() {
+        val msg = "ftp://u:pa/ss@host/file.txt: open failed: ENOENT (No such file or directory)"
+        val result = TransferFailureMessages.describe(java.io.FileNotFoundException(msg))
+        assertEquals("Berkas tidak ditemukan: file.txt", result)
+        assertFalse(result.contains("ss@host"))
+        assertFalse(result.contains("pa/ss"))
+    }
+
     private fun assertNoLoneSurrogates(text: String) {
         for (i in text.indices) {
             val ch = text[i]
