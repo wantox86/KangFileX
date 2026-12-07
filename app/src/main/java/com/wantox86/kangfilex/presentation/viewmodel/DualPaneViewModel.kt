@@ -8,7 +8,9 @@ import com.wantox86.kangfilex.data.local.StorageVolumeProvider
 import com.wantox86.kangfilex.data.repository.ServerRepository
 import com.wantox86.kangfilex.data.security.CredentialUnavailableException
 import com.wantox86.kangfilex.data.transfer.TransferOutcome
+import com.wantox86.kangfilex.data.transfer.TransferOutcomeTexts
 import com.wantox86.kangfilex.data.transfer.TransferQueueManager
+import com.wantox86.kangfilex.data.transfer.TransferReport
 import com.wantox86.kangfilex.data.transfer.TransferUiState
 import com.wantox86.kangfilex.domain.model.ServerConfig
 import com.wantox86.kangfilex.domain.transfer.ConflictDecision
@@ -57,7 +59,11 @@ import kotlinx.coroutines.withContext
 import java.util.UUID
 
 sealed interface UiEvent {
-    data class ShowSnackbar(val message: String) : UiEvent
+    data class ShowSnackbar(
+        val message: String,
+        val actionLabel: String? = null,
+        val detailJobId: String? = null
+    ) : UiEvent
     data class ScrollToNode(val paneId: PaneId, val index: Int) : UiEvent
 }
 
@@ -85,6 +91,12 @@ class DualPaneViewModel(
 
     private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
+
+    private val storedReports = MutableStateFlow<List<TransferReport>>(emptyList())
+    val transferReports: StateFlow<List<TransferReport>> = storedReports.asStateFlow()
+
+    private val _transferDetail = MutableStateFlow<TransferReport?>(null)
+    val transferDetail: StateFlow<TransferReport?> = _transferDetail.asStateFlow()
 
     private val connectingIds = MutableStateFlow<Set<String>>(emptySet())
 
@@ -307,6 +319,15 @@ class DualPaneViewModel(
 
     fun onTransferShowProgress() {
         transferQueueManager.setProgressDialogVisible(true)
+    }
+
+    fun onTransferDetailOpen(jobId: String) {
+        val found = storedReports.value.firstOrNull { it.jobId == jobId } ?: return
+        _transferDetail.value = found
+    }
+
+    fun onTransferDetailDismiss() {
+        _transferDetail.value = null
     }
 
     fun onTransferCancel() {
@@ -921,45 +942,31 @@ class DualPaneViewModel(
         } else {
             syncBothPanes()
         }
-        val message = when (outcome) {
-            is TransferOutcome.Completed -> {
-                val r = outcome.result
-                val base = if (r.filesSkipped > 0) {
-                    "${r.filesTransferred} file selesai (${r.filesSkipped} dilewati)"
-                } else {
-                    "${r.filesTransferred} file selesai"
-                }
-                if (r.errors.isNotEmpty()) {
-                    "$base, ${r.errors.size} gagal"
-                } else {
-                    base
-                }
-            }
-            is TransferOutcome.Failed -> {
-                if (outcome.leftoverPartials.isNotEmpty()) {
-                    "${outcome.message}. ${formatLeftoverPartialsSummary(outcome.leftoverPartials)}"
-                } else {
-                    outcome.message
-                }
-            }
-            is TransferOutcome.Cancelled -> {
-                if (outcome.leftoverPartials.isNotEmpty()) {
-                    "Transfer dibatalkan. ${formatLeftoverPartialsSummary(outcome.leftoverPartials)}"
-                } else {
-                    "Transfer dibatalkan"
-                }
-            }
+        val message = TransferOutcomeTexts.snackbar(outcome)
+        val report = TransferOutcomeTexts.report(outcome)
+        if (report != null) {
+            storeTransferReport(report)
+            _events.tryEmit(
+                UiEvent.ShowSnackbar(
+                    message = message,
+                    actionLabel = DETAIL_ACTION_LABEL,
+                    detailJobId = report.jobId
+                )
+            )
+        } else {
+            _events.tryEmit(UiEvent.ShowSnackbar(message))
         }
-        _events.tryEmit(UiEvent.ShowSnackbar(message))
     }
 
-    private fun formatLeftoverPartialsSummary(partials: List<String>): String {
-        val shown = partials.take(3).joinToString(", ")
-        val remaining = partials.size - 3
-        return if (remaining > 0) {
-            "File parsial tertinggal di tujuan: $shown dan $remaining lainnya"
-        } else {
-            "File parsial tertinggal di tujuan: $shown"
+    private fun storeTransferReport(report: TransferReport) {
+        storedReports.update { current ->
+            val withoutDuplicate = current.filterNot { it.jobId == report.jobId }
+            val appended = withoutDuplicate + report
+            if (appended.size > MAX_STORED_REPORTS) {
+                appended.drop(appended.size - MAX_STORED_REPORTS)
+            } else {
+                appended
+            }
         }
     }
 
@@ -1142,5 +1149,10 @@ class DualPaneViewModel(
                 providerFactory = providerFactory
             ) as T
         }
+    }
+
+    companion object {
+        const val MAX_STORED_REPORTS = 20
+        private const val DETAIL_ACTION_LABEL = "Detail"
     }
 }

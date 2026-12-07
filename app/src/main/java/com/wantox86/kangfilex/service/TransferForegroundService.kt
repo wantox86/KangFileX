@@ -20,10 +20,10 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.wantox86.kangfilex.MainActivity
 import com.wantox86.kangfilex.data.transfer.TransferOutcome
+import com.wantox86.kangfilex.data.transfer.TransferOutcomeTexts
 import com.wantox86.kangfilex.data.transfer.TransferQueueManager
 import com.wantox86.kangfilex.data.transfer.TransferUiState
 import com.wantox86.kangfilex.domain.transfer.TransferOperation
-import com.wantox86.kangfilex.util.Formatters
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -126,6 +126,8 @@ class TransferForegroundService : Service() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         val nm = getSystemService(NotificationManager::class.java) ?: return
 
+        // Pengaturan channel yang sudah dibuat tidak bisa diubah ulang oleh aplikasi;
+        // visibility tingkat-notifikasi pada builder tetap berlaku untuk channel lama.
         val progressChannel = NotificationChannel(
             CHANNEL_ID_PROGRESS,
             "Progres Transfer",
@@ -133,6 +135,7 @@ class TransferForegroundService : Service() {
         ).apply {
             description = "Menampilkan progres penyalinan dan pemindahan file"
             setShowBadge(false)
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
 
         val resultChannel = NotificationChannel(
@@ -141,6 +144,7 @@ class TransferForegroundService : Service() {
             NotificationManager.IMPORTANCE_LOW
         ).apply {
             description = "Ringkasan hasil transfer file yang selesai, gagal, atau dibatalkan"
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
 
         nm.createNotificationChannel(progressChannel)
@@ -216,6 +220,14 @@ class TransferForegroundService : Service() {
             .setOnlyAlertOnce(true)
             .setSilent(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(
+                buildPublicNotification(
+                    CHANNEL_ID_PROGRESS,
+                    android.R.drawable.stat_sys_download,
+                    TransferNotificationPublicText.RUNNING
+                )
+            )
             .addAction(
                 android.R.drawable.ic_menu_close_clear_cancel,
                 "Batal",
@@ -245,73 +257,47 @@ class TransferForegroundService : Service() {
         return builder.build()
     }
 
+    /**
+     * Membangun notifikasi hasil transfer dengan visibility privat dan versi publik generik
+     * agar nama berkas, alasan kegagalan, maupun pesan server tidak tampil di lock screen.
+     */
     private fun buildResultNotification(outcome: TransferOutcome): Notification {
-        val (icon, title, text) = when (outcome) {
-            is TransferOutcome.Completed -> {
-                val actionLabel = if (outcome.operation == TransferOperation.MOVE) {
-                    "Pemindahan"
-                } else {
-                    "Penyalinan"
-                }
-                val result = outcome.result
-                val completedTitle = if (result.errors.isNotEmpty()) {
-                    "$actionLabel selesai dengan kesalahan"
-                } else {
-                    "$actionLabel selesai"
-                }
-                val summary = when {
-                    result.errors.isNotEmpty() ->
-                        "${result.filesTransferred} file selesai, ${result.errors.size} gagal"
-                    result.filesSkipped > 0 ->
-                        "${result.filesTransferred} file selesai, ${result.filesSkipped} dilewati (${Formatters.formatFileSize(result.bytesTransferred)})"
-                    else ->
-                        "${result.filesTransferred} file (${Formatters.formatFileSize(result.bytesTransferred)})"
-                }
-                Triple(android.R.drawable.stat_sys_download_done, completedTitle, summary)
-            }
-            is TransferOutcome.Failed -> {
-                val body = if (outcome.leftoverPartials.isNotEmpty()) {
-                    "${outcome.message}. ${formatLeftoverPartialsSummary(outcome.leftoverPartials)}"
-                } else {
-                    outcome.message
-                }
-                Triple(android.R.drawable.stat_notify_error, "Transfer gagal", body)
-            }
-            is TransferOutcome.Cancelled -> {
-                val body = if (outcome.leftoverPartials.isNotEmpty()) {
-                    "Operasi transfer dihentikan oleh pengguna. ${formatLeftoverPartialsSummary(outcome.leftoverPartials)}"
-                } else {
-                    "Operasi transfer dihentikan oleh pengguna"
-                }
-                Triple(
-                    android.R.drawable.ic_menu_close_clear_cancel,
-                    "Transfer dibatalkan",
-                    body
-                )
-            }
+        val text = TransferOutcomeTexts.notification(outcome)
+        val icon = when (outcome) {
+            is TransferOutcome.Completed -> android.R.drawable.stat_sys_download_done
+            is TransferOutcome.Failed -> android.R.drawable.stat_notify_error
+            is TransferOutcome.Cancelled -> android.R.drawable.ic_menu_close_clear_cancel
         }
 
         return NotificationCompat.Builder(this, CHANNEL_ID_RESULT)
             .setSmallIcon(icon)
-            .setContentTitle(title)
-            .setContentText(text)
-            .setStyle(NotificationCompat.BigTextStyle().bigText(text))
+            .setContentTitle(text.title)
+            .setContentText(text.collapsed)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(text.expanded))
             .setContentIntent(createMainActivityPendingIntent())
             .setAutoCancel(true)
             .setOngoing(false)
             .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .setPublicVersion(
+                buildPublicNotification(
+                    CHANNEL_ID_RESULT,
+                    icon,
+                    TransferNotificationPublicText.forOutcome(outcome)
+                )
+            )
             .build()
     }
 
-    private fun formatLeftoverPartialsSummary(partials: List<String>): String {
-        val shown = partials.take(3).joinToString(", ")
-        val remaining = partials.size - 3
-        return if (remaining > 0) {
-            "File parsial tertinggal di tujuan: $shown dan $remaining lainnya"
-        } else {
-            "File parsial tertinggal di tujuan: $shown"
-        }
-    }
+    private fun buildPublicNotification(
+        channelId: String,
+        smallIcon: Int,
+        title: String
+    ): Notification = NotificationCompat.Builder(this, channelId)
+        .setSmallIcon(smallIcon)
+        .setContentTitle(title)
+        .setSilent(true)
+        .build()
 
     private fun createMainActivityPendingIntent(): PendingIntent {
         val openIntent = Intent(this, MainActivity::class.java).apply {

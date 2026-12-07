@@ -150,7 +150,7 @@ class FtpClientFactoryTlsTest {
             )
             assertEquals(ConnectionErrorKind.TLS_ERROR, thrown!!.kind)
             val message = thrown.message.orEmpty()
-            assertEquals(VfsConnectionException.defaultMessage(ConnectionErrorKind.TLS_ERROR), message)
+            assertEquals(TLS_UNTRUSTED_MESSAGE, message)
             assertTrue("Pesan error TLS tidak boleh kosong", message.isNotBlank())
             assertFalse("Pesan error tidak boleh memuat password", message.contains(TEST_STORE_PASSWORD))
         }

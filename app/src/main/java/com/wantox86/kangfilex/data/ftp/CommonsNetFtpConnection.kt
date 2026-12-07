@@ -27,7 +27,11 @@ import java.net.UnknownHostException
 import java.nio.file.FileAlreadyExistsException
 import java.security.GeneralSecurityException
 import java.security.KeyStore
+import java.security.cert.CertPathBuilderException
+import java.security.cert.CertPathValidatorException
 import java.security.cert.CertificateException
+import java.security.cert.CertificateExpiredException
+import java.security.cert.CertificateNotYetValidException
 import java.text.Normalizer
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLException
@@ -131,6 +135,12 @@ fun FTPFile.toFtpEntry(): FtpEntry? {
 }
 
 internal const val TLS_HOSTNAME_MISMATCH_MESSAGE = "Nama server tidak cocok dengan sertifikat"
+internal const val TLS_UNTRUSTED_MESSAGE =
+    "Sertifikat server tidak dipercaya (self-signed atau CA tidak dikenal)"
+internal const val TLS_EXPIRED_MESSAGE =
+    "Sertifikat server sudah kadaluarsa atau belum berlaku"
+internal const val TLS_PROTOCOL_MISMATCH_MESSAGE =
+    "Server tidak mendukung koneksi aman di port/protokol ini. Periksa tipe (FTP/FTPES/FTPS) dan port."
 
 class CommonsNetFtpConnector internal constructor(
     private val baseTrustManager: X509TrustManager?
@@ -242,12 +252,33 @@ class CommonsNetFtpConnector internal constructor(
                 cause = sanitizeCause(error, secret)
             )
         }
-        if (causes.any { isHostnameMismatchCause(it) }) {
+        if (causes.any { it is SSLException || it is CertificateException }) {
+            Log.w(TAG, tlsFailureChainSummary(causes))
+        }
+        if (causes.any { isHostnameMismatchCause(it) } || isAndroidNoSanMismatch(causes)) {
             return VfsConnectionException(
                 kind = ConnectionErrorKind.TLS_ERROR,
                 message = TLS_HOSTNAME_MISMATCH_MESSAGE,
                 cause = sanitizeCause(error, secret)
             )
+        }
+        when (TlsFailureClassifier.classify(causes)) {
+            TlsFailureKind.EXPIRED -> return VfsConnectionException(
+                kind = ConnectionErrorKind.TLS_ERROR,
+                message = TLS_EXPIRED_MESSAGE,
+                cause = sanitizeCause(error, secret)
+            )
+            TlsFailureKind.UNTRUSTED -> return VfsConnectionException(
+                kind = ConnectionErrorKind.TLS_ERROR,
+                message = TLS_UNTRUSTED_MESSAGE,
+                cause = sanitizeCause(error, secret)
+            )
+            TlsFailureKind.PROTOCOL -> return VfsConnectionException(
+                kind = ConnectionErrorKind.TLS_ERROR,
+                message = TLS_PROTOCOL_MISMATCH_MESSAGE,
+                cause = sanitizeCause(error, secret)
+            )
+            TlsFailureKind.OTHER -> Unit
         }
         val kind = when {
             causes.any { it is SSLException || it is CertificateException } -> ConnectionErrorKind.TLS_ERROR
@@ -268,6 +299,10 @@ class CommonsNetFtpConnector internal constructor(
      * Conscrypt, dan OkHttp (`Hostname <host> not verified`), serta frasa `hostname`/`host name`
      * yang dipasangkan dengan `does not match`. Substring generik `does not match` tanpa kata kunci
      * host tidak dicocokkan agar error sertifikat lain tidak salah label.
+     *
+     * Untuk pola Android/Conscrypt `No subjectAltNames on the certificate match` (terbukti dari
+     * probe Android QA-H), lihat [isAndroidNoSanMismatch] yang memeriksa konteks seluruh rantai
+     * agar error self-signed dan sertifikat kadaluarsa tetap dipetakan ke kategori masing-masing.
      */
     internal fun isHostnameMismatchCause(t: Throwable): Boolean {
         if (t is HostnameMismatchException) return true
@@ -294,6 +329,41 @@ class CommonsNetFtpConnector internal constructor(
                 hostDoesNotMatchPattern.containsMatchIn(message)
         }
         return false
+    }
+
+    /**
+     * Mengenali kegagalan hostname mismatch dan IP tanpa SAN di Android (Conscrypt) yang
+     * menghasilkan rantai `SSLHandshakeException <- CertificateException` dengan pesan
+     * `No subjectAltNames on the certificate match` (terbukti dari probe Android QA-H).
+     *
+     * Hanya berlaku bila rantai [causes] tidak memuat [CertPathValidatorException],
+     * [CertPathBuilderException], [CertificateExpiredException], atau
+     * [CertificateNotYetValidException], sehingga sertifikat self-signed maupun kadaluarsa/belum
+     * berlaku tidak pernah salah dipetakan sebagai hostname mismatch.
+     */
+    internal fun isAndroidNoSanMismatch(causes: List<Throwable>): Boolean {
+        if (
+            causes.any {
+                it is CertPathValidatorException ||
+                    it is CertPathBuilderException ||
+                    it is CertificateExpiredException ||
+                    it is CertificateNotYetValidException
+            }
+        ) {
+            return false
+        }
+        return causes.any { t ->
+            if (
+                t is CertificateException ||
+                t is SSLHandshakeException ||
+                t is javax.net.ssl.SSLPeerUnverifiedException
+            ) {
+                val message = t.message ?: return@any false
+                ANDROID_NO_SAN_MATCH_REGEX.containsMatchIn(message)
+            } else {
+                false
+            }
+        }
     }
 
     private fun isTooManyConnectionsCause(t: Throwable): Boolean {
@@ -332,9 +402,14 @@ class CommonsNetFtpConnector internal constructor(
     }
 
     private companion object {
+        const val TAG = "CommonsNetFtpConnector"
         const val MAX_CAUSE_DEPTH = 16
         const val TOO_MANY_CONNECTIONS_MESSAGE =
             "Server menolak koneksi tambahan (batas koneksi per IP)"
+        val ANDROID_NO_SAN_MATCH_REGEX = Regex(
+            """no\s+subjectaltnames\s+on\s+the\s+certificate\s+match""",
+            RegexOption.IGNORE_CASE
+        )
     }
 }
 
