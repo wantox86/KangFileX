@@ -1,0 +1,169 @@
+package com.wantox86.kangfilex.data.ftp
+
+import org.junit.Assert.assertEquals
+import org.junit.Test
+import java.io.IOException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.security.cert.CertPathBuilderException
+import java.security.cert.CertPathValidatorException
+import java.security.cert.CertificateException
+import java.security.cert.CertificateExpiredException
+import java.security.cert.CertificateNotYetValidException
+import java.security.cert.PKIXReason
+import javax.net.ssl.SSLHandshakeException
+
+class TlsFailureClassifierTest {
+
+    private fun collectCauses(root: Throwable): List<Throwable> {
+        val result = ArrayList<Throwable>(4)
+        var current: Throwable? = root
+        var depth = 0
+        while (current != null && depth < 16 && !result.contains(current)) {
+            result.add(current)
+            current = current.cause
+            depth++
+        }
+        return result
+    }
+
+    @Test
+    fun certificateExpiredExceptionClassifiesAsExpired() {
+        val error = CertificateExpiredException("NotAfter: Fri Jan 31 00:00:00 UTC 2020")
+
+        assertEquals(TlsFailureKind.EXPIRED, TlsFailureClassifier.classify(collectCauses(error)))
+    }
+
+    @Test
+    fun certificateNotYetValidExceptionClassifiesAsExpired() {
+        val error = CertificateNotYetValidException("NotBefore: Fri Jan 31 00:00:00 UTC 2099")
+
+        assertEquals(TlsFailureKind.EXPIRED, TlsFailureClassifier.classify(collectCauses(error)))
+    }
+
+    @Test
+    fun certPathValidatorExceptionWithExpiredAndNotYetValidReasonsClassifyAsExpired() {
+        val expiredCause = CertificateExpiredException("NotAfter: Fri Jan 31 00:00:00 UTC 2020")
+        val expired = CertPathValidatorException(
+            "validity check failed",
+            expiredCause,
+            null,
+            -1,
+            CertPathValidatorException.BasicReason.EXPIRED
+        )
+        val notYetValid = CertPathValidatorException(
+            "validity check failed",
+            null,
+            null,
+            -1,
+            CertPathValidatorException.BasicReason.NOT_YET_VALID
+        )
+
+        assertEquals(TlsFailureKind.EXPIRED, TlsFailureClassifier.classify(collectCauses(expired)))
+        assertEquals(TlsFailureKind.EXPIRED, TlsFailureClassifier.classify(collectCauses(notYetValid)))
+    }
+
+    @Test
+    fun sslHandshakeWrappingCertificateExceptionWithNotAfterMessageClassifiesAsExpired() {
+        val error = SSLHandshakeException("handshake").apply {
+            initCause(CertificateException("NotAfter: Fri Jan 31 00:00:00 UTC 2020"))
+        }
+
+        assertEquals(TlsFailureKind.EXPIRED, TlsFailureClassifier.classify(collectCauses(error)))
+    }
+
+    @Test
+    fun certificateExceptionWithPkixPathBuildingFailedClassifiesAsUntrusted() {
+        val error = CertificateException(
+            "PKIX path building failed: sun.security.provider.certpath.SunCertPathBuilderException: " +
+                "unable to find valid certification path to requested target"
+        )
+
+        assertEquals(TlsFailureKind.UNTRUSTED, TlsFailureClassifier.classify(collectCauses(error)))
+    }
+
+    @Test
+    fun certPathBuilderExceptionInsideSslHandshakeClassifiesAsUntrusted() {
+        val error = SSLHandshakeException("Handshake failed").apply {
+            initCause(CertPathBuilderException("x"))
+        }
+
+        assertEquals(TlsFailureKind.UNTRUSTED, TlsFailureClassifier.classify(collectCauses(error)))
+    }
+
+    @Test
+    fun certPathValidatorExceptionWithNoTrustAnchorOrMessageOnlyClassifiesAsUntrusted() {
+        val withReason = CertPathValidatorException(
+            "Trust anchor for certification path not found.",
+            null,
+            null,
+            -1,
+            PKIXReason.NO_TRUST_ANCHOR
+        )
+        val messageOnly = CertPathValidatorException("Trust anchor for certification path not found.")
+
+        assertEquals(TlsFailureKind.UNTRUSTED, TlsFailureClassifier.classify(collectCauses(withReason)))
+        assertEquals(TlsFailureKind.UNTRUSTED, TlsFailureClassifier.classify(collectCauses(messageOnly)))
+    }
+
+    @Test
+    fun nonTlsAndGenericTlsErrorsClassifyAsOther() {
+        assertEquals(
+            TlsFailureKind.OTHER,
+            TlsFailureClassifier.classify(collectCauses(SocketException("Connection reset")))
+        )
+        assertEquals(
+            TlsFailureKind.OTHER,
+            TlsFailureClassifier.classify(collectCauses(SocketTimeoutException("Read timed out")))
+        )
+        assertEquals(
+            TlsFailureKind.OTHER,
+            TlsFailureClassifier.classify(collectCauses(IOException("certificate expired")))
+        )
+        assertEquals(
+            TlsFailureKind.OTHER,
+            TlsFailureClassifier.classify(collectCauses(IOException("PKIX path building failed")))
+        )
+        assertEquals(
+            TlsFailureKind.OTHER,
+            TlsFailureClassifier.classify(collectCauses(SSLHandshakeException("Handshake failed")))
+        )
+        assertEquals(
+            TlsFailureKind.OTHER,
+            TlsFailureClassifier.classify(collectCauses(CertificateException("Signature does not match")))
+        )
+        assertEquals(
+            TlsFailureKind.OTHER,
+            TlsFailureClassifier.classify(
+                collectCauses(
+                    CertPathValidatorException(
+                        "revoked",
+                        null,
+                        null,
+                        -1,
+                        CertPathValidatorException.BasicReason.REVOKED
+                    )
+                )
+            )
+        )
+        assertEquals(TlsFailureKind.OTHER, TlsFailureClassifier.classify(emptyList()))
+    }
+
+    @Test
+    fun expiredTakesPrecedenceOverUntrustedInSameCauseChain() {
+        val expiredCause = CertPathValidatorException(
+            "validity check failed",
+            null,
+            null,
+            -1,
+            CertPathValidatorException.BasicReason.EXPIRED
+        )
+        val wrapped = SSLHandshakeException(
+            "PKIX path building failed: unable to find valid certification path"
+        ).apply {
+            initCause(expiredCause)
+        }
+
+        assertEquals(TlsFailureKind.EXPIRED, TlsFailureClassifier.classify(collectCauses(wrapped)))
+    }
+}

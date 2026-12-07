@@ -131,6 +131,10 @@ fun FTPFile.toFtpEntry(): FtpEntry? {
 }
 
 internal const val TLS_HOSTNAME_MISMATCH_MESSAGE = "Nama server tidak cocok dengan sertifikat"
+internal const val TLS_UNTRUSTED_MESSAGE =
+    "Sertifikat server tidak dipercaya (self-signed atau CA tidak dikenal)"
+internal const val TLS_EXPIRED_MESSAGE =
+    "Sertifikat server sudah kadaluarsa atau belum berlaku"
 
 class CommonsNetFtpConnector internal constructor(
     private val baseTrustManager: X509TrustManager?
@@ -248,6 +252,19 @@ class CommonsNetFtpConnector internal constructor(
                 message = TLS_HOSTNAME_MISMATCH_MESSAGE,
                 cause = sanitizeCause(error, secret)
             )
+        }
+        when (TlsFailureClassifier.classify(causes)) {
+            TlsFailureKind.EXPIRED -> return VfsConnectionException(
+                kind = ConnectionErrorKind.TLS_ERROR,
+                message = TLS_EXPIRED_MESSAGE,
+                cause = sanitizeCause(error, secret)
+            )
+            TlsFailureKind.UNTRUSTED -> return VfsConnectionException(
+                kind = ConnectionErrorKind.TLS_ERROR,
+                message = TLS_UNTRUSTED_MESSAGE,
+                cause = sanitizeCause(error, secret)
+            )
+            TlsFailureKind.OTHER -> Unit
         }
         val kind = when {
             causes.any { it is SSLException || it is CertificateException } -> ConnectionErrorKind.TLS_ERROR

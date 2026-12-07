@@ -6,7 +6,12 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Test
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.security.cert.CertPathBuilderException
+import java.security.cert.CertPathValidatorException
 import java.security.cert.CertificateException
+import java.security.cert.PKIXReason
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLPeerUnverifiedException
 
@@ -56,25 +61,25 @@ class FtpTlsErrorMappingTest {
     }
 
     @Test
-    fun untrustedCertificatePkixFailureMapsToGeneralTlsError() {
+    fun untrustedCertificatePkixFailureMapsToUntrustedTlsMessage() {
         val certError = CertificateException("PKIX path building failed: unable to find valid certification path")
 
         val mapped = connector.mapConnectException(certError, secret = null)
 
         assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
-        assertEquals(VfsConnectionException.defaultMessage(ConnectionErrorKind.TLS_ERROR), mapped.message)
+        assertEquals(TLS_UNTRUSTED_MESSAGE, mapped.message)
         assertNotEquals(TLS_HOSTNAME_MISMATCH_MESSAGE, mapped.message)
         assertFalse(mapped.message.orEmpty().contains("PKIX"))
     }
 
     @Test
-    fun expiredCertificateHandshakeFailureMapsToGeneralTlsError() {
+    fun expiredCertificateHandshakeFailureMapsToExpiredTlsMessage() {
         val expired = SSLHandshakeException("NotAfter expired: CN=expired.example")
 
         val mapped = connector.mapConnectException(expired, secret = null)
 
         assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
-        assertEquals(VfsConnectionException.defaultMessage(ConnectionErrorKind.TLS_ERROR), mapped.message)
+        assertEquals(TLS_EXPIRED_MESSAGE, mapped.message)
         assertNotEquals(TLS_HOSTNAME_MISMATCH_MESSAGE, mapped.message)
         assertFalse(mapped.message.orEmpty().contains("expired.example"))
     }
@@ -127,14 +132,15 @@ class FtpTlsErrorMappingTest {
     }
 
     @Test
-    fun expiredCertificateExceptionMapsToGeneralTlsError() {
+    fun expiredCertificateExceptionMapsToExpiredTlsMessage() {
         val expired = CertificateException("NotAfter: Thu Jan 01 00:00:00 UTC 2020 certificate expired")
 
         val mapped = connector.mapConnectException(expired, secret = null)
 
         assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
-        assertEquals(VfsConnectionException.defaultMessage(ConnectionErrorKind.TLS_ERROR), mapped.message)
+        assertEquals(TLS_EXPIRED_MESSAGE, mapped.message)
         assertNotEquals(TLS_HOSTNAME_MISMATCH_MESSAGE, mapped.message)
+        assertFalse(mapped.message.orEmpty().contains("NotAfter"))
     }
 
     @Test
@@ -157,5 +163,68 @@ class FtpTlsErrorMappingTest {
         assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
         assertEquals(VfsConnectionException.defaultMessage(ConnectionErrorKind.TLS_ERROR), mapped.message)
         assertNotEquals(TLS_HOSTNAME_MISMATCH_MESSAGE, mapped.message)
+    }
+
+    @Test
+    fun hostnameMismatchTakesPrecedenceOverUntrustedCertPathBuilderException() {
+        val certHost = "ftp.rahasia.example"
+        val untrusted = CertPathBuilderException("unable to find valid certification path")
+        val mismatch = HostnameMismatchException("Sertifikat server tidak cocok dengan host '$certHost'").apply {
+            initCause(untrusted)
+        }
+        val handshake = SSLHandshakeException("Handshake failed").apply { initCause(mismatch) }
+
+        val mapped = connector.mapConnectException(handshake, secret = null)
+
+        assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
+        assertEquals(TLS_HOSTNAME_MISMATCH_MESSAGE, mapped.message)
+        assertFalse(mapped.message.orEmpty().contains(certHost))
+    }
+
+    @Test
+    fun sslHandshakeWithNoTrustAnchorMapsToUntrustedTlsMessage() {
+        val validatorError = CertPathValidatorException(
+            "Trust anchor for certification path not found.",
+            null,
+            null,
+            -1,
+            PKIXReason.NO_TRUST_ANCHOR
+        )
+        val handshake = SSLHandshakeException("Handshake failed").apply { initCause(validatorError) }
+
+        val mapped = connector.mapConnectException(handshake, secret = null)
+
+        assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
+        assertEquals(TLS_UNTRUSTED_MESSAGE, mapped.message)
+        assertFalse(mapped.message.orEmpty().contains("Trust anchor"))
+    }
+
+    @Test
+    fun certPathValidatorExpiredMapsToExpiredTlsMessage() {
+        val validatorError = CertPathValidatorException(
+            "validity check failed",
+            null,
+            null,
+            -1,
+            CertPathValidatorException.BasicReason.EXPIRED
+        )
+        val handshake = SSLHandshakeException("Handshake failed").apply { initCause(validatorError) }
+
+        val mapped = connector.mapConnectException(handshake, secret = null)
+
+        assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
+        assertEquals(TLS_EXPIRED_MESSAGE, mapped.message)
+        assertFalse(mapped.message.orEmpty().contains("validity check failed"))
+    }
+
+    @Test
+    fun nonTlsNetworkErrorsKeepTimeoutAndUnreachableMapping() {
+        val timeout = connector.mapConnectException(SocketTimeoutException("Read timed out"), secret = null)
+        val unreachable = connector.mapConnectException(ConnectException("Connection refused"), secret = null)
+
+        assertEquals(ConnectionErrorKind.TIMEOUT, timeout.kind)
+        assertEquals(VfsConnectionException.defaultMessage(ConnectionErrorKind.TIMEOUT), timeout.message)
+        assertEquals(ConnectionErrorKind.UNREACHABLE, unreachable.kind)
+        assertEquals(VfsConnectionException.defaultMessage(ConnectionErrorKind.UNREACHABLE), unreachable.message)
     }
 }
