@@ -28,7 +28,9 @@ import com.wantox86.kangfilex.presentation.model.FileOpDialogState
 import com.wantox86.kangfilex.presentation.model.MainUiState
 import com.wantox86.kangfilex.presentation.model.PaneId
 import com.wantox86.kangfilex.presentation.model.PaneUiState
+import com.wantox86.kangfilex.presentation.model.PendingServerAction
 import com.wantox86.kangfilex.presentation.model.RootNetworkSection
+import com.wantox86.kangfilex.presentation.model.ServerActionKind
 import com.wantox86.kangfilex.presentation.model.ServerConnectionStatus
 import com.wantox86.kangfilex.presentation.model.ServerFormState
 import com.wantox86.kangfilex.presentation.model.ServerUiItem
@@ -45,6 +47,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -78,6 +81,8 @@ class DualPaneViewModel(
 
     val transferState: StateFlow<TransferUiState> = transferQueueManager.state
 
+    val serversInUse: StateFlow<Set<String>> = transferQueueManager.providersInUse
+
     private val _events = MutableSharedFlow<UiEvent>(extraBufferCapacity = 16)
     val events: SharedFlow<UiEvent> = _events.asSharedFlow()
 
@@ -100,9 +105,20 @@ class DualPaneViewModel(
                     serverRepository.observeServers(),
                     providerRegistry.connectedServerIds,
                     connectingIds
-                ) { _, _, _ -> Unit }.collect {
-                    rebuildServerState()
-                }
+                ) { _, _, _ -> Unit }
+                    .catch { error ->
+                        if (error is CancellationException) throw error
+                        _events.tryEmit(UiEvent.ShowSnackbar("Gagal memuat daftar server"))
+                    }
+                    .collect {
+                        try {
+                            rebuildServerState()
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Exception) {
+                            _events.tryEmit(UiEvent.ShowSnackbar("Gagal memuat daftar server"))
+                        }
+                    }
             }
         }
     }
@@ -529,6 +545,50 @@ class DualPaneViewModel(
         _uiState.update { it.copy(serverForm = null) }
     }
 
+    fun onServerDeleteRequested(serverId: String) {
+        _uiState.update { state ->
+            if (state.servers.none { it.config.id == serverId }) {
+                state
+            } else {
+                state.copy(pendingServerAction = PendingServerAction(serverId, ServerActionKind.DELETE))
+            }
+        }
+    }
+
+    fun onServerDisconnectRequested(serverId: String) {
+        if (isServerInUseByTransfer(serverId)) {
+            _uiState.update {
+                it.copy(pendingServerAction = PendingServerAction(serverId, ServerActionKind.DISCONNECT))
+            }
+        } else {
+            onServerDisconnect(serverId)
+        }
+    }
+
+    fun onServerEditRequested(serverId: String) {
+        if (isServerInUseByTransfer(serverId)) {
+            _uiState.update {
+                it.copy(pendingServerAction = PendingServerAction(serverId, ServerActionKind.EDIT))
+            }
+        } else {
+            onEditServerClick(serverId)
+        }
+    }
+
+    fun onServerActionConfirm() {
+        val pending = _uiState.value.pendingServerAction ?: return
+        _uiState.update { it.copy(pendingServerAction = null) }
+        when (pending.kind) {
+            ServerActionKind.DELETE -> deleteServer(pending.serverId)
+            ServerActionKind.DISCONNECT -> onServerDisconnect(pending.serverId)
+            ServerActionKind.EDIT -> onEditServerClick(pending.serverId)
+        }
+    }
+
+    fun onServerActionDismiss() {
+        _uiState.update { it.copy(pendingServerAction = null) }
+    }
+
     suspend fun testServerConnection(config: ServerConfig, password: String?): ServerTestResult {
         val factory = providerFactory
             ?: return ServerTestResult.Failure(
@@ -660,24 +720,31 @@ class DualPaneViewModel(
     }
 
     /** Selaraskan status `connected` + root server dengan registry tanpa menyentuh DB (jalur gagal). */
-    private fun syncServerStatusFromRegistry() {
+    private suspend fun syncServerStatusFromRegistry() {
         val registry = providerRegistry ?: return
-        val connecting = connectingIds.value
-        val items = _uiState.value.servers.map { item ->
-            val status = when {
-                item.config.id in connecting -> ServerConnectionStatus.CONNECTING
-                registry.isServerConnected(item.config.id) -> ServerConnectionStatus.CONNECTED
-                else -> ServerConnectionStatus.DISCONNECTED
+        rebuildMutex.withLock {
+            val connecting = connectingIds.value
+            val items = _uiState.value.servers.map { item ->
+                val status = when {
+                    item.config.id in connecting -> ServerConnectionStatus.CONNECTING
+                    registry.isServerConnected(item.config.id) -> ServerConnectionStatus.CONNECTED
+                    else -> ServerConnectionStatus.DISCONNECTED
+                }
+                item.copy(status = status)
             }
-            item.copy(status = status)
+            val connectedRoots = items
+                .filter { registry.isServerConnected(it.config.id) }
+                .map { ServerRootInfo(it.config) }
+            _uiState.update { state ->
+                val pending = state.pendingServerAction?.takeIf { action ->
+                    items.any { it.config.id == action.serverId }
+                }
+                state.copy(servers = items, pendingServerAction = pending)
+            }
+            leftTree.setServerRoots(connectedRoots)
+            rightTree.setServerRoots(connectedRoots)
+            syncBothPanes()
         }
-        val connectedRoots = items
-            .filter { registry.isServerConnected(it.config.id) }
-            .map { ServerRootInfo(it.config) }
-        _uiState.update { it.copy(servers = items) }
-        leftTree.setServerRoots(connectedRoots)
-        rightTree.setServerRoots(connectedRoots)
-        syncBothPanes()
     }
 
     fun saveServer(config: ServerConfig, password: String?, onSaved: () -> Unit = {}) {
@@ -760,7 +827,12 @@ class DualPaneViewModel(
         val connectedRoots = configs
             .filter { registry.isServerConnected(it.id) }
             .map(::ServerRootInfo)
-        _uiState.update { it.copy(servers = items) }
+        _uiState.update { state ->
+            val pending = state.pendingServerAction?.takeIf { action ->
+                items.any { it.config.id == action.serverId }
+            }
+            state.copy(servers = items, pendingServerAction = pending)
+        }
         leftTree.setServerRoots(connectedRoots)
         rightTree.setServerRoots(connectedRoots)
         syncBothPanes()

@@ -1,6 +1,7 @@
 package com.wantox86.kangfilex.data.ftp
 
 import android.util.Log
+import com.wantox86.kangfilex.data.net.HostNames
 import com.wantox86.kangfilex.domain.model.ProtocolType
 import com.wantox86.kangfilex.domain.model.ServerConfig
 import com.wantox86.kangfilex.domain.vfs.ConnectionErrorKind
@@ -26,8 +27,11 @@ import java.net.UnknownHostException
 import java.nio.file.FileAlreadyExistsException
 import java.security.GeneralSecurityException
 import java.security.KeyStore
+import java.security.cert.CertificateException
+import java.text.Normalizer
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLException
+import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
@@ -73,26 +77,28 @@ object FtpClientFactory {
      * Untuk FTPES dan FTPS:
      * - `isEndpointCheckingEnabled = true` hanya melindungi kanal kontrol (`sslNegotiation`).
      * - Kanal data dilindungi oleh [HostBoundTrustManager] yang mengikat validasi sertifikat
-     *   pada hostname kontrol (`config.host.trim()`) di atas [baseTrustManager] (default: trust
+     *   pada hostname kontrol dalam bentuk ASCII/ACE di atas [baseTrustManager] (default: trust
      *   manager platform).
      */
     fun create(
         config: ServerConfig,
         baseTrustManager: X509TrustManager? = null
     ): FTPClient {
+        val asciiHost = HostNames.toAscii(config.host.trim())
+            ?: throw IllegalArgumentException("Host server tidak valid")
         val client: FTPClient = when (config.protocol) {
             ProtocolType.FTP -> FTPClient()
             ProtocolType.FTPES -> TrackingFtpsClient(false).apply {
                 trustManager = HostBoundTrustManager(
                     delegate = baseTrustManager ?: platformTrustManager(),
-                    expectedHost = config.host.trim()
+                    expectedHost = asciiHost
                 )
                 isEndpointCheckingEnabled = true
             }
             ProtocolType.FTPS -> TrackingFtpsClient(true).apply {
                 trustManager = HostBoundTrustManager(
                     delegate = baseTrustManager ?: platformTrustManager(),
-                    expectedHost = config.host.trim()
+                    expectedHost = asciiHost
                 )
                 isEndpointCheckingEnabled = true
             }
@@ -133,13 +139,18 @@ class CommonsNetFtpConnector internal constructor(
     constructor() : this(null)
 
     override fun open(config: ServerConfig, secret: String?): FtpConnection {
-        val host = config.host.trim()
-        if (host.isEmpty()) {
+        val rawHost = config.host.trim()
+        if (rawHost.isEmpty()) {
             throw VfsConnectionException(
                 ConnectionErrorKind.CONFIG_INVALID,
                 "Host server belum diisi"
             )
         }
+        val asciiHost = HostNames.toAscii(rawHost)
+            ?: throw VfsConnectionException(
+                ConnectionErrorKind.CONFIG_INVALID,
+                "Host server tidak valid"
+            )
         val client = try {
             FtpClientFactory.create(config, baseTrustManager)
         } catch (e: IllegalArgumentException) {
@@ -158,7 +169,7 @@ class CommonsNetFtpConnector internal constructor(
         val port = if (config.port > 0) config.port else config.protocol.defaultPort
 
         try {
-            client.connect(host, port)
+            client.connect(asciiHost, port)
             if (client.replyCode == FTPReply.SERVICE_NOT_AVAILABLE) {
                 throw VfsConnectionException(
                     ConnectionErrorKind.UNREACHABLE,
@@ -222,7 +233,7 @@ class CommonsNetFtpConnector internal constructor(
         }
     }
 
-    private fun mapConnectException(error: Throwable, secret: String?): VfsConnectionException {
+    internal fun mapConnectException(error: Throwable, secret: String?): VfsConnectionException {
         val causes = collectCauses(error)
         if (causes.any { isTooManyConnectionsCause(it) }) {
             return VfsConnectionException(
@@ -231,7 +242,7 @@ class CommonsNetFtpConnector internal constructor(
                 cause = sanitizeCause(error, secret)
             )
         }
-        if (causes.any { it is HostnameMismatchException }) {
+        if (causes.any { isHostnameMismatchCause(it) }) {
             return VfsConnectionException(
                 kind = ConnectionErrorKind.TLS_ERROR,
                 message = TLS_HOSTNAME_MISMATCH_MESSAGE,
@@ -239,7 +250,7 @@ class CommonsNetFtpConnector internal constructor(
             )
         }
         val kind = when {
-            causes.any { it is SSLException } -> ConnectionErrorKind.TLS_ERROR
+            causes.any { it is SSLException || it is CertificateException } -> ConnectionErrorKind.TLS_ERROR
             causes.any { isTimeoutCause(it) } -> ConnectionErrorKind.TIMEOUT
             causes.any { isUnreachableCause(it) } -> ConnectionErrorKind.UNREACHABLE
             else -> ConnectionErrorKind.UNKNOWN
@@ -249,6 +260,40 @@ class CommonsNetFtpConnector internal constructor(
             message = VfsConnectionException.defaultMessage(kind),
             cause = sanitizeCause(error, secret)
         )
+    }
+
+    /**
+     * Mengenali kegagalan ketidakcocokan hostname sertifikat TLS dari [HostnameMismatchException]
+     * atau pola pesan spesifik milik JDK `sun.security.util.HostnameChecker` (SAN DNS/IP, fallback CN),
+     * Conscrypt, dan OkHttp (`Hostname <host> not verified`), serta frasa `hostname`/`host name`
+     * yang dipasangkan dengan `does not match`. Substring generik `does not match` tanpa kata kunci
+     * host tidak dicocokkan agar error sertifikat lain tidak salah label.
+     */
+    internal fun isHostnameMismatchCause(t: Throwable): Boolean {
+        if (t is HostnameMismatchException) return true
+        if (
+            t is CertificateException ||
+            t is SSLHandshakeException ||
+            t is javax.net.ssl.SSLPeerUnverifiedException
+        ) {
+            val message = t.message ?: return false
+            if (
+                message.contains("No subject alternative DNS name matching", ignoreCase = true) ||
+                message.contains("No subject alternative names matching IP address", ignoreCase = true) ||
+                message.contains("No subject alternative names present", ignoreCase = true) ||
+                message.contains("No name matching", ignoreCase = true)
+            ) {
+                return true
+            }
+            val conscryptOkHttpPattern = Regex("""hostname\s+\S+\s+not verified""", RegexOption.IGNORE_CASE)
+            val hostDoesNotMatchPattern = Regex(
+                """\bhost\s?name\b\s+(?:\S+\s+){0,4}does not match\b""",
+                RegexOption.IGNORE_CASE
+            )
+            return conscryptOkHttpPattern.containsMatchIn(message) ||
+                hostDoesNotMatchPattern.containsMatchIn(message)
+        }
+        return false
     }
 
     private fun isTooManyConnectionsCause(t: Throwable): Boolean {
@@ -407,6 +452,15 @@ class CommonsNetFtpConnection(
         return client.completePendingCommand()
     }
 
+    /**
+     * Memverifikasi ukuran file di server secara bertingkat: `SIZE` -> `MLST` -> listing folder induk.
+     *
+     * Pada fallback listing induk, mengembalikan `null` ("tak terbukti") bila listing kosong,
+     * nama file adalah dotfile, atau nama memuat karakter non-ASCII yang tidak cocok di listing
+     * (server dapat mengembalikan nama dengan charset/encoding berbeda seperti UTF-8 vs Latin-1
+     * atau listing terbatas). Hanya nama ASCII non-dot yang absen pada listing non-kosong yang
+     * melempar [FileNotFoundException].
+     */
     override fun size(path: String): Long? {
         val code = client.sendCommand("SIZE", path)
         if (code == FTPReply.FILE_STATUS) {
@@ -436,9 +490,7 @@ class CommonsNetFtpConnection(
         if (file != null && FTPReply.isPositiveCompletion(replyCode)) {
             return file.size.takeIf { it >= 0L }
         }
-        if (replyCode == FTPReply.FILE_UNAVAILABLE) {
-            throw FileNotFoundException("File tidak ditemukan di server: $path")
-        }
+        // Balasan 550 pada MLST bisa ambigu (mis. pembatasan izin); lanjutkan ke listing induk.
         return null
     }
 
@@ -459,9 +511,33 @@ class CommonsNetFtpConnection(
             return null
         }
 
-        val match = entries.firstOrNull { it.name == name }
-            ?: throw FileNotFoundException("File tidak ditemukan di server: $path")
-        return if (!match.isDirectory && match.size > 0L) match.size else null
+        val match = findMatchingEntry(entries, name)
+        if (match == null) {
+            if (entries.isEmpty() || name.startsWith('.') || name.any { it.code > 0x7F }) {
+                return null
+            }
+            throw FileNotFoundException("File tidak ditemukan di server: $path")
+        }
+
+        if (match.isDirectory) return null
+        if (match.size > 0L) return match.size
+
+        // Ukuran 0 di listing hanya dipercaya bila ada file lain berukuran > 0 sebagai bukti pelaporan ukuran.
+        val hasOtherSizedFile = entries.any { it !== match && !it.isDirectory && it.size > 0L }
+        return if (hasOtherSizedFile) 0L else null
+    }
+
+    private fun findMatchingEntry(entries: List<FtpEntry>, name: String): FtpEntry? {
+        entries.firstOrNull { it.name == name }?.let { return it }
+        entries.firstOrNull { it.name.equals(name, ignoreCase = true) }?.let { return it }
+        val normalizedTarget = Normalizer.normalize(name, Normalizer.Form.NFC)
+        entries.firstOrNull {
+            Normalizer.normalize(it.name, Normalizer.Form.NFC) == normalizedTarget
+        }?.let { return it }
+        return entries.firstOrNull {
+            Normalizer.normalize(it.name, Normalizer.Form.NFC)
+                .equals(normalizedTarget, ignoreCase = true)
+        }
     }
 
     /**
@@ -472,7 +548,8 @@ class CommonsNetFtpConnection(
      * [DATA_DRAIN_READ_TIMEOUT_MS] = 40 ms, [DATA_DRAIN_MAX_ITERATIONS] = 2,
      * [DATA_DRAIN_MAX_DURATION_NANOS] = 150 ms) dan no-op untuk FTP biasa / bukan [SSLSocket] /
      * soket tertutup. Jaring pengaman sebenarnya terhadap upload terpotong adalah verifikasi
-     * pasca-upload SIZE -> MLST -> listing induk di `FtpOutputStream.close()`.
+     * pasca-upload konservatif SIZE -> MLST -> listing induk di `FtpOutputStream.close()`
+     * (menghapus file remote hanya saat ketidakcocokan ukuran terbukti).
      */
     override fun prepareDataClose() {
         val socket = (client as? TrackingFtpsClient)?.lastDataSocket as? SSLSocket ?: return

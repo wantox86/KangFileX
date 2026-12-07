@@ -242,4 +242,36 @@ class ServerFormValidationTest {
         assertFalse(ftpUri.contains("secretUser"))
         assertFalse(ftpUri.contains("@"))
     }
+
+    @Test
+    fun validateAcceptsValidUnicodeHostAndRejectsInvalidHost() {
+        val unicodeValid = ServerFormValidation.validate(ftpInput(host = "büro.example"))
+        assertFalse(unicodeValid.hasErrors)
+        assertNull(unicodeValid.host)
+
+        val unicodeJp = ServerFormValidation.validate(smbInput(host = "例え.jp"))
+        assertFalse(unicodeJp.hasErrors)
+        assertNull(unicodeJp.host)
+
+        // buildConfig tetap menyimpan host Unicode sebagaimana diketik pengguna
+        val built = ServerFormValidation.buildConfig(
+            input = ftpInput(host = "  büro.example  "),
+            id = "ftp-idn",
+            existing = null
+        )
+        assertEquals("büro.example", built.host)
+
+        val invalidHosts = listOf(
+            "foo bar.example",
+            "http://example.com",
+            "user@example.com",
+            "a".repeat(64) + ".example",
+            "example.com\u0000.evil"
+        )
+        for (badHost in invalidHosts) {
+            val errors = ServerFormValidation.validate(ftpInput(host = badHost))
+            assertTrue("Host '$badHost' seharusnya ditolak", errors.hasErrors)
+            assertEquals("Host tidak valid", errors.host)
+        }
+    }
 }

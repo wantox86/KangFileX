@@ -7,8 +7,9 @@ import com.wantox86.kangfilex.domain.vfs.VfsProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -124,7 +125,7 @@ class TransferQueueManagerDisconnectTest {
             assertTrue("Cleanup delete harus terjadi sebelum disconnect: $events", deleteIdx < disconnectIdx)
         } finally {
             allowResume.countDown()
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
     }
 
@@ -255,7 +256,7 @@ class TransferQueueManagerDisconnectTest {
             assertTrue(otherProvider.exists("/dst/other2.txt"))
         } finally {
             releaseOther.countDown()
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
     }
 
@@ -323,8 +324,12 @@ class TransferQueueManagerDisconnectTest {
             assertTrue(cancelResultRef.get())
             assertTrue(remoteProvider.exists("/dst/stuck.bin"))
         } finally {
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
+    }
+
+    private suspend fun CoroutineScope.shutdownAndJoin() {
+        coroutineContext[Job]!!.cancelAndJoin()
     }
 
     private fun collectOutcomes(

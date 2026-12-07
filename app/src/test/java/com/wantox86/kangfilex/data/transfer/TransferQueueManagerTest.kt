@@ -10,8 +10,9 @@ import com.wantox86.kangfilex.domain.vfs.VfsProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -80,7 +81,7 @@ class TransferQueueManagerTest {
             assertFalse(idleState.isProgressDialogVisible)
             assertArrayEquals(payload, File(dstDir, "doc.txt").readBytes())
         } finally {
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
     }
 
@@ -153,7 +154,7 @@ class TransferQueueManagerTest {
             assertEquals("kedua", File(dstDir, "second.txt").readText())
         } finally {
             allowFirstFinish.countDown()
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
     }
 
@@ -202,7 +203,7 @@ class TransferQueueManagerTest {
             assertEquals("LAMA", existingDest.readText())
             assertEquals("BARU", File(dstDir, "report (1).txt").readText())
         } finally {
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
     }
 
@@ -275,7 +276,7 @@ class TransferQueueManagerTest {
             assertEquals("tetap-jalan", File(dstDir, "next.txt").readText())
         } finally {
             releaseWrite.countDown()
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
     }
 
@@ -328,7 +329,7 @@ class TransferQueueManagerTest {
             assertFalse(File(dstDir, "slow_immediate.bin").exists())
         } finally {
             releaseWrite.countDown()
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
     }
 
@@ -403,7 +404,7 @@ class TransferQueueManagerTest {
             manager.cancelActive()
         } finally {
             releaseWrite.countDown()
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
     }
 
@@ -449,7 +450,7 @@ class TransferQueueManagerTest {
             assertTrue(existingDest.exists())
             assertEquals("LAMA", existingDest.readText())
         } finally {
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
     }
 
@@ -501,7 +502,7 @@ class TransferQueueManagerTest {
             withTimeout(5_000) { manager.state.first { !it.isBusy } }
             assertEquals("sukses", File(dstDir, "ok.txt").readText())
         } finally {
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
     }
 
@@ -603,7 +604,7 @@ class TransferQueueManagerTest {
             releaseJob1Chunk1.countDown()
             releaseJob1Chunk2.countDown()
             releaseJob2.countDown()
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
     }
 
@@ -638,7 +639,7 @@ class TransferQueueManagerTest {
             assertEquals("job-fast", outcome?.jobId)
             assertNull(manager.pollNotificationOutcome())
         } finally {
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
     }
 
@@ -685,7 +686,7 @@ class TransferQueueManagerTest {
             assertEquals("job-notif-2", secondOutcome?.jobId)
             assertNull(manager.pollNotificationOutcome())
         } finally {
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
     }
 
@@ -738,7 +739,7 @@ class TransferQueueManagerTest {
             assertNull(manager.pollNotificationOutcome())
         } finally {
             releaseWrite.countDown()
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
     }
 
@@ -805,7 +806,7 @@ class TransferQueueManagerTest {
             assertEquals("job-signal-3", thirdPolled?.jobId)
             assertNull(manager.pollNotificationOutcome())
         } finally {
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
     }
 
@@ -844,7 +845,7 @@ class TransferQueueManagerTest {
             assertTrue(File(dstDir, "idle_next.txt").exists())
             assertEquals("tetap-jalan", File(dstDir, "idle_next.txt").readText())
         } finally {
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
     }
 
@@ -883,7 +884,7 @@ class TransferQueueManagerTest {
             assertTrue(File(dstDir, "idle_all_next.txt").exists())
             assertEquals("tetap-sukses", File(dstDir, "idle_all_next.txt").readText())
         } finally {
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
     }
 
@@ -962,7 +963,7 @@ class TransferQueueManagerTest {
             assertEquals("harus-selesai", File(dstDir, "job_b.txt").readText())
         } finally {
             releaseWrite.countDown()
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
     }
 
@@ -1018,7 +1019,7 @@ class TransferQueueManagerTest {
                 assertTrue(File(dstDir, "next_$i.txt").exists())
             }
         } finally {
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
     }
 
@@ -1094,7 +1095,7 @@ class TransferQueueManagerTest {
             assertNull(idleState.pendingConflict)
             assertEquals("LAMA", existingDest.readText())
         } finally {
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
     }
 
@@ -1117,8 +1118,12 @@ class TransferQueueManagerTest {
 
             assertEquals(initialState, manager.state.value)
         } finally {
-            managerScope.cancel()
+            managerScope.shutdownAndJoin()
         }
+    }
+
+    private suspend fun CoroutineScope.shutdownAndJoin() {
+        coroutineContext[Job]!!.cancelAndJoin()
     }
 
     private fun collectOutcomes(

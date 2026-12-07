@@ -16,6 +16,7 @@ import com.hierynomus.smbj.session.Session
 import com.hierynomus.smbj.share.DiskEntry
 import com.hierynomus.smbj.share.DiskShare
 import com.hierynomus.smbj.share.File as SmbFile
+import com.wantox86.kangfilex.data.net.HostNames
 import com.wantox86.kangfilex.domain.model.ProtocolType
 import com.wantox86.kangfilex.domain.model.ServerConfig
 import com.wantox86.kangfilex.domain.vfs.ConnectionErrorKind
@@ -40,13 +41,18 @@ import java.util.concurrent.atomic.AtomicBoolean
 class SmbjSessionConnector : SmbSessionConnector {
 
     override fun connect(config: ServerConfig, secret: String?): SmbShareSession {
-        val host = config.host.trim()
-        if (host.isEmpty()) {
+        val rawHost = config.host.trim()
+        if (rawHost.isEmpty()) {
             throw VfsConnectionException(
                 ConnectionErrorKind.CONFIG_INVALID,
                 "Host server belum diisi"
             )
         }
+        val host = HostNames.toAscii(rawHost)
+            ?: throw VfsConnectionException(
+                ConnectionErrorKind.CONFIG_INVALID,
+                "Host server tidak valid"
+            )
         val shareName = config.shareName?.trim()?.trim('/', '\\').orEmpty()
         if (shareName.isEmpty()) {
             throw VfsConnectionException(

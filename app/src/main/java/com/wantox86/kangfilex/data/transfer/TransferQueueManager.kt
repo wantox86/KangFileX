@@ -102,6 +102,9 @@ class TransferQueueManager(
     private val _state = MutableStateFlow(TransferUiState())
     val state: StateFlow<TransferUiState> = _state.asStateFlow()
 
+    private val _providersInUse = MutableStateFlow<Set<String>>(emptySet())
+    val providersInUse: StateFlow<Set<String>> = _providersInUse.asStateFlow()
+
     private val _outcomes = MutableSharedFlow<TransferOutcome>(
         replay = 0,
         extraBufferCapacity = 32
@@ -136,6 +139,7 @@ class TransferQueueManager(
     fun enqueue(request: TransferRequest) {
         synchronized(lock) {
             queue.addLast(request)
+            publishProvidersInUseLocked()
             val shouldStartWorker = workerJob == null || workerJob?.isActive != true
             _state.update { current ->
                 current.copy(queuedCount = queue.size)
@@ -180,6 +184,7 @@ class TransferQueueManager(
         val conflictToCancel: CompletableDeferred<ConflictDecision>?
         synchronized(lock) {
             queue.clear()
+            publishProvidersInUseLocked()
             val currentActiveId = activeJobId
             if (currentActiveId != null) {
                 cancelRequestedJobId = currentActiveId
@@ -251,6 +256,7 @@ class TransferQueueManager(
                 _state.update { current ->
                     current.copy(queuedCount = queue.size)
                 }
+                publishProvidersInUseLocked()
             }
 
             val currentActive = activeRequest
@@ -298,6 +304,31 @@ class TransferQueueManager(
         return effectiveDestProviderId == providerId
     }
 
+    private fun publishProvidersInUseLocked() {
+        val current = activeRequest
+        if (current == null && queue.isEmpty()) {
+            _providersInUse.value = emptySet()
+            return
+        }
+        val inUse = LinkedHashSet<String>()
+        if (current != null) {
+            addProviderIdsOf(current, inUse)
+        }
+        for (queued in queue) {
+            addProviderIdsOf(queued, inUse)
+        }
+        _providersInUse.value = inUse
+    }
+
+    private fun addProviderIdsOf(request: TransferRequest, target: MutableSet<String>) {
+        for (source in request.sources) {
+            target.add(source.providerId)
+        }
+        val sourceFallbackId = request.sources.firstOrNull()?.providerId ?: vfsProvider.providerId
+        val effectiveDestProviderId = request.destProviderId ?: sourceFallbackId
+        target.add(effectiveDestProviderId)
+    }
+
     private suspend fun processQueue() {
         val me = currentCoroutineContext()[Job]
         try {
@@ -314,6 +345,7 @@ class TransferQueueManager(
                         activeJobDone = null
                         cancelRequestedJobId = null
                         betweenJobs = false
+                        publishProvidersInUseLocked()
                         _state.update {
                             it.copy(
                                 activeJob = null,
@@ -332,6 +364,7 @@ class TransferQueueManager(
                     activeRequest = polled
                     activeJobDone = doneSignal
                     betweenJobs = false
+                    publishProvidersInUseLocked()
                     _state.update { current ->
                         current.copy(
                             activeJob = TransferJobUi(
@@ -367,6 +400,7 @@ class TransferQueueManager(
                     betweenJobs = false
                     pendingConflictDeferred?.cancel()
                     pendingConflictDeferred = null
+                    publishProvidersInUseLocked()
                 }
             }
         }
@@ -488,6 +522,7 @@ class TransferQueueManager(
                     if (activeJobDone === doneSignal) {
                         activeJobDone = null
                     }
+                    publishProvidersInUseLocked()
                 }
                 betweenJobs = true
                 val resolved = outcome ?: if (wasCancelled) {
