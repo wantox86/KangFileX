@@ -102,7 +102,7 @@ class TransferFailureMessagesTest {
     fun describeFileNotFoundFormatsMessageAndHandlesBlank() {
         val withMessage = FileNotFoundException("/data/berkas.txt")
         assertEquals(
-            "Berkas tidak ditemukan: /data/berkas.txt",
+            "Berkas tidak ditemukan: berkas.txt",
             TransferFailureMessages.describe(withMessage)
         )
 
@@ -149,6 +149,125 @@ class TransferFailureMessagesTest {
         assertTrue(sanitized.contains("ftp://***@host/x"))
         assertTrue(sanitized.contains("smb://***@192.168.1.5/share"))
         assertEquals("Gagal akses ftp://***@host/x dan smb://***@192.168.1.5/share", sanitized)
+    }
+
+    @Test
+    fun sanitizeHidesPasswordContainingSlashInSchemeUrl() {
+        val sanitized = TransferFailureMessages.sanitize("ftp://user:pa/ss@host/x")
+        assertEquals("ftp://***@host/x", sanitized)
+        assertFalse(sanitized.contains("pa/ss"))
+    }
+
+    @Test
+    fun sanitizeHidesBareUserPasswordWithoutScheme() {
+        val sanitized = TransferFailureMessages.sanitize("Gagal login user:hunter2@host")
+        assertFalse(sanitized.contains("hunter2"))
+    }
+
+    @Test
+    fun sanitizeHidesSecretPairs() {
+        val inputs = listOf(
+            "password=hunter2" to "hunter2",
+            "Password: hunter2" to "hunter2",
+            "token=abc123" to "abc123",
+            "api_key=abc" to "abc",
+            "secret: xyz" to "xyz"
+        )
+        for ((input, value) in inputs) {
+            val sanitized = TransferFailureMessages.sanitize(input)
+            assertTrue(sanitized, sanitized.contains("***"))
+            assertFalse(sanitized, sanitized.contains(value))
+        }
+    }
+
+    @Test
+    fun sanitizeHidesAuthorizationHeaders() {
+        val bearer = TransferFailureMessages.sanitize("Authorization: Bearer abc123def")
+        assertFalse(bearer.contains("abc123def"))
+        assertFalse(bearer.contains("Bearer"))
+        val basic = TransferFailureMessages.sanitize("Authorization: Basic dXNlcjpwdw==")
+        assertFalse(basic.contains("dXNlcjpwdw"))
+        assertFalse(basic.contains("Basic"))
+    }
+
+    @Test
+    fun sanitizeHidesUserNamesInAuthMessages() {
+        assertFalse(TransferFailureMessages.sanitize("Authentication failed for 'alice'").contains("alice"))
+        assertEquals(
+            "Authentication failed for ***",
+            TransferFailureMessages.sanitize("Authentication failed for 'alice'")
+        )
+        assertFalse(TransferFailureMessages.sanitize("USER alice").contains("alice"))
+        assertEquals("USER ***", TransferFailureMessages.sanitize("USER alice"))
+    }
+
+    @Test
+    fun sanitizeLeavesNormalMessagesUnchanged() {
+        val messages = listOf(
+            "Server terputus; transfer dibatalkan",
+            "Berkas foto@2x.png gagal diunggah",
+            "Gagal: password salah",
+            "bypass=1",
+            "Gagal: foto@2x.png",
+            "laporan-\u00E9t\u00E9-\u65E5\u672C\u8A9E.pdf",
+            "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67.png"
+        )
+        for (message in messages) {
+            assertEquals(message, TransferFailureMessages.sanitize(message))
+        }
+    }
+
+    @Test
+    fun sanitizeRemovesBidiAndInvisibleFormatChars() {
+        assertEquals("evilfdp.exe", TransferFailureMessages.sanitize("evil\u202Efdp.exe"))
+        assertEquals("ab", TransferFailureMessages.sanitize("a\u200Eb"))
+        assertEquals("ab", TransferFailureMessages.sanitize("a\u2066b"))
+        assertEquals("ab", TransferFailureMessages.sanitize("a\u061Cb"))
+        assertEquals("ab", TransferFailureMessages.sanitize("a\u200Bb"))
+        assertEquals("a\u200Db", TransferFailureMessages.sanitize("a\u200Db"))
+    }
+
+    @Test
+    fun truncateDoesNotLeaveLoneHighSurrogate() {
+        // indeks: a0 b1 high2 low3 c4 d5; max=4 -> end=3, text[2] high surrogate -> end=2
+        val result = TransferFailureMessages.truncate("ab\uD83D\uDE00cd", 4)
+        assertEquals("ab\u2026", result)
+        assertEquals(true, result.dropLast(1).lastOrNull()?.let { !Character.isHighSurrogate(it) })
+    }
+
+    @Test
+    fun truncateDropsDanglingZwj() {
+        assertEquals("ab\u2026", TransferFailureMessages.truncate("ab\u200Dcdef", 4))
+    }
+
+    @Test
+    fun describeFileNotFoundMapsReasonsAndShowsNameOnly() {
+        val denied = TransferFailureMessages.describe(
+            FileNotFoundException("/sdcard/a/b.txt (Permission denied)")
+        )
+        assertEquals("Izin akses ditolak: b.txt", denied)
+        assertFalse(denied.contains("/sdcard"))
+        assertEquals(
+            "Ruang penyimpanan penuh",
+            TransferFailureMessages.describe(FileNotFoundException("/sdcard/a/b.txt (No space left on device)"))
+        )
+        assertEquals(
+            "Penyimpanan hanya-baca",
+            TransferFailureMessages.describe(FileNotFoundException("/sdcard/a/b.txt (Read-only file system)"))
+        )
+        assertEquals(
+            "Berkas tidak ditemukan: z.bin",
+            TransferFailureMessages.describe(FileNotFoundException("/x/y/z.bin (No such file or directory)"))
+        )
+    }
+
+    @Test
+    fun describeFallbackSanitizesRawMessage() {
+        val result = TransferFailureMessages.describe(
+            IllegalStateException("gagal password=hunter2 untuk ftp://u:p@h/x")
+        )
+        assertFalse(result.contains("hunter2"))
+        assertFalse(result.contains("u:p"))
     }
 
     @Test
