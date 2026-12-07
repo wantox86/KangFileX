@@ -11,6 +11,7 @@ import java.net.SocketTimeoutException
 object TransferFailureMessages {
 
     private const val MAX_CAUSE_DEPTH = 8
+    private const val MAX_SANITIZE_INPUT = 4096
     private const val ELLIPSIS = "\u2026"
     private const val MANUAL_CHECK_HINT = "Periksa server secara manual"
     private const val DEFAULT_UPLOAD_UNVERIFIED =
@@ -21,15 +22,17 @@ object TransferFailureMessages {
 
     private val CONTROL_CHARS_REGEX = Regex("""[\u0000-\u001F\u007F-\u009F]""")
     private val BIDI_FORMAT_CHARS_REGEX =
-        Regex("""[\u202A-\u202E\u200E\u200F\u2066-\u2069\u061C\u200B\u2060\uFEFF]""")
-    private val URL_CREDENTIALS_REGEX = Regex("""([a-zA-Z][a-zA-Z0-9+.-]*://)\S*@""")
-    private val BARE_CREDENTIALS_REGEX = Regex("""\b[\w.\-]+:[^\s@/]+@""")
+        Regex("""[\u202A-\u202E\u200E\u200F\u2066-\u2069\u061C\u200B\u2060\uFEFF\u00AD\u2061-\u2064\u206A-\u206F\u180E]""")
+    private val ZERO_WIDTH_JOINER_BETWEEN_ALNUM_REGEX =
+        Regex("""(?<=[A-Za-z0-9])[\u200C\u200D]+(?=[A-Za-z0-9])""")
+    private val URL_CREDENTIALS_REGEX = Regex("""([a-zA-Z][a-zA-Z0-9+.-]{0,15}://)\S{0,512}@""")
+    private val BARE_CREDENTIALS_REGEX = Regex("""\b[\w.\-]{1,64}:[^\s@/]{1,256}@""")
     private val AUTHORIZATION_REGEX = Regex(
-        """\bauthorization\b\s*[:=]\s*(?:(?:bearer|basic|digest|negotiate|token)\s+)?\S+""",
+        """\bauthorization\b["']?\s*[:=]\s*["']?(?:(?:bearer|basic|digest|negotiate|token)\s+)?[^\s"']+["']?""",
         RegexOption.IGNORE_CASE
     )
     private val SECRET_PAIR_REGEX = Regex(
-        """\b(password|passwd|pass|pwd|token|secret|api[-_]?key)\b\s*[=:]\s*\S+""",
+        """(["']?)((?:[\w-]{0,40}(?:password|passwd|token|secret|api[-_]?key)[\w-]{0,40})|(?<![A-Za-z0-9])(?:[A-Za-z0-9]{1,20}[_-]){0,3}(?:pass|pwd)(?:[_-][A-Za-z0-9]{1,20}){0,3}(?![A-Za-z0-9]))(["']?)\s*[=:]\s*(?:"[^"]*"|'[^']*'|[^\s&;,'")\]]+)""",
         RegexOption.IGNORE_CASE
     )
     private val AUTH_USER_REGEX = Regex(
@@ -92,24 +95,37 @@ object TransferFailureMessages {
     }
 
     /**
-     * Membersihkan pesan mentah sebelum ditampilkan: karakter kontrol diganti spasi, karakter
-     * format/bidi berbahaya dihapus (ZWJ/ZWNJ dipertahankan), lalu kredensial disamarkan.
+     * Membersihkan pesan mentah sebelum ditampilkan: masukan di atas 4096 karakter dipotong
+     * (menjaga pasangan surrogate) lalu diberi elipsis di akhir, karakter kontrol diganti spasi,
+     * karakter format/bidi/tak-terlihat dihapus (ZWJ/ZWNJ hanya dihapus bila diapit alfanumerik
+     * ASCII agar emoji dan teks seperti Persia tetap utuh), lalu kredensial disamarkan.
      *
-     * Batasan yang diterima: URL berskema yang path-nya memuat '@' setelah host ikut terpotong
-     * (sisi aman). Nama pengguna dengan frasa selain pola yang dikenal tidak tersaring, dan
-     * path lengkap pada pesan umum tidak disaring.
+     * Batasan yang diterima: password tak berkutip yang mengandung spasi hanya tersensor sampai
+     * spasi pertama; URL berskema yang path-nya memuat '@' setelah host ikut terpotong (sisi aman).
+     * Nama pengguna dengan frasa selain pola yang dikenal tidak tersaring, dan path lengkap pada
+     * pesan umum tidak disaring.
      */
     fun sanitize(text: String): String {
         if (text.isEmpty()) return ""
-        var result = CONTROL_CHARS_REGEX.replace(text, " ")
+        val truncated = text.length > MAX_SANITIZE_INPUT
+        val bounded = if (truncated) {
+            var end = MAX_SANITIZE_INPUT
+            if (end > 0 && Character.isHighSurrogate(text[end - 1])) end -= 1
+            text.substring(0, end)
+        } else {
+            text
+        }
+        var result = CONTROL_CHARS_REGEX.replace(bounded, " ")
         result = BIDI_FORMAT_CHARS_REGEX.replace(result, "")
+        result = ZERO_WIDTH_JOINER_BETWEEN_ALNUM_REGEX.replace(result, "")
         result = URL_CREDENTIALS_REGEX.replace(result, "$1***@")
-        result = BARE_CREDENTIALS_REGEX.replace(result, "***@")
         result = AUTHORIZATION_REGEX.replace(result, "Authorization=***")
-        result = SECRET_PAIR_REGEX.replace(result, "$1=***")
+        result = SECRET_PAIR_REGEX.replace(result, "$1$2$3=***")
+        result = BARE_CREDENTIALS_REGEX.replace(result, "***@")
         result = AUTH_USER_REGEX.replace(result, "$1 ***")
         result = FTP_USER_REGEX.replace(result, "USER ***")
-        return MULTI_SPACE_REGEX.replace(result, " ").trim()
+        val cleaned = MULTI_SPACE_REGEX.replace(result, " ").trim()
+        return if (truncated) cleaned + ELLIPSIS else cleaned
     }
 
     fun truncate(text: String, max: Int): String {

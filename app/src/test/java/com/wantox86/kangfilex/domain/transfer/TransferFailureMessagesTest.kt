@@ -224,7 +224,9 @@ class TransferFailureMessagesTest {
         assertEquals("ab", TransferFailureMessages.sanitize("a\u2066b"))
         assertEquals("ab", TransferFailureMessages.sanitize("a\u061Cb"))
         assertEquals("ab", TransferFailureMessages.sanitize("a\u200Bb"))
-        assertEquals("a\u200Db", TransferFailureMessages.sanitize("a\u200Db"))
+        // Perubahan disengaja (M3): ZWJ diapit alnum ASCII dihapus untuk mencegah bypass sensor kredensial
+        assertEquals("ab", TransferFailureMessages.sanitize("a\u200Db"))
+        assertEquals("\u00E9\u200D\u00E9", TransferFailureMessages.sanitize("\u00E9\u200D\u00E9"))
     }
 
     @Test
@@ -279,5 +281,123 @@ class TransferFailureMessagesTest {
         assertEquals("\u2026", TransferFailureMessages.truncate("halo", 1))
         assertEquals("\u2026", TransferFailureMessages.truncate("halo", 0))
         assertEquals("\u2026", TransferFailureMessages.truncate("halo", -5))
+    }
+
+    @Test(timeout = 5000)
+    fun sanitizeCompletesQuicklyOnAdversarialLongInputs() {
+        val inputs = listOf(
+            "a".repeat(100000),
+            "a.".repeat(50000),
+            "a:".repeat(50000),
+            "@".repeat(100000),
+            "pass ".repeat(20000),
+            "http://".repeat(14000)
+        )
+        for (input in inputs) {
+            val startNs = System.nanoTime()
+            val sanitized = TransferFailureMessages.sanitize(input)
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+            assertTrue("sanitize terlalu lambat: ${elapsedMs}ms", elapsedMs < 2_000L)
+            assertTrue("hasil terlalu panjang: ${sanitized.length}", sanitized.length <= 4097)
+            assertTrue("hasil harus berakhir elipsis", sanitized.endsWith("\u2026"))
+        }
+    }
+
+    @Test
+    fun sanitizeCapsLongInputAndPreservesShortInput() {
+        val longInput = "x".repeat(5000)
+        val capped = TransferFailureMessages.sanitize(longInput)
+        assertEquals(4097, capped.length)
+        assertTrue(capped.endsWith("\u2026"))
+
+        val surrogateBoundary = "a".repeat(4095) + "\uD83D\uDE00" + "b".repeat(100)
+        val surrogateCapped = TransferFailureMessages.sanitize(surrogateBoundary)
+        assertEquals(4096, surrogateCapped.length)
+        assertTrue(surrogateCapped.endsWith("\u2026"))
+        assertFalse(Character.isHighSurrogate(surrogateCapped[surrogateCapped.length - 2]))
+
+        val shortInput = "Pesan pendek biasa"
+        assertEquals(shortInput, TransferFailureMessages.sanitize(shortInput))
+
+        val exactBoundary = "z".repeat(4096)
+        assertEquals(exactBoundary, TransferFailureMessages.sanitize(exactBoundary))
+    }
+
+    @Test
+    fun sanitizeHidesExtendedSecretPairsAndQuotedValues() {
+        assertEquals("access_token=***", TransferFailureMessages.sanitize("access_token=abc"))
+        assertEquals("client_secret=***", TransferFailureMessages.sanitize("client_secret=xyz"))
+        assertEquals("refresh_token=***", TransferFailureMessages.sanitize("refresh_token: abc123"))
+        assertEquals("X-Api-Key=***", TransferFailureMessages.sanitize("X-Api-Key: secret123"))
+
+        val json = TransferFailureMessages.sanitize("{\"password\":\"abc\"}")
+        assertFalse(json, json.contains("abc"))
+        assertTrue(json, json.contains("password"))
+        assertTrue(json, json.contains("***"))
+
+        val quotedSpace = TransferFailureMessages.sanitize("password=\"a b\"")
+        assertEquals("password=***", quotedSpace)
+        assertFalse(quotedSpace, quotedSpace.contains("a b"))
+        assertFalse(quotedSpace, quotedSpace.contains("b\""))
+
+        assertEquals(
+            "Gagal menyalin 'password=***': Tidak bisa menulis file ke server (553)",
+            TransferFailureMessages.sanitize(
+                "Gagal menyalin 'password=hunter2.txt': Tidak bisa menulis file ke server (553)"
+            )
+        )
+        assertEquals(
+            "Gagal menyalin 'api_key=***': Tidak bisa menulis file ke server (553)",
+            TransferFailureMessages.sanitize(
+                "Gagal menyalin 'api_key=zzz999.txt': Tidak bisa menulis file ke server (553)"
+            )
+        )
+
+        assertEquals("password=*** word", TransferFailureMessages.sanitize("password: p@ss word"))
+        assertEquals("password=***", TransferFailureMessages.sanitize("password:p@ss"))
+
+        val quotedAuth = TransferFailureMessages.sanitize("{\"Authorization\": \"Bearer secret_tok\"}")
+        assertFalse(quotedAuth, quotedAuth.contains("secret_tok"))
+        assertFalse(quotedAuth, quotedAuth.contains("Bearer"))
+        assertTrue(quotedAuth, quotedAuth.contains("Authorization=***"))
+    }
+
+    @Test
+    fun sanitizeDoesNotOverMaskNonSecretWords() {
+        val benign = listOf(
+            "password.txt",
+            "bypass=1",
+            "Gagal: password salah",
+            "passenger=3"
+        )
+        for (message in benign) {
+            assertEquals(message, TransferFailureMessages.sanitize(message))
+        }
+    }
+
+    @Test
+    fun sanitizeStripsInvisibleBypassCharsWhilePreservingEmojiAndPersian() {
+        val bypassInputs = listOf(
+            "pass\u00ADword=abc",
+            "pass\u2061word=abc",
+            "pass\u206Aword=abc",
+            "pass\u180Eword=abc",
+            "pass\u200Dword=abc",
+            "pass\u200Cword=abc"
+        )
+        for (input in bypassInputs) {
+            val sanitized = TransferFailureMessages.sanitize(input)
+            assertFalse(sanitized, sanitized.contains("abc"))
+            assertEquals("password=***", sanitized)
+        }
+
+        val familyEmoji = "\uD83D\uDC68\u200D\uD83D\uDC69\u200D\uD83D\uDC67"
+        assertEquals(familyEmoji, TransferFailureMessages.sanitize(familyEmoji))
+
+        val persian = "\u0645\u06CC\u200C\u062E\u0648\u0627\u0647\u0645"
+        assertEquals(persian, TransferFailureMessages.sanitize(persian))
+
+        val nonAsciiZwj = "\u03B1\u200D\u03B2"
+        assertEquals(nonAsciiZwj, TransferFailureMessages.sanitize(nonAsciiZwj))
     }
 }
