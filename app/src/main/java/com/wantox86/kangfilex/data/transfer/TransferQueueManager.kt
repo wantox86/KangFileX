@@ -5,8 +5,9 @@ import com.wantox86.kangfilex.di.AppContainer
 import com.wantox86.kangfilex.domain.transfer.ConflictDecision
 import com.wantox86.kangfilex.domain.transfer.ConflictInfo
 import com.wantox86.kangfilex.domain.transfer.TransferEngine
-import com.wantox86.kangfilex.domain.transfer.TransferOperation
 import com.wantox86.kangfilex.domain.transfer.TransferException
+import com.wantox86.kangfilex.domain.transfer.TransferFailureMessages
+import com.wantox86.kangfilex.domain.transfer.TransferOperation
 import com.wantox86.kangfilex.domain.transfer.TransferProgress
 import com.wantox86.kangfilex.domain.transfer.TransferRequest
 import com.wantox86.kangfilex.domain.transfer.TransferResult
@@ -475,8 +476,9 @@ class TransferQueueManager(
                         throw ce
                     }
                 } catch (e: Exception) {
-                    val message = e.message?.takeIf { it.isNotBlank() }
-                        ?: "Transfer gagal karena kesalahan tidak diketahui"
+                    val message = TransferFailureMessages.describe(e).ifBlank {
+                        "Transfer gagal karena kesalahan tidak diketahui"
+                    }
                     outcome = TransferOutcome.Failed(
                         jobId = request.jobId,
                         message = message

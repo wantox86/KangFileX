@@ -1,0 +1,345 @@
+package com.wantox86.kangfilex.data.transfer
+
+import com.wantox86.kangfilex.domain.transfer.TransferOperation
+import com.wantox86.kangfilex.domain.transfer.TransferResult
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class TransferOutcomeTextTest {
+
+    @Test
+    fun completedPureSuccessNotificationAndSnackbarAndNullReport() {
+        val outcome = TransferOutcome.Completed(
+            jobId = "job-1",
+            operation = TransferOperation.COPY,
+            result = TransferResult(
+                filesTransferred = 3,
+                filesSkipped = 0,
+                bytesTransferred = 2048L,
+                errors = emptyList()
+            )
+        )
+
+        val notif = TransferOutcomeTexts.notification(outcome)
+        assertEquals("Penyalinan selesai", notif.title)
+        assertEquals("3 file (2.0 KB)", notif.collapsed)
+        assertEquals(notif.collapsed, notif.expanded)
+
+        assertEquals("3 file selesai", TransferOutcomeTexts.snackbar(outcome))
+        assertNull(TransferOutcomeTexts.report(outcome))
+    }
+
+    @Test
+    fun completedSuccessWithSkippedPreservesFormat() {
+        val outcome = TransferOutcome.Completed(
+            jobId = "job-skip",
+            operation = TransferOperation.COPY,
+            result = TransferResult(
+                filesTransferred = 2,
+                filesSkipped = 1,
+                bytesTransferred = 512L,
+                errors = emptyList()
+            )
+        )
+
+        val notif = TransferOutcomeTexts.notification(outcome)
+        assertEquals("Penyalinan selesai", notif.title)
+        assertEquals("2 file selesai, 1 dilewati (512 B)", notif.collapsed)
+        assertEquals(notif.collapsed, notif.expanded)
+
+        assertEquals("2 file selesai (1 dilewati)", TransferOutcomeTexts.snackbar(outcome))
+        assertNull(TransferOutcomeTexts.report(outcome))
+    }
+
+    @Test
+    fun completedWithSingleFailureIncludesReasonInCollapsed() {
+        val reason = "Gagal menyalin 'a.txt': Server terputus; transfer dibatalkan"
+        val outcome = TransferOutcome.Completed(
+            jobId = "job-1fail",
+            operation = TransferOperation.COPY,
+            result = TransferResult(
+                filesTransferred = 4,
+                filesSkipped = 0,
+                bytesTransferred = 1024L,
+                errors = listOf(reason)
+            )
+        )
+
+        val notif = TransferOutcomeTexts.notification(outcome)
+        assertEquals("Penyalinan selesai dengan kesalahan", notif.title)
+        assertEquals("4 file selesai, 1 gagal: $reason", notif.collapsed)
+        assertEquals(
+            "4 file selesai, 1 gagal\n\u2022 $reason",
+            notif.expanded
+        )
+        assertEquals("4 file selesai, 1 gagal", TransferOutcomeTexts.snackbar(outcome))
+    }
+
+    @Test
+    fun completedWithTwoFailuresShowsBothBulletsAndSummaryCollapsed() {
+        val outcome = TransferOutcome.Completed(
+            jobId = "job-2fail",
+            operation = TransferOperation.COPY,
+            result = TransferResult(
+                filesTransferred = 1,
+                filesSkipped = 1,
+                bytesTransferred = 100L,
+                errors = listOf(
+                    "Gagal menyalin 'a.txt': Izin ditolak",
+                    "Gagal menyalin 'b.txt': Disk penuh"
+                )
+            )
+        )
+
+        val notif = TransferOutcomeTexts.notification(outcome)
+        assertEquals("Penyalinan selesai dengan kesalahan", notif.title)
+        assertEquals("1 file selesai, 2 gagal, 1 dilewati", notif.collapsed)
+        assertEquals(
+            listOf(
+                "1 file selesai, 2 gagal, 1 dilewati",
+                "\u2022 Gagal menyalin 'a.txt': Izin ditolak",
+                "\u2022 Gagal menyalin 'b.txt': Disk penuh"
+            ).joinToString("\n"),
+            notif.expanded
+        )
+        assertEquals("1 file selesai (1 dilewati), 2 gagal", TransferOutcomeTexts.snackbar(outcome))
+    }
+
+    @Test
+    fun completedWithFiveFailuresCapsExpandedAtThreeAndShowsRemaining() {
+        val errors = (1..5).map { idx -> "Gagal menyalin 'file$idx.txt': kesalahan $idx" }
+        val outcome = TransferOutcome.Completed(
+            jobId = "job-5fail",
+            operation = TransferOperation.COPY,
+            result = TransferResult(
+                filesTransferred = 0,
+                filesSkipped = 0,
+                bytesTransferred = 0L,
+                errors = errors
+            )
+        )
+
+        val notif = TransferOutcomeTexts.notification(outcome)
+        val lines = notif.expanded.split("\n")
+        assertEquals(5, lines.size)
+        assertEquals("0 file selesai, 5 gagal", lines[0])
+        assertEquals("\u2022 ${errors[0]}", lines[1])
+        assertEquals("\u2022 ${errors[1]}", lines[2])
+        assertEquals("\u2022 ${errors[2]}", lines[3])
+        assertEquals("dan 2 lainnya", lines[4])
+    }
+
+    @Test
+    fun completedWithFailureAndPartialsDoesNotCountPartialsAsFailures() {
+        val outcome = TransferOutcome.Completed(
+            jobId = "job-partial",
+            operation = TransferOperation.COPY,
+            result = TransferResult(
+                filesTransferred = 2,
+                filesSkipped = 0,
+                bytesTransferred = 500L,
+                errors = listOf(
+                    "Gagal menyalin 'video.mp4': Server terputus; transfer dibatalkan",
+                    "${TransferOutcomeTexts.PARTIAL_PREFIX}video.mp4",
+                    "Gagal menyalin 'foto.jpg': Berkas tidak ditemukan",
+                    "${TransferOutcomeTexts.PARTIAL_PREFIX}foto.jpg"
+                )
+            )
+        )
+
+        val notif = TransferOutcomeTexts.notification(outcome)
+        assertEquals("2 file selesai, 2 gagal", notif.collapsed)
+        val lines = notif.expanded.split("\n")
+        assertEquals("2 file selesai, 2 gagal", lines[0])
+        assertTrue(lines.any { it == "${TransferOutcomeTexts.PARTIAL_PREFIX}video.mp4, foto.jpg" })
+
+        assertEquals("2 file selesai, 2 gagal", TransferOutcomeTexts.snackbar(outcome))
+
+        val report = TransferOutcomeTexts.report(outcome)
+        assertNotNull(report)
+        assertEquals("2 file selesai, 2 gagal", report!!.summary)
+        assertEquals(4, report.items.size)
+        assertEquals("${TransferOutcomeTexts.PARTIAL_PREFIX}video.mp4", report.items[2])
+        assertEquals("${TransferOutcomeTexts.PARTIAL_PREFIX}foto.jpg", report.items[3])
+    }
+
+    @Test
+    fun completedLongReasonExceeding120CharsIsTruncatedPerLine() {
+        val longReason = "Gagal menyalin 'berkas.bin': " + "x".repeat(200)
+        val outcome = TransferOutcome.Completed(
+            jobId = "job-long",
+            operation = TransferOperation.COPY,
+            result = TransferResult(
+                filesTransferred = 0,
+                filesSkipped = 0,
+                bytesTransferred = 0L,
+                errors = listOf(longReason)
+            )
+        )
+
+        val notif = TransferOutcomeTexts.notification(outcome)
+        assertTrue(notif.collapsed.length <= 160)
+        val expandedLines = notif.expanded.split("\n")
+        for (line in expandedLines) {
+            assertTrue("Line exceeded 120 chars: ${line.length}", line.length <= TransferOutcomeTexts.MAX_LINE_CHARS)
+        }
+        assertTrue(expandedLines[1].endsWith("\u2026"))
+    }
+
+    @Test
+    fun credentialsInErrorsAreSanitizedEverywhere() {
+        val outcome = TransferOutcome.Completed(
+            jobId = "job-secret",
+            operation = TransferOperation.COPY,
+            result = TransferResult(
+                filesTransferred = 0,
+                filesSkipped = 0,
+                bytesTransferred = 0L,
+                errors = listOf("Gagal menyalin 'a.txt': ftp://alice:supersecret@nas.local/a.txt")
+            )
+        )
+
+        val notif = TransferOutcomeTexts.notification(outcome)
+        val snackbar = TransferOutcomeTexts.snackbar(outcome)
+        val report = TransferOutcomeTexts.report(outcome)!!
+
+        val combined = listOf(notif.title, notif.collapsed, notif.expanded, snackbar) + report.items
+        for (text in combined) {
+            assertFalse(text.contains("supersecret"))
+            assertFalse(text.contains("alice"))
+        }
+        assertTrue(notif.expanded.contains("ftp://***@nas.local/a.txt"))
+        assertTrue(report.items.first().contains("ftp://***@nas.local/a.txt"))
+    }
+
+    @Test
+    fun moveOperationUsesPemindahanTitle() {
+        val success = TransferOutcome.Completed(
+            jobId = "job-move-ok",
+            operation = TransferOperation.MOVE,
+            result = TransferResult(1, 0, 10L, emptyList())
+        )
+        assertEquals("Pemindahan selesai", TransferOutcomeTexts.notification(success).title)
+
+        val withError = TransferOutcome.Completed(
+            jobId = "job-move-err",
+            operation = TransferOperation.MOVE,
+            result = TransferResult(0, 0, 0L, listOf("Gagal menyalin 'a.txt': kesalahan I/O"))
+        )
+        assertEquals("Pemindahan selesai dengan kesalahan", TransferOutcomeTexts.notification(withError).title)
+    }
+
+    @Test
+    fun failedWithAndWithoutPartials() {
+        val noPartials = TransferOutcome.Failed(
+            jobId = "job-fail-1",
+            message = "Server terputus; transfer dibatalkan"
+        )
+        val notif1 = TransferOutcomeTexts.notification(noPartials)
+        assertEquals("Transfer gagal", notif1.title)
+        assertEquals("Server terputus; transfer dibatalkan", notif1.collapsed)
+        assertEquals("Server terputus; transfer dibatalkan", notif1.expanded)
+        assertEquals("Server terputus; transfer dibatalkan", TransferOutcomeTexts.snackbar(noPartials))
+
+        val report1 = TransferOutcomeTexts.report(noPartials)
+        assertNotNull(report1)
+        assertEquals("job-fail-1", report1!!.jobId)
+        assertEquals("Transfer gagal", report1.title)
+        assertEquals("Transfer gagal", report1.summary)
+        assertEquals(listOf("Server terputus; transfer dibatalkan"), report1.items)
+
+        val withPartials = TransferOutcome.Failed(
+            jobId = "job-fail-2",
+            message = "Koneksi hilang",
+            leftoverPartials = listOf("a.bin", "b.bin", "c.bin", "d.bin", "e.bin")
+        )
+        val notif2 = TransferOutcomeTexts.notification(withPartials)
+        assertEquals(
+            "Koneksi hilang. File parsial tertinggal di tujuan: a.bin, b.bin, c.bin dan 2 lainnya",
+            notif2.collapsed
+        )
+        assertEquals(
+            "Koneksi hilang\nFile parsial tertinggal di tujuan: a.bin, b.bin, c.bin dan 2 lainnya",
+            notif2.expanded
+        )
+        assertEquals(
+            "Koneksi hilang. File parsial tertinggal di tujuan: a.bin, b.bin, c.bin dan 2 lainnya",
+            TransferOutcomeTexts.snackbar(withPartials)
+        )
+
+        val report2 = TransferOutcomeTexts.report(withPartials)!!
+        assertEquals(6, report2.items.size)
+        assertEquals("Koneksi hilang", report2.items[0])
+        assertEquals("${TransferOutcomeTexts.PARTIAL_PREFIX}a.bin", report2.items[1])
+    }
+
+    @Test
+    fun cancelledWithAndWithoutPartials() {
+        val noPartials = TransferOutcome.Cancelled(jobId = "job-cancel-1")
+        val notif1 = TransferOutcomeTexts.notification(noPartials)
+        assertEquals("Transfer dibatalkan", notif1.title)
+        assertEquals("Operasi transfer dihentikan oleh pengguna", notif1.collapsed)
+        assertEquals("Operasi transfer dihentikan oleh pengguna", notif1.expanded)
+        assertEquals("Transfer dibatalkan", TransferOutcomeTexts.snackbar(noPartials))
+        assertNull(TransferOutcomeTexts.report(noPartials))
+
+        val withPartials = TransferOutcome.Cancelled(
+            jobId = "job-cancel-2",
+            leftoverPartials = listOf("part1.dat", "part2.dat")
+        )
+        val notif2 = TransferOutcomeTexts.notification(withPartials)
+        assertEquals(
+            "Operasi transfer dihentikan oleh pengguna. File parsial tertinggal di tujuan: part1.dat, part2.dat",
+            notif2.collapsed
+        )
+        assertEquals(
+            "Operasi transfer dihentikan oleh pengguna\nFile parsial tertinggal di tujuan: part1.dat, part2.dat",
+            notif2.expanded
+        )
+        assertEquals(
+            "Transfer dibatalkan. File parsial tertinggal di tujuan: part1.dat, part2.dat",
+            TransferOutcomeTexts.snackbar(withPartials)
+        )
+
+        val report2 = TransferOutcomeTexts.report(withPartials)
+        assertNotNull(report2)
+        assertEquals("Transfer dibatalkan", report2!!.title)
+        assertEquals("Transfer dibatalkan", report2.summary)
+        assertEquals(
+            listOf(
+                "${TransferOutcomeTexts.PARTIAL_PREFIX}part1.dat",
+                "${TransferOutcomeTexts.PARTIAL_PREFIX}part2.dat"
+            ),
+            report2.items
+        )
+    }
+
+    @Test
+    fun reportCapsItemsAtMaxReportItemsAndTruncatesLongItem() {
+        val total = TransferOutcomeTexts.MAX_REPORT_ITEMS + 5
+        val errors = (1..total).map { idx ->
+            if (idx == 1) "a".repeat(TransferOutcomeTexts.MAX_REPORT_ITEM_CHARS + 50) else "Gagal #$idx"
+        }
+        val outcome = TransferOutcome.Completed(
+            jobId = "job-many",
+            operation = TransferOperation.COPY,
+            result = TransferResult(
+                filesTransferred = 0,
+                filesSkipped = 0,
+                bytesTransferred = 0L,
+                errors = errors
+            )
+        )
+
+        val report = TransferOutcomeTexts.report(outcome)
+        assertNotNull(report)
+        assertEquals(TransferOutcomeTexts.MAX_REPORT_ITEMS, report!!.items.size)
+        assertEquals(TransferOutcomeTexts.MAX_REPORT_ITEM_CHARS, report.items.first().length)
+        assertTrue(report.items.first().endsWith("\u2026"))
+        assertEquals("dan 6 lainnya", report.items.last())
+    }
+}

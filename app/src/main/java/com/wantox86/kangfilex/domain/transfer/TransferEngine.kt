@@ -453,7 +453,7 @@ class TransferEngine(
                 }
                 transferredBytes -= copiedBytesForFile
                 progressBytes -= copiedBytesForFile
-                val errorMessage = unverified?.message ?: e.message ?: "kesalahan I/O"
+                val errorMessage = TransferFailureMessages.describe(e)
                 errors.add("Gagal menyalin '${source.name}': $errorMessage")
                 if (partialLeftBehind) {
                     errors.add("File parsial tertinggal di tujuan: $displayName")
