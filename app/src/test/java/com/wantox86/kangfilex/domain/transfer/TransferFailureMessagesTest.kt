@@ -506,6 +506,112 @@ class TransferFailureMessagesTest {
         assertTrue(displayedName.endsWith(".mp4"))
     }
 
+    @Test
+    fun sanitizeHidesQuotedSecretWithEscapedQuotes() {
+        val pair = TransferFailureMessages.sanitize("\"token\": \"a\\\"b\"")
+        assertEquals("\"token\"=***", pair)
+        assertTrue(pair, pair.contains("\"token\"=***"))
+        assertFalse(pair, pair.contains("b\""))
+        assertFalse(pair, pair.contains("b"))
+        assertFalse(pair, pair.contains("a\\"))
+
+        val jsonUnique = TransferFailureMessages.sanitize("{\"token\": \"a\\\"SECRETTAIL\"}")
+        assertEquals("{\"token\"=***}", jsonUnique)
+        assertTrue(jsonUnique, jsonUnique.contains("\"token\"=***"))
+        assertFalse(jsonUnique, jsonUnique.contains("SECRETTAIL"))
+        assertFalse(jsonUnique, jsonUnique.contains("a\\"))
+
+        val doubleQuoted = TransferFailureMessages.sanitize("password=\"a\\\"b c\" tail")
+        assertEquals("password=*** tail", doubleQuoted)
+
+        val doubleQuotedUnique = TransferFailureMessages.sanitize("password=\"a\\\"SECRETTAIL c\" tail")
+        assertEquals("password=*** tail", doubleQuotedUnique)
+        assertFalse(doubleQuotedUnique, doubleQuotedUnique.contains("SECRETTAIL"))
+        assertFalse(doubleQuotedUnique, doubleQuotedUnique.contains("a\\"))
+
+        val singleQuoted = TransferFailureMessages.sanitize("pwd='x\\'y z' tail")
+        assertEquals("pwd=*** tail", singleQuoted)
+        assertFalse(singleQuoted, singleQuoted.contains("y"))
+        assertFalse(singleQuoted, singleQuoted.contains("z"))
+        assertFalse(singleQuoted, singleQuoted.contains("x\\"))
+
+        val singleQuotedUnique = TransferFailureMessages.sanitize("pwd='x\\'SECRETTAIL z' tail")
+        assertEquals("pwd=*** tail", singleQuotedUnique)
+        assertFalse(singleQuotedUnique, singleQuotedUnique.contains("SECRETTAIL"))
+        assertFalse(singleQuotedUnique, singleQuotedUnique.contains("x\\"))
+    }
+
+    @Test
+    fun sanitizeFailsClosedOnUnclosedQuotedSecret() {
+        val unclosedDouble = TransferFailureMessages.sanitize("password=\"abc def")
+        assertEquals("password=***", unclosedDouble)
+        assertFalse(unclosedDouble, unclosedDouble.contains("abc"))
+        assertFalse(unclosedDouble, unclosedDouble.contains("def"))
+
+        val unclosedSingle = TransferFailureMessages.sanitize("pwd='abc def")
+        assertEquals("pwd=***", unclosedSingle)
+        assertFalse(unclosedSingle, unclosedSingle.contains("abc"))
+        assertFalse(unclosedSingle, unclosedSingle.contains("def"))
+    }
+
+    @Test(timeout = 3000)
+    fun sanitizeHandlesLongEscapedQuotedSecretsWithoutBacktracking() {
+        val unclosed = "password=\"" + "\\\"".repeat(2000)
+        val unclosedResult = TransferFailureMessages.sanitize(unclosed)
+        assertEquals("password=***", unclosedResult)
+        assertFalse(unclosedResult, unclosedResult.contains("\\\""))
+
+        val closed = "password=\"" + "\\\"".repeat(2000) + "\" tail"
+        val closedResult = TransferFailureMessages.sanitize(closed)
+        assertEquals("password=*** tail", closedResult)
+        assertFalse(closedResult, closedResult.contains("\\\""))
+    }
+
+    @Test
+    fun sanitizeHidesLongUrlAndBareUserinfo() {
+        val longUrl = TransferFailureMessages.sanitize("http://user:" + "p".repeat(700) + "@host/x")
+        assertEquals("http://***@host/x", longUrl)
+        assertTrue(longUrl, longUrl.contains("***@host/x"))
+        assertFalse(longUrl, longUrl.contains("ppp"))
+        assertFalse(longUrl, longUrl.contains("user:"))
+
+        val longBare = TransferFailureMessages.sanitize("name:" + "q".repeat(300) + "@host")
+        assertEquals("***@host", longBare)
+        assertFalse(longBare, longBare.contains("qqq"))
+        assertFalse(longBare, longBare.contains("name:"))
+    }
+
+    @Test(timeout = 3000)
+    fun sanitizeCompletesQuicklyOnAdversarialColonPairs4096() {
+        val result = TransferFailureMessages.sanitize("a:".repeat(2048))
+        assertTrue(result.length <= 4096)
+    }
+
+    @Test(timeout = 3000)
+    fun sanitizeCompletesQuicklyOnAdversarialLongSchemeWithoutAt4096() {
+        val result = TransferFailureMessages.sanitize("http://" + "a".repeat(4000))
+        assertTrue(result.length <= 4096)
+    }
+
+    @Test(timeout = 3000)
+    fun sanitizeCompletesQuicklyOnAdversarialAtSigns4096() {
+        val result = TransferFailureMessages.sanitize("@".repeat(4096))
+        assertTrue(result.length <= 4096)
+    }
+
+    @Test(timeout = 3000)
+    fun sanitizeCompletesQuicklyOnAdversarialRepeatedSchemes4096() {
+        val result = TransferFailureMessages.sanitize("http://".repeat(585))
+        assertTrue(result.length <= 4096)
+    }
+
+    @Test(timeout = 3000)
+    fun sanitizeHidesVeryLongSchemeUserinfo4096() {
+        val result = TransferFailureMessages.sanitize("http://" + "a".repeat(4000) + "@h")
+        assertEquals("http://***@h", result)
+        assertFalse(result, result.contains("aaaa"))
+    }
+
     private fun assertNoLoneSurrogates(text: String) {
         for (i in text.indices) {
             val ch = text[i]
