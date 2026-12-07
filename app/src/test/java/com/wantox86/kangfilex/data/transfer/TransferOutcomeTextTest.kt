@@ -344,6 +344,29 @@ class TransferOutcomeTextTest {
     }
 
     @Test
+    fun reportOverCapKeepsFailuresBeforePartialsLikeUnderCap() {
+        val errors = listOf("${TransferOutcomeTexts.PARTIAL_PREFIX}parsial.bin") +
+            (1..(TransferOutcomeTexts.MAX_REPORT_ITEMS + 5)).map { "Gagal #$it" }
+        val outcome = TransferOutcome.Completed(
+            jobId = "job-order",
+            operation = TransferOperation.COPY,
+            result = TransferResult(
+                filesTransferred = 0,
+                filesSkipped = 0,
+                bytesTransferred = 0L,
+                errors = errors
+            )
+        )
+
+        val items = TransferOutcomeTexts.report(outcome)!!.items
+        assertEquals(TransferOutcomeTexts.MAX_REPORT_ITEMS, items.size)
+        assertEquals("Gagal #1", items.first())
+        val partialIndex = items.indexOfFirst { it.startsWith(TransferOutcomeTexts.PARTIAL_PREFIX) }
+        assertTrue(partialIndex > 0)
+        assertEquals(TransferOutcomeTexts.MAX_REPORT_ITEMS - 2, partialIndex)
+    }
+
+    @Test
     fun completedWithPartialsOnlyDoesNotSayZeroGagal() {
         val outcome = TransferOutcome.Completed(
             jobId = "job-partial-only",

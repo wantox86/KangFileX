@@ -300,6 +300,6 @@ object TransferOutcomeTexts {
         val failuresKept = failures.take(slotFailures)
         val partialsKept = partials.take(available - failuresKept.size)
         val remaining = total - (partialsKept.size + failuresKept.size)
-        return partialsKept + failuresKept + "dan $remaining lainnya"
+        return failuresKept + partialsKept + "dan $remaining lainnya"
     }
 }
