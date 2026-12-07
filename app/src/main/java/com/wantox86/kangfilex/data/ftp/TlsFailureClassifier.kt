@@ -20,7 +20,16 @@ internal enum class TlsFailureKind {
  * kadaluarsa/belum berlaku ([TlsFailureKind.EXPIRED]) dan sertifikat tidak dipercaya
  * ([TlsFailureKind.UNTRUSTED]).
  *
- * Prioritas klasifikasi:
+ * Kontrak dan urutan prioritas pemetaan pesan di `CommonsNetFtpConnection.mapConnectException`:
+ * 1. Terlalu banyak koneksi (`isTooManyConnectionsCause`) dicek lebih dulu.
+ * 2. **Hostname mismatch menang atas klasifikasi ini**: `isHostnameMismatchCause` dicek SEBELUM
+ *    [classify] dipanggil. Kelas ini sengaja TIDAK mengenali hostname mismatch; sertifikat
+ *    yang tidak cocok dengan host selalu berujung pesan hostname, walau rantai juga memuat
+ *    penyebab EXPIRED/UNTRUSTED.
+ * 3. Baru setelah itu [classify] dipakai (hasil [TlsFailureKind.OTHER] jatuh ke pemetaan generik
+ *    TLS/timeout/unreachable).
+ *
+ * Prioritas klasifikasi di dalam [classify]:
  * 1. [TlsFailureKind.EXPIRED] diperiksa lebih dulu atas seluruh rantai, berbasis tipe exception
  *    terlebih dahulu lalu pola pesan spesifik pada exception TLS/sertifikat.
  * 2. [TlsFailureKind.UNTRUSTED] diperiksa berikutnya, berbasis tipe exception terlebih dahulu

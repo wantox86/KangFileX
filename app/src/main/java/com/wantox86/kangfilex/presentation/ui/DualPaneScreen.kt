@@ -52,6 +52,15 @@ import com.wantox86.kangfilex.presentation.viewmodel.UiEvent
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
+/**
+ * Layar utama dua panel.
+ *
+ * Perilaku snackbar hasil transfer: hanya satu snackbar tampil pada satu waktu. Snackbar baru
+ * menutup snackbar sebelumnya, termasuk snackbar beraksi "Detail", sehingga tombol Detail milik
+ * job lama hilang dari UI. Laporan job lama tetap tersimpan di ViewModel (maks 20 laporan) tetapi
+ * saat ini belum ada jalur UI untuk membukanya kembali (mis. riwayat transfer); itu sengaja
+ * tidak ditambahkan di KF-24 agar lingkup tidak melebar.
+ */
 @Composable
 fun DualPaneScreen(
     viewModel: DualPaneViewModel,
