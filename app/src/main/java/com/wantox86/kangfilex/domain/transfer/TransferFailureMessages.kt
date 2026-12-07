@@ -50,14 +50,42 @@ object TransferFailureMessages {
         """^\s*(?:file|berkas)\s+tidak\s+ditemukan\s*:\s*""",
         RegexOption.IGNORE_CASE
     )
-    private val ANDROID_FAILED_SUFFIX_REGEX = Regex(
-        """\s*:\s*(?:open|close|read|write|stat|create|rename|delete|unlink|mkdir)\s+failed\b.*$""",
+    private val ANDROID_FAILED_TAIL_REGEX = Regex(
+        """(?:^|:\s*)(?:open|close|read|write|stat|create|rename|delete|unlink|mkdir|fsync|flush)\s+failed(?:\s*:.*)?$""",
         setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
     )
-    private val ERRNO_SUFFIX_REGEX = Regex(""": [A-Z]{4,}\b.*$""", RegexOption.DOT_MATCHES_ALL)
+    private val ANDROID_ERRNO_TAIL_REGEX = Regex(
+        """(?:^|:\s*)E[A-Z0-9]{2,}\s*\([^()]*\)$"""
+    )
     private val EIO_WORD_REGEX = Regex("""\beio\b""")
 
-    fun describe(error: Throwable): String {
+    private enum class IoErrorCategory {
+        PERMISSION_DENIED,
+        NO_SPACE,
+        READ_ONLY,
+        IO_ERROR,
+        NOT_FOUND
+    }
+
+    fun describe(error: Throwable, contextName: String? = null): String =
+        describeInternal(error = error, contextName = contextName, omitNameMatching = null)
+
+    fun describeCopyFailure(error: Throwable, sourceName: String): String {
+        val displaySource = truncateName(sourceName)
+        val normalizedSource = truncateName(sanitize(sourceName))
+        val reason = describeInternal(
+            error = error,
+            contextName = sourceName,
+            omitNameMatching = normalizedSource
+        )
+        return "Gagal menyalin '$displaySource': $reason"
+    }
+
+    private fun describeInternal(
+        error: Throwable,
+        contextName: String?,
+        omitNameMatching: String?
+    ): String {
         val chain = collectCauseChain(error)
 
         val unverified = chain.firstOrNull { it is UploadUnverifiedException } as? UploadUnverifiedException
@@ -87,7 +115,24 @@ object TransferFailureMessages {
 
         val notFound = chain.firstOrNull { it is FileNotFoundException }
         if (notFound != null) {
-            return describeFileNotFound(notFound)
+            return describeAndroidIo(
+                rawMessage = notFound.message.orEmpty(),
+                contextName = contextName,
+                isFileNotFound = true,
+                omitNameMatching = omitNameMatching
+            ) ?: FILE_NOT_FOUND_PREFIX
+        }
+
+        for (cause in chain) {
+            val mapped = describeAndroidIo(
+                rawMessage = cause.message.orEmpty(),
+                contextName = contextName,
+                isFileNotFound = false,
+                omitNameMatching = omitNameMatching
+            )
+            if (mapped != null) {
+                return mapped
+            }
         }
 
         return sanitize(error.message.orEmpty()).ifEmpty { DEFAULT_IO_ERROR }
@@ -162,33 +207,77 @@ object TransferFailureMessages {
         return head + ELLIPSIS + tail
     }
 
-    private fun describeFileNotFound(notFound: Throwable): String {
-        val raw = notFound.message.orEmpty().take(MAX_FILE_NOT_FOUND_INPUT)
-        val lower = raw.lowercase()
-        val withoutPrefix = INTERNAL_NOT_FOUND_PREFIX_REGEX.replace(raw, "")
-        val withoutFailedSuffix = ANDROID_FAILED_SUFFIX_REGEX.replace(withoutPrefix, "")
-        val withoutParen = TRAILING_PAREN_REGEX.replace(withoutFailedSuffix, "")
-        val nameStart = maxOf(withoutParen.lastIndexOf('/'), withoutParen.lastIndexOf('\\')) + 1
-        val lastSegment = ERRNO_SUFFIX_REGEX.replace(withoutParen.substring(nameStart), "")
-        val name = truncateName(sanitize(lastSegment))
+    private fun describeAndroidIo(
+        rawMessage: String,
+        contextName: String?,
+        isFileNotFound: Boolean,
+        omitNameMatching: String?
+    ): String? {
+        val bounded = rawMessage.take(MAX_FILE_NOT_FOUND_INPUT)
+        val normalized = INTERNAL_NOT_FOUND_PREFIX_REGEX.replace(bounded, "").trim()
+
+        val tailMatch = ANDROID_FAILED_TAIL_REGEX.find(normalized)
+            ?: ANDROID_ERRNO_TAIL_REGEX.find(normalized)
+            ?: if (isFileNotFound) TRAILING_PAREN_REGEX.find(normalized) else null
+
+        if (tailMatch == null && !isFileNotFound) {
+            return null
+        }
+
+        val category = tailMatch?.value?.let(::classifyIoTail)
+            ?: if (isFileNotFound) IoErrorCategory.NOT_FOUND else return null
+
+        val head = if (tailMatch != null) {
+            normalized.substring(0, tailMatch.range.first)
+        } else {
+            normalized
+        }
+        val nameStart = maxOf(head.lastIndexOf('/'), head.lastIndexOf('\\')) + 1
+        val nameFromMessage = truncateName(sanitize(head.substring(nameStart)))
+        val resolvedName = nameFromMessage.ifEmpty {
+            contextName?.let { truncateName(sanitize(it)) }.orEmpty()
+        }
+        val displayName = if (omitNameMatching != null && resolvedName == omitNameMatching) {
+            ""
+        } else {
+            resolvedName
+        }
+
+        return when (category) {
+            IoErrorCategory.PERMISSION_DENIED ->
+                if (displayName.isNotEmpty()) "Izin akses ditolak: $displayName" else "Izin akses ditolak"
+            IoErrorCategory.NO_SPACE ->
+                "Ruang penyimpanan penuh"
+            IoErrorCategory.READ_ONLY ->
+                "Penyimpanan hanya-baca"
+            IoErrorCategory.IO_ERROR ->
+                if (displayName.isNotEmpty()) {
+                    "Kesalahan I/O (disk/penyimpanan) saat memproses: $displayName"
+                } else {
+                    "Kesalahan I/O (disk/penyimpanan)"
+                }
+            IoErrorCategory.NOT_FOUND ->
+                if (displayName.isNotEmpty()) "$FILE_NOT_FOUND_PREFIX: $displayName" else FILE_NOT_FOUND_PREFIX
+        }
+    }
+
+    private fun classifyIoTail(tail: String): IoErrorCategory? {
+        val lower = tail.lowercase()
         return when {
             lower.contains("permission denied") || lower.contains("eacces") ->
-                if (name.isNotEmpty()) "Izin akses ditolak: $name" else "Izin akses ditolak"
+                IoErrorCategory.PERMISSION_DENIED
             lower.contains("no space left") || lower.contains("enospc") ->
-                "Ruang penyimpanan penuh"
+                IoErrorCategory.NO_SPACE
             lower.contains("read-only file system") || lower.contains("erofs") ->
-                "Penyimpanan hanya-baca"
+                IoErrorCategory.READ_ONLY
             EIO_WORD_REGEX.containsMatchIn(lower) ||
                 lower.contains("i/o error") ||
                 lower.contains("input/output error") ||
                 lower.contains("close failed") ->
-                if (name.isNotEmpty()) {
-                    "Kesalahan I/O (disk/penyimpanan) saat memproses: $name"
-                } else {
-                    "Kesalahan I/O (disk/penyimpanan)"
-                }
-            name.isNotEmpty() -> "$FILE_NOT_FOUND_PREFIX: $name"
-            else -> FILE_NOT_FOUND_PREFIX
+                IoErrorCategory.IO_ERROR
+            lower.contains("no such file") || lower.contains("enoent") ->
+                IoErrorCategory.NOT_FOUND
+            else -> null
         }
     }
 

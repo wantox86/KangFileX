@@ -612,6 +612,144 @@ class TransferFailureMessagesTest {
         assertFalse(result, result.contains("aaaa"))
     }
 
+    @Test
+    fun describeFileNotFoundClassifiesTailOnlyAndPreservesColonsInName() {
+        assertEquals(
+            "Berkas tidak ditemukan: eio.txt",
+            TransferFailureMessages.describe(
+                FileNotFoundException("/storage/emulated/0/Download/eio.txt: open failed: ENOENT (No such file or directory)")
+            )
+        )
+        assertEquals(
+            "Berkas tidak ditemukan: Report: FINAL.txt",
+            TransferFailureMessages.describe(
+                FileNotFoundException("/sdcard/Report: FINAL.txt: open failed: ENOENT (No such file or directory)")
+            )
+        )
+        assertEquals(
+            "Berkas tidak ditemukan: ioerror close failed.txt",
+            TransferFailureMessages.describe(
+                FileNotFoundException("/sdcard/ioerror close failed.txt: open failed: ENOENT (No such file or directory)")
+            )
+        )
+        assertEquals(
+            "Izin akses ditolak: Report: FINAL.txt",
+            TransferFailureMessages.describe(
+                FileNotFoundException("/sdcard/Report: FINAL.txt (Permission denied)")
+            )
+        )
+        assertEquals(
+            "Berkas tidak ditemukan: eio.txt",
+            TransferFailureMessages.describe(FileNotFoundException("/data/eio.txt"))
+        )
+        assertEquals(
+            "Berkas tidak ditemukan: close failed.txt",
+            TransferFailureMessages.describe(FileNotFoundException("/data/close failed.txt"))
+        )
+
+        val noPath = FileNotFoundException("open failed: ENOENT (No such file or directory)")
+        assertEquals("Berkas tidak ditemukan", TransferFailureMessages.describe(noPath))
+        assertEquals(
+            "Berkas tidak ditemukan: k.txt",
+            TransferFailureMessages.describe(noPath, contextName = "k.txt")
+        )
+    }
+
+    @Test
+    fun describeMapsAndroidIoExceptionsAndFallsBackOnUnknown() {
+        val closeEio = IOException("close failed: EIO (I/O error)")
+        val withContext = TransferFailureMessages.describe(closeEio, contextName = "big300.bin")
+        assertEquals("Kesalahan I/O (disk/penyimpanan) saat memproses: big300.bin", withContext)
+        assertFalse(withContext.contains("close failed"))
+        assertFalse(withContext.contains("EIO"))
+
+        val withoutContext = TransferFailureMessages.describe(closeEio)
+        assertEquals("Kesalahan I/O (disk/penyimpanan)", withoutContext)
+        assertFalse(withoutContext.contains("close failed"))
+        assertFalse(withoutContext.contains("EIO"))
+
+        assertEquals(
+            "Ruang penyimpanan penuh",
+            TransferFailureMessages.describe(IOException("write failed: ENOSPC (No space left on device)"))
+        )
+        assertEquals(
+            "Izin akses ditolak: a.txt",
+            TransferFailureMessages.describe(
+                IOException("read failed: EACCES (Permission denied)"),
+                contextName = "a.txt"
+            )
+        )
+        assertEquals(
+            "Penyimpanan hanya-baca",
+            TransferFailureMessages.describe(IOException("write failed: EROFS (Read-only file system)"))
+        )
+        assertEquals(
+            "Berkas tidak ditemukan",
+            TransferFailureMessages.describe(IOException("open failed: ENOENT (No such file or directory)"))
+        )
+
+        class FakeErrnoException(msg: String) : Exception(msg)
+        val wrappedErrno = IOException("Gagal membaca", FakeErrnoException("open failed: EIO (I/O error)"))
+        assertEquals(
+            "Kesalahan I/O (disk/penyimpanan)",
+            TransferFailureMessages.describe(wrappedErrno)
+        )
+        assertEquals(
+            "Kesalahan I/O (disk/penyimpanan) saat memproses: data.bin",
+            TransferFailureMessages.describe(wrappedErrno, contextName = "data.bin")
+        )
+
+        val enospcWithPath = TransferFailureMessages.describe(
+            IOException("/storage/emulated/0/Movies/v.mp4: write failed: ENOSPC (No space left on device)")
+        )
+        assertEquals("Ruang penyimpanan penuh", enospcWithPath)
+        assertFalse(enospcWithPath.contains("/storage"))
+
+        assertEquals(
+            "Disk tujuan penuh",
+            TransferFailureMessages.describe(IOException("Disk tujuan penuh"))
+        )
+
+        val longUnknown = TransferFailureMessages.describe(
+            IOException("weird failure EPIPE-ish " + "x".repeat(5000))
+        )
+        assertTrue("hasil terlalu panjang: ${longUnknown.length}", longUnknown.length <= 4097)
+        assertFalse(longUnknown.contains("x".repeat(5000)))
+        assertEquals("kesalahan I/O", TransferFailureMessages.describe(IOException(null as String?)))
+    }
+
+    @Test
+    fun describeCopyFailureDeduplicatesMatchingSourceName() {
+        assertEquals(
+            "Gagal menyalin 'stale.bin': Berkas tidak ditemukan",
+            TransferFailureMessages.describeCopyFailure(
+                FileNotFoundException("/storage/emulated/0/stale.bin: open failed: ENOENT (No such file or directory)"),
+                "stale.bin"
+            )
+        )
+        assertEquals(
+            "Gagal menyalin 'big300.bin': Kesalahan I/O (disk/penyimpanan)",
+            TransferFailureMessages.describeCopyFailure(
+                IOException("close failed: EIO (I/O error)"),
+                "big300.bin"
+            )
+        )
+        assertEquals(
+            "Gagal menyalin 'src.bin': Izin akses ditolak: other.bin",
+            TransferFailureMessages.describeCopyFailure(
+                FileNotFoundException("/d/other.bin (Permission denied)"),
+                "src.bin"
+            )
+        )
+        assertEquals(
+            "Gagal menyalin 'f.txt': Disk tujuan penuh",
+            TransferFailureMessages.describeCopyFailure(
+                IOException("Disk tujuan penuh"),
+                "f.txt"
+            )
+        )
+    }
+
     private fun assertNoLoneSurrogates(text: String) {
         for (i in text.indices) {
             val ch = text[i]
