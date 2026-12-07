@@ -176,7 +176,9 @@ internal object TlsFailureClassifier {
 }
 
 /**
- * DIAGNOSIS sementara: meringkas urutan nama kelas exception pada rantai kegagalan TLS
+ * DIAGNOSIS: boleh dihapus setelah pemetaan Android stabil; dilacak di tiket Planka KF-25.
+ *
+ * Meringkas urutan nama kelas exception pada rantai kegagalan TLS
  * (kedalaman maks 8) agar QA berikutnya dapat membaca kelas exception Android yang sebenarnya
  * dan memperluas pemetaan (mis. hostname mismatch atau IP tanpa SAN).
  *
