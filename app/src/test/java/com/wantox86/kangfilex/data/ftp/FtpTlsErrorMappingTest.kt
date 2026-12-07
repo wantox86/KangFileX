@@ -7,13 +7,16 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Test
 import java.net.ConnectException
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.security.cert.CertPathBuilderException
 import java.security.cert.CertPathValidatorException
 import java.security.cert.CertificateException
 import java.security.cert.PKIXReason
+import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLPeerUnverifiedException
+import javax.net.ssl.SSLProtocolException
 
 class FtpTlsErrorMappingTest {
 
@@ -226,5 +229,104 @@ class FtpTlsErrorMappingTest {
         assertEquals(VfsConnectionException.defaultMessage(ConnectionErrorKind.TIMEOUT), timeout.message)
         assertEquals(ConnectionErrorKind.UNREACHABLE, unreachable.kind)
         assertEquals(VfsConnectionException.defaultMessage(ConnectionErrorKind.UNREACHABLE), unreachable.message)
+    }
+
+    @Test
+    fun remoteHostTerminatedHandshakeMapsToProtocolMismatchMessage() {
+        val error = SSLHandshakeException("Remote host terminated the handshake")
+
+        val mapped = connector.mapConnectException(error, secret = null)
+
+        assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
+        assertEquals(TLS_PROTOCOL_MISMATCH_MESSAGE, mapped.message)
+    }
+
+    @Test
+    fun sslProtocolExceptionMapsToProtocolMismatchMessage() {
+        val error = SSLProtocolException(
+            "SSL handshake aborted: ssl=0x1: I/O error during system call, Connection reset by peer"
+        )
+
+        val mapped = connector.mapConnectException(error, secret = null)
+
+        assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
+        assertEquals(TLS_PROTOCOL_MISMATCH_MESSAGE, mapped.message)
+    }
+
+    @Test
+    fun nonSslRecordAndUnsupportedSslMessageMapToProtocolMismatchMessage() {
+        val unsupported = connector.mapConnectException(
+            SSLException("Unsupported or unrecognized SSL message"),
+            secret = null
+        )
+        val nonRecord = connector.mapConnectException(
+            SSLException("Not an SSL/TLS record: 220 welcome"),
+            secret = null
+        )
+
+        assertEquals(ConnectionErrorKind.TLS_ERROR, unsupported.kind)
+        assertEquals(TLS_PROTOCOL_MISMATCH_MESSAGE, unsupported.message)
+        assertEquals(ConnectionErrorKind.TLS_ERROR, nonRecord.kind)
+        assertEquals(TLS_PROTOCOL_MISMATCH_MESSAGE, nonRecord.message)
+    }
+
+    @Test
+    fun directSslExceptionWithFtpErrorReplyCodeMapsToProtocolMismatchMessage() {
+        val reply530 = connector.mapConnectException(SSLException("530 Login incorrect"), secret = null)
+        val reply534 = connector.mapConnectException(SSLException("534 Policy requires TLS"), secret = null)
+
+        assertEquals(ConnectionErrorKind.TLS_ERROR, reply530.kind)
+        assertEquals(TLS_PROTOCOL_MISMATCH_MESSAGE, reply530.message)
+        assertEquals(ConnectionErrorKind.TLS_ERROR, reply534.kind)
+        assertEquals(TLS_PROTOCOL_MISMATCH_MESSAGE, reply534.message)
+    }
+
+    @Test
+    fun sslHandshakeWrappingConnectionResetSocketExceptionMapsToProtocolMismatchMessage() {
+        val error = SSLHandshakeException("Handshake failed").apply {
+            initCause(SocketException("Connection reset"))
+        }
+
+        val mapped = connector.mapConnectException(error, secret = null)
+
+        assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
+        assertEquals(TLS_PROTOCOL_MISMATCH_MESSAGE, mapped.message)
+    }
+
+    @Test
+    fun bareSocketExceptionConnectionResetMapsToUnreachableNotTlsProtocolMismatch() {
+        val mapped = connector.mapConnectException(SocketException("Connection reset"), secret = null)
+
+        assertEquals(ConnectionErrorKind.UNREACHABLE, mapped.kind)
+        assertEquals(VfsConnectionException.defaultMessage(ConnectionErrorKind.UNREACHABLE), mapped.message)
+        assertNotEquals(TLS_PROTOCOL_MISMATCH_MESSAGE, mapped.message)
+    }
+
+    @Test
+    fun untrustedCertificateTakesPrecedenceOverProtocolMismatchPattern() {
+        val certCause = CertificateException(
+            "PKIX path building failed: unable to find valid certification path"
+        )
+        val handshake = SSLHandshakeException("Remote host terminated the handshake").apply {
+            initCause(certCause)
+        }
+
+        val mapped = connector.mapConnectException(handshake, secret = null)
+
+        assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
+        assertEquals(TLS_UNTRUSTED_MESSAGE, mapped.message)
+    }
+
+    @Test
+    fun hostnameMismatchTakesPrecedenceOverProtocolMismatchPattern() {
+        val certCause = CertificateException("No subject alternative DNS name matching x found")
+        val handshake = SSLHandshakeException("Remote host terminated the handshake").apply {
+            initCause(certCause)
+        }
+
+        val mapped = connector.mapConnectException(handshake, secret = null)
+
+        assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
+        assertEquals(TLS_HOSTNAME_MISMATCH_MESSAGE, mapped.message)
     }
 }

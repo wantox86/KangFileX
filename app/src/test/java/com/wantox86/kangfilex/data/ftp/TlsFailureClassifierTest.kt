@@ -1,6 +1,7 @@
 package com.wantox86.kangfilex.data.ftp
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Test
 import java.io.IOException
 import java.net.SocketException
@@ -11,7 +12,9 @@ import java.security.cert.CertificateException
 import java.security.cert.CertificateExpiredException
 import java.security.cert.CertificateNotYetValidException
 import java.security.cert.PKIXReason
+import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
+import javax.net.ssl.SSLProtocolException
 
 class TlsFailureClassifierTest {
 
@@ -165,5 +168,67 @@ class TlsFailureClassifierTest {
         }
 
         assertEquals(TlsFailureKind.EXPIRED, TlsFailureClassifier.classify(collectCauses(wrapped)))
+    }
+
+    @Test
+    fun protocolMismatchExceptionsClassifyAsProtocol() {
+        assertEquals(
+            TlsFailureKind.PROTOCOL,
+            TlsFailureClassifier.classify(collectCauses(SSLProtocolException("Wrong version number")))
+        )
+        assertEquals(
+            TlsFailureKind.PROTOCOL,
+            TlsFailureClassifier.classify(collectCauses(SSLException("530 Login incorrect")))
+        )
+        assertEquals(
+            TlsFailureKind.PROTOCOL,
+            TlsFailureClassifier.classify(collectCauses(SSLException("Not an SSL/TLS record")))
+        )
+    }
+
+    @Test
+    fun nonProtocolErrorsDoNotClassifyAsProtocol() {
+        assertEquals(
+            TlsFailureKind.OTHER,
+            TlsFailureClassifier.classify(collectCauses(SocketException("Connection reset")))
+        )
+        assertEquals(
+            TlsFailureKind.OTHER,
+            TlsFailureClassifier.classify(collectCauses(SSLHandshakeException("Handshake failed")))
+        )
+        assertEquals(
+            TlsFailureKind.OTHER,
+            TlsFailureClassifier.classify(collectCauses(SSLHandshakeException("530 Login incorrect")))
+        )
+    }
+
+    @Test
+    fun tlsFailureChainSummaryLogsOnlyClassNamesWithoutSensitiveMessages() {
+        val summary = tlsFailureChainSummary(
+            listOf(
+                SSLHandshakeException("rahasia-host.example:990 password=xyz"),
+                CertificateException("CN=secret-cert")
+            )
+        )
+
+        assertEquals(
+            "TLS failure chain: javax.net.ssl.SSLHandshakeException <- java.security.cert.CertificateException",
+            summary
+        )
+        assertFalse(summary.contains("rahasia"))
+        assertFalse(summary.contains("password"))
+        assertFalse(summary.contains("secret-cert"))
+    }
+
+    @Test
+    fun tlsFailureChainSummaryTruncatesChainToEightEntries() {
+        val chain = List(12) { index ->
+            if (index % 2 == 0) SSLException("msg-$index") else IOException("io-$index")
+        }
+
+        val summary = tlsFailureChainSummary(chain)
+        val separatorCount = summary.split(" <- ").size - 1
+
+        assertEquals(7, separatorCount)
     }
 }

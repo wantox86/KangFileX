@@ -135,6 +135,8 @@ internal const val TLS_UNTRUSTED_MESSAGE =
     "Sertifikat server tidak dipercaya (self-signed atau CA tidak dikenal)"
 internal const val TLS_EXPIRED_MESSAGE =
     "Sertifikat server sudah kadaluarsa atau belum berlaku"
+internal const val TLS_PROTOCOL_MISMATCH_MESSAGE =
+    "Server tidak mendukung koneksi aman di port/protokol ini. Periksa tipe (FTP/FTPES/FTPS) dan port."
 
 class CommonsNetFtpConnector internal constructor(
     private val baseTrustManager: X509TrustManager?
@@ -246,6 +248,9 @@ class CommonsNetFtpConnector internal constructor(
                 cause = sanitizeCause(error, secret)
             )
         }
+        if (causes.any { it is SSLException || it is CertificateException }) {
+            Log.w(TAG, tlsFailureChainSummary(causes))
+        }
         if (causes.any { isHostnameMismatchCause(it) }) {
             return VfsConnectionException(
                 kind = ConnectionErrorKind.TLS_ERROR,
@@ -262,6 +267,11 @@ class CommonsNetFtpConnector internal constructor(
             TlsFailureKind.UNTRUSTED -> return VfsConnectionException(
                 kind = ConnectionErrorKind.TLS_ERROR,
                 message = TLS_UNTRUSTED_MESSAGE,
+                cause = sanitizeCause(error, secret)
+            )
+            TlsFailureKind.PROTOCOL -> return VfsConnectionException(
+                kind = ConnectionErrorKind.TLS_ERROR,
+                message = TLS_PROTOCOL_MISMATCH_MESSAGE,
                 cause = sanitizeCause(error, secret)
             )
             TlsFailureKind.OTHER -> Unit
@@ -349,6 +359,7 @@ class CommonsNetFtpConnector internal constructor(
     }
 
     private companion object {
+        const val TAG = "CommonsNetFtpConnector"
         const val MAX_CAUSE_DEPTH = 16
         const val TOO_MANY_CONNECTIONS_MESSAGE =
             "Server menolak koneksi tambahan (batas koneksi per IP)"
