@@ -20,6 +20,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
@@ -43,6 +44,7 @@ import com.wantox86.kangfilex.presentation.ui.components.KangTopBar
 import com.wantox86.kangfilex.presentation.ui.components.ServerActionDialogHost
 import com.wantox86.kangfilex.presentation.ui.components.ServerFormDialog
 import com.wantox86.kangfilex.presentation.ui.components.ServerPaneActions
+import com.wantox86.kangfilex.presentation.ui.components.TransferDetailDialog
 import com.wantox86.kangfilex.presentation.ui.components.TransferDialogsHost
 import com.wantox86.kangfilex.presentation.ui.theme.KangColors
 import com.wantox86.kangfilex.presentation.viewmodel.DualPaneViewModel
@@ -57,6 +59,7 @@ fun DualPaneScreen(
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val transferState by viewModel.transferState.collectAsStateWithLifecycle()
+    val transferDetail by viewModel.transferDetail.collectAsStateWithLifecycle()
     val serversInUse by viewModel.serversInUse.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val leftListState = rememberLazyListState()
@@ -78,10 +81,21 @@ fun DualPaneScreen(
                 is UiEvent.ShowSnackbar -> {
                     launch {
                         snackbarHostState.currentSnackbarData?.dismiss()
-                        snackbarHostState.showSnackbar(
-                            message = event.message,
-                            duration = SnackbarDuration.Short
-                        )
+                        if (event.actionLabel != null) {
+                            val result = snackbarHostState.showSnackbar(
+                                message = event.message,
+                                actionLabel = event.actionLabel,
+                                duration = SnackbarDuration.Long
+                            )
+                            if (result == SnackbarResult.ActionPerformed && event.detailJobId != null) {
+                                viewModel.onTransferDetailOpen(event.detailJobId)
+                            }
+                        } else {
+                            snackbarHostState.showSnackbar(
+                                message = event.message,
+                                duration = SnackbarDuration.Short
+                            )
+                        }
                     }
                 }
                 is UiEvent.ScrollToNode -> {
@@ -166,6 +180,13 @@ fun DualPaneScreen(
         onCancel = { viewModel.onTransferCancel() },
         onResolveConflict = { viewModel.onResolveConflict(it) }
     )
+
+    transferDetail?.let { report ->
+        TransferDetailDialog(
+            report = report,
+            onDismiss = viewModel::onTransferDetailDismiss
+        )
+    }
 
     FileOpDialogHost(
         state = uiState.fileOpDialog,
