@@ -9,6 +9,8 @@ import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
@@ -44,36 +46,39 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal const val SOFT_INPUT_ADJUST_MASK = 0xf0
 
 /**
- * Nilai flag `WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE` dalam bentuk konstanta murni.
+ * Nilai flag `WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING` dalam bentuk konstanta murni.
  */
-internal const val SOFT_INPUT_ADJUST_RESIZE_FLAG = 0x10
+internal const val SOFT_INPUT_ADJUST_NOTHING_FLAG = 0x30
 
 /**
- * Menghitung nilai `softInputMode` jendela dialog dengan mengganti bit adjust menjadi
- * `SOFT_INPUT_ADJUST_RESIZE` sambil mempertahankan bit `SOFT_INPUT_STATE_*` dan bit bendera
+ * Menghitung `softInputMode` jendela dialog dengan mengganti bit adjust menjadi
+ * `SOFT_INPUT_ADJUST_NOTHING` sambil mempertahankan bit `SOFT_INPUT_STATE_*` dan bit bendera
  * lainnya (mis. `SOFT_INPUT_IS_FORWARD_NAVIGATION`).
  */
 internal fun dialogSoftInputModeFor(
     currentSoftInputMode: Int,
     adjustMask: Int = SOFT_INPUT_ADJUST_MASK,
-    adjustResizeFlag: Int = SOFT_INPUT_ADJUST_RESIZE_FLAG
-): Int = (currentSoftInputMode and adjustMask.inv()) or adjustResizeFlag
+    adjustFlag: Int = SOFT_INPUT_ADJUST_NOTHING_FLAG
+): Int = (currentSoftInputMode and adjustMask.inv()) or adjustFlag
 
 /**
- * Mematikan pan jendela dialog saat keyboard lunak (IME) muncul pada semua API level.
+ * Mematikan pan DAN resize-oleh-sistem pada jendela dialog saat keyboard lunak (IME) muncul,
+ * lalu membiarkan Compose menyusutkan konten lewat inset IME.
  *
- * Alasan pendekatan ini:
- * 1. Pada Compose UI 1.7.6, `DialogWrapper` hanya memanggil
- *    `window.setSoftInputMode(SOFT_INPUT_ADJUST_RESIZE)` ketika `Build.VERSION.SDK_INT < 31` dan
- *    `decorFitsSystemWindows = false`. Pada API >= 31, Compose tidak mengatur `softInputMode`
- *    sama sekali.
- * 2. Tanpa pengaturan eksplisit tersebut, jendela dialog memakai mode default sistem yang
- *    melakukan pan (menggeser seluruh jendela dialog ke atas) saat keyboard terbuka, sehingga
- *    header dan baris tombol keluar dari layar (terutama di orientasi landscape).
- * 3. Dengan menyetel `SOFT_INPUT_ADJUST_RESIZE` secara eksplisit pada semua API level sambil
- *    mempertahankan bit `SOFT_INPUT_STATE_*`, dipadukan dengan `decorFitsSystemWindows = false`
- *    dan `windowInsetsPadding(WindowInsets.safeDrawing)` (yang mencakup inset IME), jendela
- *    dialog tidak di-pan dan layout Compose menyusut rapi mengikuti area di atas keyboard.
+ * Bukti (emulator API 34, Gboard, `dumpsys window` + `uiautomator dump`):
+ * 1. Mode default dialog (`ADJUST_UNSPECIFIED`) membuat sistem menggeser (pan) seluruh jendela
+ *    sehingga header dan tombol keluar dari layar (terutama landscape).
+ * 2. `ADJUST_RESIZE` (percobaan sebelumnya) menghilangkan pan, tetapi untuk jendela dialog yang
+ *    tidak ber-`FIT_INSETS_CONTROLLED` sistem lalu MENGECILKAN frame jendela di atas IME
+ *    (`frame=[128,63][2400,502]`) dan inset IME yang diterima Compose menjadi 0
+ *    (`WindowInsets.ime` = 0 walau `isVisible(ime)` = true). Pohon view tetap setinggi 953 px:
+ *    viewport scroll `[200,1005]` jauh lebih tinggi dari ruang di atas IME (top 502), sehingga
+ *    Port/Password/tombol tertutup keyboard dan `bringIntoView` menganggap field sudah terlihat.
+ * 3. `ADJUST_NOTHING`: frame jendela tetap penuh (`frame=[128,63][2400,1016]`), tidak ada pan,
+ *    dan inset IME dikirim ke Compose sehingga `windowInsetsPadding(WindowInsets.safeDrawing)`
+ *    menyusutkan konten: viewport scroll menjadi `[200,491]` dengan IME top 502.
+ *
+ * Bit `SOFT_INPUT_STATE_*` dipertahankan.
  */
 @Suppress("DEPRECATION")
 @Composable
@@ -85,12 +90,35 @@ internal fun DisableDialogWindowPan() {
         val targetMode = dialogSoftInputModeFor(
             currentSoftInputMode = currentMode,
             adjustMask = WindowManager.LayoutParams.SOFT_INPUT_MASK_ADJUST,
-            adjustResizeFlag = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+            adjustFlag = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
         )
         if (targetMode != currentMode) {
             window.setSoftInputMode(targetMode)
         }
     }
+}
+
+/**
+ * Menyimpan tinggi viewport area scroll form (px). Diisi oleh kolom scroll lewat `onSizeChanged`
+ * dan dibaca [rememberBringIntoViewOnFocusModifier] untuk (1) memicu scroll ulang tiap viewport
+ * menyusut/melebar karena IME dan (2) menyempitkan margin bila viewport nyaris sebesar field.
+ */
+internal class FormScrollViewport {
+    var heightPx by mutableIntStateOf(0)
+}
+
+internal val LocalFormScrollViewport = compositionLocalOf { FormScrollViewport() }
+
+/**
+ * Margin vertikal (px) di atas dan di bawah field saat di-scroll ke area terlihat: sebesar
+ * [preferredPx] bila viewport cukup lega, selain itu dibagi dua dari sisa ruang
+ * (`(viewport - field) / 2`) agar field tetap muat utuh di viewport kecil (mis. landscape dengan
+ * keyboard teks). Nilai tidak pernah negatif; viewport tak diketahui (<= 0) memakai [preferredPx].
+ */
+internal fun focusRevealMarginPx(viewportPx: Int, fieldPx: Int, preferredPx: Float): Float {
+    if (viewportPx <= 0 || fieldPx <= 0) return preferredPx
+    val spare = (viewportPx - fieldPx) / 2f
+    return spare.coerceIn(0f, preferredPx)
 }
 
 /** Jeda stabil (ms) tinggi IME sebelum field fokus di-scroll ulang ke area terlihat. */
@@ -160,17 +188,19 @@ internal fun rememberBringIntoViewOnFocusModifier(): Modifier {
     val density = LocalDensity.current
     val marginPx = with(density) { 8.dp.toPx() }
     val imeInsets = WindowInsets.ime
+    val scrollViewport = LocalFormScrollViewport.current
 
     LaunchedEffect(isFocused) {
         if (!isFocused) return@LaunchedEffect
         suspend fun bringIn() {
             if (size.width > 0 && size.height > 0) {
+                val margin = focusRevealMarginPx(scrollViewport.heightPx, size.height, marginPx)
                 requester.bringIntoView(
                     Rect(
                         left = 0f,
-                        top = -marginPx,
+                        top = -margin,
                         right = size.width.toFloat(),
-                        bottom = size.height + marginPx
+                        bottom = size.height + margin
                     )
                 )
             } else {
@@ -178,7 +208,7 @@ internal fun rememberBringIntoViewOnFocusModifier(): Modifier {
             }
         }
         bringIn()
-        snapshotFlow { imeInsets.getBottom(density) }
+        snapshotFlow { imeInsets.getBottom(density) to scrollViewport.heightPx }
             .distinctUntilChanged()
             .debounce(IME_SETTLE_DEBOUNCE_MS)
             .collect { bringIn() }

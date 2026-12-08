@@ -60,6 +60,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -574,9 +575,11 @@ fun ServerFormDialog(
     ) {
         DisableDialogWindowPan()
         val imeVisible = WindowInsets.isImeVisible
+        val scrollViewport = remember { FormScrollViewport() }
         val hideIme = rememberDialogImeHider()
         val onTestClick: () -> Unit = { performTest(hideIme) }
 
+        androidx.compose.runtime.CompositionLocalProvider(LocalFormScrollViewport provides scrollViewport) {
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -668,6 +671,7 @@ fun ServerFormDialog(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .weight(1f)
+                                .onSizeChanged { scrollViewport.heightPx = it.height }
                                 .verticalScroll(scrollState)
                                 .padding(top = 8.dp, bottom = 4.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -705,6 +709,7 @@ fun ServerFormDialog(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .weight(1f, fill = false)
+                                .onSizeChanged { scrollViewport.heightPx = it.height }
                                 .verticalScroll(scrollState)
                                 .padding(top = 8.dp, bottom = 4.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -726,6 +731,7 @@ fun ServerFormDialog(
                     }
                 }
             }
+        }
         }
     }
 }
