@@ -29,6 +29,7 @@ import com.wantox86.kangfilex.presentation.ui.DualPaneScreen
 import com.wantox86.kangfilex.presentation.ui.theme.KangFileXTheme
 import com.wantox86.kangfilex.presentation.viewmodel.DualPaneViewModel
 import com.wantox86.kangfilex.service.TransferForegroundService
+import com.wantox86.kangfilex.service.TransferNotificationIntents
 
 class MainActivity : ComponentActivity() {
 
@@ -82,6 +83,7 @@ class MainActivity : ComponentActivity() {
         }
 
         viewModel.onPermissionChanged(hasAllFilesAccess())
+        handleTransferDetailIntent(intent, isRecreated = savedInstanceState != null)
 
         setContent {
             KangFileXTheme {
@@ -104,6 +106,21 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleTransferDetailIntent(intent, isRecreated = false)
+    }
+
+    private fun handleTransferDetailIntent(intent: Intent?, isRecreated: Boolean) {
+        val rawJobId = intent?.getStringExtra(TransferNotificationIntents.EXTRA_TRANSFER_JOB_ID)
+        val jobId = TransferNotificationIntents.jobIdToOpen(rawJobId, isRecreated)
+        if (jobId != null) {
+            viewModel.onTransferDetailOpen(jobId)
+        }
+        intent?.removeExtra(TransferNotificationIntents.EXTRA_TRANSFER_JOB_ID)
     }
 
     private fun hasAllFilesAccess(): Boolean {

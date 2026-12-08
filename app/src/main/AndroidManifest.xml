@@ -26,9 +26,14 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.KangFileX">
+        <!-- launchMode=singleTop agar tap notifikasi hasil transfer ke instance MainActivity
+             yang sudah aktif memanggil onNewIntent alih-alih membuat instance kedua;
+             alur izin (ActivityResultLauncher), rotasi, dan notifikasi tidak terpengaruh
+             karena launcher tetap terikat ke instance activity yang sama. -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:theme="@style/Theme.KangFileX">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

@@ -430,4 +430,59 @@ class DualPaneViewModelTransferDetailTest {
             env.close()
         }
     }
+
+    @Test
+    fun onTransferDetailOpenReopensSameJobAfterDismissAndDismissClears() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val env = createEnv(dispatcher)
+        val vm = env.viewModel
+
+        try {
+            advanceUntilIdle()
+
+            env.queueManager.enqueue(
+                TransferRequest(
+                    jobId = "job-reopen",
+                    operation = TransferOperation.COPY,
+                    sources = listOf(okFile),
+                    destDirPath = dstPath,
+                    destProviderId = "server-tidak-ada"
+                )
+            )
+            advanceUntilIdle()
+
+            vm.onTransferDetailOpen("job-reopen")
+            val firstOpened = vm.transferDetail.value
+            assertNotNull(firstOpened)
+            assertEquals("job-reopen", firstOpened?.jobId)
+
+            vm.onTransferDetailDismiss()
+            assertNull(vm.transferDetail.value)
+
+            vm.onTransferDetailOpen("job-reopen")
+            assertEquals(firstOpened, vm.transferDetail.value)
+
+            vm.onTransferDetailDismiss()
+            assertNull(vm.transferDetail.value)
+        } finally {
+            env.close()
+        }
+    }
+
+    @Test
+    fun onTransferDetailOpenWithUnknownJobIdWhenEmptyKeepsNull() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val env = createEnv(dispatcher)
+        val vm = env.viewModel
+
+        try {
+            advanceUntilIdle()
+
+            assertNull(vm.transferDetail.value)
+            vm.onTransferDetailOpen("job-tidak-dikenal")
+            assertNull(vm.transferDetail.value)
+        } finally {
+            env.close()
+        }
+    }
 }
