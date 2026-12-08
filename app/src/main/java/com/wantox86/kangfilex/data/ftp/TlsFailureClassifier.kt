@@ -174,17 +174,3 @@ internal object TlsFailureClassifier {
         return false
     }
 }
-
-/**
- * DIAGNOSIS: boleh dihapus setelah pemetaan Android stabil; dilacak di tiket Planka KF-25.
- *
- * Meringkas urutan nama kelas exception pada rantai kegagalan TLS
- * (kedalaman maks 8) agar QA berikutnya dapat membaca kelas exception Android yang sebenarnya
- * dan memperluas pemetaan (mis. hostname mismatch atau IP tanpa SAN).
- *
- * Sengaja hanya memuat nama kelas lengkap (`javaClass.name`) dan tidak memuat pesan exception,
- * host, port, kredensial, ataupun isi sertifikat.
- */
-internal fun tlsFailureChainSummary(causes: List<Throwable>): String {
-    return "TLS failure chain: " + causes.take(8).joinToString(" <- ") { it.javaClass.name }
-}

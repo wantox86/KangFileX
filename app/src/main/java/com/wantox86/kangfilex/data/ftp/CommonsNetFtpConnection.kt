@@ -252,9 +252,6 @@ class CommonsNetFtpConnector internal constructor(
                 cause = sanitizeCause(error, secret)
             )
         }
-        if (causes.any { it is SSLException || it is CertificateException }) {
-            Log.w(TAG, tlsFailureChainSummary(causes))
-        }
         if (causes.any { isHostnameMismatchCause(it) } || isAndroidNoSanMismatch(causes)) {
             return VfsConnectionException(
                 kind = ConnectionErrorKind.TLS_ERROR,
@@ -402,7 +399,6 @@ class CommonsNetFtpConnector internal constructor(
     }
 
     private companion object {
-        const val TAG = "CommonsNetFtpConnector"
         const val MAX_CAUSE_DEPTH = 16
         const val TOO_MANY_CONNECTIONS_MESSAGE =
             "Server menolak koneksi tambahan (batas koneksi per IP)"
