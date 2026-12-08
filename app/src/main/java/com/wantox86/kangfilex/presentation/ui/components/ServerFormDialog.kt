@@ -1,6 +1,7 @@
 package com.wantox86.kangfilex.presentation.ui.components
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -14,6 +15,8 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -24,6 +27,8 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -44,7 +49,9 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -54,6 +61,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -79,16 +87,43 @@ import kotlinx.coroutines.launch
  * Keputusan menggunakan tinggi layar (`LocalConfiguration.current.screenHeightDp`, tidak
  * terpengaruh keyboard) alih-alih tinggi area terlihat agar cabang layout tidak berpindah saat
  * keyboard muncul (pindah cabang membuat field kehilangan fokus sehingga keyboard menutup sendiri).
- * Ambang 600dp membuat semua orientasi landscape ponsel (≈360-450dp) dan layar kecil memakai layout
- * kompak, sedangkan portrait ponsel (≥640dp) tetap memakai layout biasa dengan sisa ruang ≥ ±340dp
- * saat keyboard terbuka sehingga baris tombol tetap muat.
+ * Ambang 600dp membuat semua landscape ponsel dan portrait ponsel kecil (mis. 360x640 ->
+ * `screenHeightDp` ≈ 568) memakai layout kompak, sedangkan portrait ponsel yang lebih tinggi
+ * (`screenHeightDp >= 600`, mis. 411x891) memakai layout biasa.
+ *
+ * Di dalam mode kompak, keputusan apakah tombol aksi ditaruh di bawah judul (stacked) ditentukan
+ * oleh lebar efektif layar (`screenWidthDp / max(fontScale, 1f) < 420dp`) lewat
+ * [compactActionsStacked] agar tombol tidak terpotong pada layar sempit atau skala font besar.
+ * Pada mode kompak yang tidak stacked, judul disembunyikan saat keyboard (IME) terlihat lewat
+ * [compactTitleVisible] untuk menghemat ruang vertikal bagi area field.
  */
 internal const val COMPACT_FORM_SCREEN_HEIGHT_DP = 600
+
+/**
+ * Batas atas lebar efektif layar (dp) di bawahnya header mode kompak menumpuk judul di atas
+ * baris tombol aksi agar tombol dapat membungkus rapi tanpa terpotong.
+ */
+internal const val COMPACT_ACTIONS_STACKED_MAX_EFFECTIVE_WIDTH_DP = 420
 
 internal fun isCompactFormHeight(screenHeightDp: Int): Boolean =
     screenHeightDp < COMPACT_FORM_SCREEN_HEIGHT_DP
 
-@OptIn(ExperimentalLayoutApi::class)
+/**
+ * Menentukan apakah tombol aksi pada mode kompak harus ditaruh di bawah judul (stacked)
+ * berdasarkan lebar efektif `screenWidthDp / max(fontScale, 1f)`.
+ */
+internal fun compactActionsStacked(screenWidthDp: Int, fontScale: Float): Boolean {
+    val effectiveWidthDp = screenWidthDp / maxOf(fontScale, 1f)
+    return effectiveWidthDp < COMPACT_ACTIONS_STACKED_MAX_EFFECTIVE_WIDTH_DP
+}
+
+/**
+ * Menentukan apakah judul ditampilkan pada header mode kompak yang tidak stacked.
+ * Saat keyboard (IME) terlihat, judul disembunyikan agar ruang vertikal area field lebih lega.
+ */
+internal fun compactTitleVisible(imeVisible: Boolean): Boolean = !imeVisible
+
+@OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun ServerFormDialog(
     state: ServerFormState,
@@ -171,13 +206,16 @@ fun ServerFormDialog(
     }
 
     val scrollState = rememberScrollState()
-    val compact = isCompactFormHeight(LocalConfiguration.current.screenHeightDp)
+    val configuration = LocalConfiguration.current
+    val compact = isCompactFormHeight(configuration.screenHeightDp)
+    val stackedActions = compactActionsStacked(configuration.screenWidthDp, configuration.fontScale)
 
-    val onTestClick: () -> Unit = {
+    val performTest: (hideIme: () -> Unit) -> Unit = { hideIme ->
         attemptedSubmit = true
         if (!errors.hasErrors) {
             val config = ServerFormValidation.buildConfig(formInput, serverId, editing)
             val pwd = if (anonymous) null else password.ifBlank { null }
+            hideIme()
             isTesting = true
             testResult = null
             scope.launch {
@@ -207,7 +245,9 @@ fun ServerFormDialog(
                                 labelTouched = true
                                 clearTestResult()
                             },
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(rememberBringIntoViewOnFocusModifier()),
                             singleLine = true,
                             label = { Text("Label *") },
                             placeholder = { Text("Mis. NAS Rumah", color = KangColors.TextMuted) },
@@ -232,7 +272,9 @@ fun ServerFormDialog(
                                 hostTouched = true
                                 clearTestResult()
                             },
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(rememberBringIntoViewOnFocusModifier()),
                             singleLine = true,
                             label = { Text("Host / IP *") },
                             placeholder = { Text("Mis. 192.168.1.10", color = KangColors.TextMuted) },
@@ -309,7 +351,9 @@ fun ServerFormDialog(
                                 portEdited = newValue.isNotBlank()
                                 clearTestResult()
                             },
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(rememberBringIntoViewOnFocusModifier()),
                             singleLine = true,
                             label = { Text("Port") },
                             placeholder = {
@@ -344,7 +388,9 @@ fun ServerFormDialog(
                                     shareTouched = true
                                     clearTestResult()
                                 },
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .then(rememberBringIntoViewOnFocusModifier()),
                                 singleLine = true,
                                 label = { Text("Nama Share *") },
                                 placeholder = { Text("Mis. Media", color = KangColors.TextMuted) },
@@ -371,7 +417,9 @@ fun ServerFormDialog(
                                     domain = it
                                     clearTestResult()
                                 },
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .then(rememberBringIntoViewOnFocusModifier()),
                                 singleLine = true,
                                 label = { Text("Domain (opsional)") },
                                 placeholder = { Text("Mis. WORKGROUP", color = KangColors.TextMuted) },
@@ -409,7 +457,9 @@ fun ServerFormDialog(
                                     username = it
                                     clearTestResult()
                                 },
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .then(rememberBringIntoViewOnFocusModifier()),
                                 singleLine = true,
                                 label = { Text("Username") },
                                 keyboardOptions = KeyboardOptions(
@@ -425,7 +475,9 @@ fun ServerFormDialog(
                                     password = it
                                     clearTestResult()
                                 },
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .then(rememberBringIntoViewOnFocusModifier()),
                                 singleLine = true,
                                 label = { Text("Password") },
                                 visualTransformation = PasswordVisualTransformation(),
@@ -466,7 +518,9 @@ fun ServerFormDialog(
                                     rootPath = it
                                     clearTestResult()
                                 },
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .then(rememberBringIntoViewOnFocusModifier()),
                                 singleLine = true,
                                 label = { Text("Root Path") },
                                 placeholder = { Text("/", color = KangColors.TextMuted) },
@@ -488,8 +542,24 @@ fun ServerFormDialog(
                             )
                         }
 
+                        val testResultRequester = remember { BringIntoViewRequester() }
+                        val resultDensity = LocalDensity.current
+                        val resultImeInsets = WindowInsets.ime
+                        LaunchedEffect(testResult) {
+                            if (testResult != null) {
+                                // Tunggu IME benar-benar tertutup (maks IME_HIDE_TIMEOUT_MS); bila tetap
+                                // terbuka, viewport sudah menyusut sehingga scroll tetap ke atas IME.
+                                awaitImeClosed(snapshotFlow { resultImeInsets.getBottom(resultDensity) })
+                                withFrameNanos { }
+                                withFrameNanos { }
+                                testResultRequester.bringIntoView()
+                            }
+                        }
                         testResult?.let { result ->
-                            TestConnectionResultBanner(result = result)
+                            TestConnectionResultBanner(
+                                result = result,
+                                modifier = Modifier.bringIntoViewRequester(testResultRequester)
+                            )
                         }
     }
 
@@ -502,7 +572,10 @@ fun ServerFormDialog(
             decorFitsSystemWindows = false
         )
     ) {
+        DisableDialogWindowPan()
         val imeVisible = WindowInsets.isImeVisible
+        val hideIme = rememberDialogImeHider()
+        val onTestClick: () -> Unit = { performTest(hideIme) }
 
         Box(
             modifier = Modifier
@@ -534,40 +607,69 @@ fun ServerFormDialog(
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .padding(horizontal = 16.dp, vertical = 8.dp)
+                            .padding(horizontal = 16.dp, vertical = 4.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
+                        if (stackedActions) {
                             Text(
                                 text = titleText,
                                 style = MaterialTheme.typography.titleMedium,
                                 fontWeight = FontWeight.SemiBold,
                                 color = KangColors.TextPrimary,
-                                maxLines = 1,
+                                maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier.fillMaxWidth()
                             )
                             ServerFormActions(
                                 isTesting = isTesting,
                                 saveEnabled = !errors.hasErrors && !isTesting,
                                 compact = true,
+                                stacked = true,
                                 onTest = onTestClick,
                                 onCancel = onDismiss,
                                 onSave = onSaveClick
                             )
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (compactTitleVisible(imeVisible)) {
+                                    Text(
+                                        text = titleText,
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = KangColors.TextPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                } else {
+                                    Spacer(modifier = Modifier.weight(1f))
+                                }
+                                ServerFormActions(
+                                    isTesting = isTesting,
+                                    saveEnabled = !errors.hasErrors && !isTesting,
+                                    compact = true,
+                                    stacked = false,
+                                    onTest = onTestClick,
+                                    onCancel = onDismiss,
+                                    onSave = onSaveClick
+                                )
+                            }
                         }
 
-                        HorizontalDivider(color = KangColors.Divider, thickness = 1.dp)
-                        Spacer(modifier = Modifier.height(6.dp))
+                        if (!imeVisible) {
+                            HorizontalDivider(color = KangColors.Divider, thickness = 1.dp)
+                            Spacer(modifier = Modifier.height(4.dp))
+                        }
 
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .weight(1f)
-                                .verticalScroll(scrollState),
+                                .verticalScroll(scrollState)
+                                .padding(top = 8.dp, bottom = 4.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                             content = fieldsContent
                         )
@@ -603,7 +705,8 @@ fun ServerFormDialog(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .weight(1f, fill = false)
-                                .verticalScroll(scrollState),
+                                .verticalScroll(scrollState)
+                                .padding(top = 8.dp, bottom = 4.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                             content = fieldsContent
                         )
@@ -633,18 +736,15 @@ private fun ServerFormActions(
     isTesting: Boolean,
     saveEnabled: Boolean,
     compact: Boolean,
+    stacked: Boolean = false,
     onTest: () -> Unit,
     onCancel: () -> Unit,
     onSave: () -> Unit
 ) {
     if (compact) {
         val compactPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
-        val compactModifier = Modifier.heightIn(min = 40.dp)
-
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+        val compactModifier = Modifier.heightIn(min = 48.dp)
+        val compactButtons: @Composable () -> Unit = {
             OutlinedButton(
                 onClick = onTest,
                 enabled = !isTesting,
@@ -704,6 +804,23 @@ private fun ServerFormActions(
                     fontWeight = FontWeight.SemiBold,
                     style = MaterialTheme.typography.labelLarge
                 )
+            }
+        }
+
+        if (stacked) {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.End),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                compactButtons()
+            }
+        } else {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                compactButtons()
             }
         }
     } else {
@@ -803,11 +920,14 @@ private fun FormSwitchRow(
 }
 
 @Composable
-private fun TestConnectionResultBanner(result: ServerTestResult) {
+private fun TestConnectionResultBanner(
+    result: ServerTestResult,
+    modifier: Modifier = Modifier
+) {
     when (result) {
         is ServerTestResult.Success -> {
             Column(
-                modifier = Modifier
+                modifier = modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(8.dp))
                     .background(KangColors.NetworkGreen.copy(alpha = 0.14f))
@@ -824,7 +944,7 @@ private fun TestConnectionResultBanner(result: ServerTestResult) {
 
         is ServerTestResult.Failure -> {
             Column(
-                modifier = Modifier
+                modifier = modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(8.dp))
                     .background(KangColors.ErrorRed.copy(alpha = 0.14f))
