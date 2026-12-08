@@ -46,6 +46,7 @@ import com.wantox86.kangfilex.domain.model.VfsFile
 import com.wantox86.kangfilex.domain.transfer.ConflictAction
 import com.wantox86.kangfilex.domain.transfer.ConflictDecision
 import com.wantox86.kangfilex.domain.transfer.ConflictInfo
+import com.wantox86.kangfilex.presentation.model.DisplayNames
 import com.wantox86.kangfilex.presentation.ui.theme.KangColors
 import com.wantox86.kangfilex.util.Formatters
 
@@ -91,7 +92,7 @@ fun ConflictResolutionDialog(
                     verticalArrangement = Arrangement.spacedBy(contentSpacing)
                 ) {
                     Text(
-                        text = info.sourceFile.name,
+                        text = DisplayNames.safe(info.sourceFile.name),
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.SemiBold,
                         color = KangColors.TextPrimary,

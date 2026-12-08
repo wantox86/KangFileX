@@ -37,6 +37,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.wantox86.kangfilex.presentation.model.DisplayNames
 import com.wantox86.kangfilex.presentation.model.FileOpDialogState
 import com.wantox86.kangfilex.presentation.ui.theme.KangColors
 
@@ -98,7 +99,7 @@ fun NewFolderDialog(
         text = {
             Column(modifier = Modifier.fillMaxWidth()) {
                 Text(
-                    text = "Lokasi: ${state.parentPath}",
+                    text = "Lokasi: ${DisplayNames.safe(state.parentPath)}",
                     style = MaterialTheme.typography.bodySmall,
                     color = KangColors.TextSecondary,
                     maxLines = 2,
@@ -233,7 +234,7 @@ fun DeleteConfirmDialog(
 ) {
     val count = state.items.size
     val summaryText = if (count == 1) {
-        "Apakah Anda yakin ingin menghapus \"${state.items.first().name}\" (1 item)?"
+        "Apakah Anda yakin ingin menghapus \"${DisplayNames.safe(state.items.first().name)}\" (1 item)?"
     } else {
         "Apakah Anda yakin ingin menghapus $count item terpilih?"
     }

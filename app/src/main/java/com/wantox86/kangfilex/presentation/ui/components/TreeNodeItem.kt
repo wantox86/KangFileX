@@ -43,6 +43,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.wantox86.kangfilex.presentation.model.DisplayNames
 import com.wantox86.kangfilex.presentation.model.TreeNodeUiState
 import com.wantox86.kangfilex.presentation.ui.theme.KangColors
 import com.wantox86.kangfilex.util.Formatters
@@ -158,7 +159,7 @@ fun TreeNodeItem(
         // Name & Metadata subtitle
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = node.file.name,
+                text = DisplayNames.safe(node.file.name),
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = if (node.depth == 0 || node.isFocusedTarget) FontWeight.SemiBold else FontWeight.Normal,
                 color = if (node.depth == 0) KangColors.StorageCyan else KangColors.TextPrimary,
@@ -217,7 +218,7 @@ private fun buildSubtitle(node: TreeNodeUiState): String {
     if (node.file.isDirectory) {
         val counts = Formatters.formatFolderCounts(node.file.childDirCount, node.file.childFileCount)
         return if (node.depth == 0) {
-            "${node.file.path} • $counts"
+            "${DisplayNames.safe(node.file.path)} • $counts"
         } else {
             counts
         }

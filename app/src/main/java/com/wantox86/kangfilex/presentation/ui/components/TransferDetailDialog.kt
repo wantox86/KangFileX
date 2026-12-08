@@ -14,6 +14,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.wantox86.kangfilex.data.transfer.TransferReport
+import com.wantox86.kangfilex.presentation.model.DisplayNames
 import com.wantox86.kangfilex.presentation.ui.theme.KangColors
 
 @Composable
@@ -42,21 +43,21 @@ fun TransferDetailDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    text = report.title,
+                    text = DisplayNames.safe(report.title),
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Medium,
                     color = KangColors.TextPrimary
                 )
                 if (report.summary.isNotBlank() && report.summary != report.title) {
                     Text(
-                        text = report.summary,
+                        text = DisplayNames.safe(report.summary),
                         style = MaterialTheme.typography.bodyMedium,
                         color = KangColors.TextSecondary
                     )
                 }
                 report.items.forEach { item ->
                     Text(
-                        text = item,
+                        text = DisplayNames.safe(item),
                         style = MaterialTheme.typography.bodySmall,
                         color = KangColors.TextSecondary
                     )

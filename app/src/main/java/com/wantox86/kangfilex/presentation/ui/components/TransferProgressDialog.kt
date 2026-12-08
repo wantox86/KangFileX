@@ -22,6 +22,7 @@ import com.wantox86.kangfilex.data.transfer.TransferJobUi
 import com.wantox86.kangfilex.data.transfer.TransferUiState
 import com.wantox86.kangfilex.domain.transfer.ConflictDecision
 import com.wantox86.kangfilex.domain.transfer.TransferOperation
+import com.wantox86.kangfilex.presentation.model.DisplayNames
 import com.wantox86.kangfilex.presentation.ui.theme.KangColors
 import com.wantox86.kangfilex.util.Formatters
 
@@ -118,7 +119,7 @@ fun TransferProgressDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    text = currentFileText,
+                    text = DisplayNames.safe(currentFileText),
                     style = MaterialTheme.typography.bodyMedium,
                     color = KangColors.TextPrimary,
                     maxLines = 1,
