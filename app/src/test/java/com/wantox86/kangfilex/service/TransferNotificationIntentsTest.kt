@@ -75,4 +75,35 @@ class TransferNotificationIntentsTest {
         assertEquals(uuidA, TransferNotificationIntents.jobIdToOpen(uuidA, isRecreated = false))
         assertNull(TransferNotificationIntents.jobIdToOpen(null, isRecreated = false))
     }
+
+    @Test
+    fun jobUriStringIsUniquePerJobAndStableForSameJob() {
+        val a1 = TransferNotificationIntents.jobUriString(uuidA)
+        val a2 = TransferNotificationIntents.jobUriString(uuidA)
+        val b = TransferNotificationIntents.jobUriString(uuidB)
+        assertEquals("kangfilex-job:$uuidA", a1)
+        assertEquals(a1, a2)
+        assertNotEquals(a1, b)
+    }
+
+    @Test
+    fun jobUriStringIsUniqueEvenWhenRequestCodeHashCollides() {
+        // "Aa" dan "BB" punya hashCode sama -> requestCode sama, URI tetap beda.
+        assertEquals("Aa".hashCode(), "BB".hashCode())
+        assertEquals(
+            TransferNotificationIntents.requestCodeForJob("Aa"),
+            TransferNotificationIntents.requestCodeForJob("BB")
+        )
+        assertNotEquals(
+            TransferNotificationIntents.jobUriString("Aa"),
+            TransferNotificationIntents.jobUriString("BB")
+        )
+    }
+
+    @Test
+    fun jobUriStringRejectsInvalidJobId() {
+        assertNull(TransferNotificationIntents.jobUriString("a/b"))
+        assertNull(TransferNotificationIntents.jobUriString(""))
+        assertNull(TransferNotificationIntents.jobUriString("x".repeat(65)))
+    }
 }
