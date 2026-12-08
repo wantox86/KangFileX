@@ -6,6 +6,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Test
+import java.io.IOException
 import java.net.ConnectException
 import java.net.SocketException
 import java.net.SocketTimeoutException
@@ -412,6 +413,16 @@ class FtpTlsErrorMappingTest {
     @Test
     fun unableToParseTlsPacketHeaderMapsToProtocolMismatchMessage() {
         val error = SSLException("Unable to parse TLS packet header")
+
+        val mapped = connector.mapConnectException(error, secret = null)
+
+        assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
+        assertEquals(TLS_PROTOCOL_MISMATCH_MESSAGE, mapped.message)
+    }
+
+    @Test
+    fun nestedSslExceptionWithReply534MapsToProtocolMismatchMessage() {
+        val error = IOException("wrapper", SSLException("534 Policy requires TLS"))
 
         val mapped = connector.mapConnectException(error, secret = null)
 

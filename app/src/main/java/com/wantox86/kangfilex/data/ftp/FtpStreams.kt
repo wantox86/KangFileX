@@ -163,7 +163,7 @@ class FtpOutputStream(
                     null
                 } catch (t: Throwable) {
                     runCatching {
-                        Log.w(TAG, "Gagal memverifikasi ukuran file setelah upload", t)
+                        Log.w(TAG, "Gagal memverifikasi ukuran file setelah upload: ${t.javaClass.simpleName}")
                     }
                     null
                 }

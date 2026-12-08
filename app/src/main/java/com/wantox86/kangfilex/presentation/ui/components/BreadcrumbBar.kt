@@ -23,6 +23,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.wantox86.kangfilex.presentation.model.BreadcrumbSegment
+import com.wantox86.kangfilex.presentation.model.DisplayNames
 import com.wantox86.kangfilex.presentation.ui.theme.KangColors
 
 @Composable
@@ -66,7 +67,7 @@ fun BreadcrumbBar(
                 )
             }
             Text(
-                text = segment.label,
+                text = DisplayNames.safe(segment.label),
                 style = MaterialTheme.typography.bodySmall,
                 fontWeight = if (isLast) FontWeight.SemiBold else FontWeight.Normal,
                 color = when {

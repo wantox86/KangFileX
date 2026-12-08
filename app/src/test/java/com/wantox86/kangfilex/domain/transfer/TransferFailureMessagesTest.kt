@@ -800,6 +800,52 @@ class TransferFailureMessagesTest {
         assertFalse(result.contains("pa/ss"))
     }
 
+    @Test
+    fun sanitizeMasksPassphraseAndPasscodeWithoutOverMaskingBenignNames() {
+        assertEquals("passphrase=***", TransferFailureMessages.sanitize("passphrase=abc"))
+
+        val passcode = TransferFailureMessages.sanitize("passcode: 1234")
+        assertTrue(passcode, passcode.contains("passcode"))
+        assertTrue(passcode, passcode.contains("***"))
+        assertFalse(passcode, passcode.contains("1234"))
+
+        assertEquals(
+            "my_passphrase=*** def",
+            TransferFailureMessages.sanitize("my_passphrase=abc def")
+        )
+
+        assertEquals("passport.txt", TransferFailureMessages.sanitize("passport.txt"))
+        assertEquals("compass.txt", TransferFailureMessages.sanitize("compass.txt"))
+        assertEquals("pin kode.txt", TransferFailureMessages.sanitize("pin kode.txt"))
+        assertEquals("passcodes.txt", TransferFailureMessages.sanitize("passcodes.txt"))
+    }
+
+    @Test
+    fun describeCopyFailureSanitizesSourceNameWithSecretsAndControlOrBidiChars() {
+        val secretResult = TransferFailureMessages.describeCopyFailure(
+            IOException("x"),
+            "passphrase=abc.txt"
+        )
+        assertTrue(secretResult, secretResult.contains("passphrase=***"))
+        assertFalse(secretResult, secretResult.contains("abc.txt"))
+        assertEquals("Gagal menyalin 'passphrase=***': x", secretResult)
+
+        val bidiResult = TransferFailureMessages.describeCopyFailure(
+            IOException("x"),
+            "evil\u202Efdp.exe"
+        )
+        assertFalse(bidiResult, bidiResult.contains('\u202E'))
+        assertEquals("Gagal menyalin 'evilfdp.exe': x", bidiResult)
+
+        val controlResult = TransferFailureMessages.describeCopyFailure(
+            IOException("x"),
+            "berkas\nrahasia\t1.txt"
+        )
+        assertFalse(controlResult, controlResult.contains('\n'))
+        assertFalse(controlResult, controlResult.contains('\t'))
+        assertEquals("Gagal menyalin 'berkas rahasia 1.txt': x", controlResult)
+    }
+
     private fun assertNoLoneSurrogates(text: String) {
         for (i in text.indices) {
             val ch = text[i]

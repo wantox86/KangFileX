@@ -11,6 +11,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.Uri
 import android.os.Build
 import android.os.IBinder
 import android.os.SystemClock
@@ -274,7 +275,7 @@ class TransferForegroundService : Service() {
             .setContentTitle(text.title)
             .setContentText(text.collapsed)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text.expanded))
-            .setContentIntent(createMainActivityPendingIntent())
+            .setContentIntent(createResultPendingIntent(outcome.jobId))
             .setAutoCancel(true)
             .setOngoing(false)
             .setPriority(NotificationCompat.PRIORITY_LOW)
@@ -306,6 +307,27 @@ class TransferForegroundService : Service() {
         return PendingIntent.getActivity(
             this,
             REQUEST_CODE_OPEN_APP,
+            openIntent,
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+    }
+
+    /**
+     * Membangun PendingIntent khusus notifikasi hasil transfer dengan hanya menyertakan
+     * jobId (tanpa nama berkas maupun alasan kegagalan) agar tap notifikasi membuka dialog
+     * detail untuk job terkait.
+     */
+    private fun createResultPendingIntent(jobId: String): PendingIntent {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(TransferNotificationIntents.EXTRA_TRANSFER_JOB_ID, jobId)
+            // Data unik per job: filterEquals mengabaikan extras, jadi tanpa ini tabrakan hash
+            // requestCode bisa membuat tap job A membuka job B. MainActivity tetap baca dari extra.
+            TransferNotificationIntents.jobUriString(jobId)?.let { data = Uri.parse(it) }
+        }
+        return PendingIntent.getActivity(
+            this,
+            TransferNotificationIntents.requestCodeForJob(jobId),
             openIntent,
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )

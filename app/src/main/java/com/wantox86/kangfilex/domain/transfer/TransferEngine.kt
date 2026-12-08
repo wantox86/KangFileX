@@ -212,6 +212,9 @@ class TransferEngine(
         return null
     }
 
+    private fun safeDisplayName(name: String): String =
+        TransferFailureMessages.truncateName(TransferFailureMessages.sanitize(name))
+
     private fun isFileNotFound(error: Throwable): Boolean {
         var current: Throwable? = error
         var depth = 0
@@ -263,7 +266,7 @@ class TransferEngine(
             // Symlink folder dilewati agar tidak menyalin/menghapus target symlink dan menjaga folder induk pada MOVE
             if (source.isDirectory && source.isSymlink) {
                 filesSkipped += 1
-                errors.add("Folder '${source.name}' adalah symlink dan dilewati (symlink folder tidak didukung)")
+                errors.add("Folder '${safeDisplayName(source.name)}' adalah symlink dan dilewati (symlink folder tidak didukung)")
                 emitProgress(currentFileName = source.name, force = true)
                 return false
             }
@@ -301,7 +304,7 @@ class TransferEngine(
                             val sourceType = if (source.isDirectory) "folder" else "file"
                             val existingType = if (existing.isDirectory) "folder" else "file"
                             errors.add(
-                                "Tidak bisa menimpa: '${source.name}' adalah $sourceType tetapi tujuan sudah ada sebagai $existingType"
+                                "Tidak bisa menimpa: '${safeDisplayName(source.name)}' adalah $sourceType tetapi tujuan sudah ada sebagai $existingType"
                             )
                             filesCompleted += entry.totalFileCount
                             progressBytes += entry.totalByteSize
@@ -366,7 +369,7 @@ class TransferEngine(
                 val createResult = destProvider.createDirectory(destDirPath)
                 if (createResult.isFailure) {
                     val reason = createResult.exceptionOrNull()?.message ?: "kesalahan I/O"
-                    errors.add("Gagal membuat folder '${source.name}': $reason")
+                    errors.add("Gagal membuat folder '${safeDisplayName(source.name)}': $reason")
                     return false
                 }
             }
@@ -387,7 +390,7 @@ class TransferEngine(
             if (request.operation == TransferOperation.MOVE && allChildrenSucceeded) {
                 val deleteResult = sourceProvider.delete(source.path, recursive = true)
                 if (deleteResult.isFailure) {
-                    errors.add("Gagal menghapus folder sumber '${source.name}'")
+                    errors.add("Gagal menghapus folder sumber '${safeDisplayName(source.name)}'")
                     return false
                 }
             }
@@ -455,7 +458,7 @@ class TransferEngine(
                 progressBytes -= copiedBytesForFile
                 errors.add(TransferFailureMessages.describeCopyFailure(e, source.name))
                 if (partialLeftBehind) {
-                    errors.add("File parsial tertinggal di tujuan: $displayName")
+                    errors.add("File parsial tertinggal di tujuan: ${safeDisplayName(displayName)}")
                 }
                 return false
             }
@@ -467,12 +470,12 @@ class TransferEngine(
                     copiedBytes = copiedBytesForFile
                 )
                 if (!verified) {
-                    errors.add("Verifikasi ukuran file '${source.name}' gagal setelah transfer")
+                    errors.add("Verifikasi ukuran file '${safeDisplayName(source.name)}' gagal setelah transfer")
                     return false
                 }
                 val deleteResult = sourceProvider.delete(source.path, recursive = false)
                 if (deleteResult.isFailure) {
-                    errors.add("Gagal menghapus file sumber '${source.name}'")
+                    errors.add("Gagal menghapus file sumber '${safeDisplayName(source.name)}'")
                     filesTransferred++
                     filesCompleted++
                     emitProgress(currentFileName = source.name, force = true)

@@ -32,7 +32,7 @@ object TransferFailureMessages {
         RegexOption.IGNORE_CASE
     )
     private val SECRET_PAIR_REGEX = Regex(
-        """(["']?)((?:[\w-]{0,40}(?:password|passwd|token|secret|api[-_]?key)[\w-]{0,40})|(?<![A-Za-z0-9])(?:[A-Za-z0-9]{1,20}[_-]){0,3}(?:pass|pwd)(?:[_-][A-Za-z0-9]{1,20}){0,3}(?![A-Za-z0-9]))(["']?)\s*[=:]\s*(?:"(?:[^"\\]|\\[\s\S]?)*+(?:"|\z)|'(?:[^'\\]|\\[\s\S]?)*+(?:'|\z)|[^\s&;,'")\]]+)""",
+        """(["']?)((?:[\w-]{0,40}(?:password|passwd|passphrase|passcode|token|secret|api[-_]?key)[\w-]{0,40})|(?<![A-Za-z0-9])(?:[A-Za-z0-9]{1,20}[_-]){0,3}(?:pass|pwd)(?:[_-][A-Za-z0-9]{1,20}){0,3}(?![A-Za-z0-9]))(["']?)\s*[=:]\s*(?:"(?:[^"\\]|\\[\s\S]?)*+(?:"|\z)|'(?:[^'\\]|\\[\s\S]?)*+(?:'|\z)|[^\s&;,'")\]]+)""",
         RegexOption.IGNORE_CASE
     )
     private val AUTH_USER_REGEX = Regex(
@@ -72,12 +72,11 @@ object TransferFailureMessages {
         describeInternal(error = error, contextName = contextName, omitNameMatching = null)
 
     fun describeCopyFailure(error: Throwable, sourceName: String): String {
-        val displaySource = truncateName(sourceName)
-        val normalizedSource = truncateName(sanitize(sourceName))
+        val displaySource = truncateName(sanitize(sourceName))
         val reason = describeInternal(
             error = error,
             contextName = sourceName,
-            omitNameMatching = normalizedSource
+            omitNameMatching = displaySource
         )
         return "Gagal menyalin '$displaySource': $reason"
     }
