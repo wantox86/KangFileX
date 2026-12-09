@@ -10,6 +10,7 @@ import com.wantox86.kangfilex.domain.vfs.VfsProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -62,7 +63,8 @@ class SftpVfsProvider(
      */
     override suspend fun disconnect() {
         closed.set(true)
-        withContext(ioDispatcher) {
+        // NonCancellable: pemanggil yang sudah dibatalkan tetap harus menutup handle (jangan bocor sesi SSH).
+        withContext(NonCancellable + ioDispatcher) {
             synchronized(connecting) { connecting.forEach { it.interrupt() } }
             closeHandles()
             val remaining = dedicated.toList()
@@ -267,15 +269,20 @@ class SftpVfsProvider(
             control = null
         }
         val ch = try {
-            session!!.openChannel()
+            requireSession().openChannel()
         } catch (e: IOException) {
+            // disconnect() menyalip: jangan buka sesi baru, dan jangan salah petakan jadi retry.
+            if (closed.get()) { closeHandles(); throw IOException(CLOSED_MESSAGE) }
             // Sesi yang tampak hidup tapi gagal membuka kanal: buang dan buka ulang sekali.
             runCatching { session?.close() }
-            session = openSession()
-            session!!.openChannel()
+            val fresh = openSession()
+            session = fresh
+            if (closed.get()) { closeHandles(); throw IOException(CLOSED_MESSAGE) }
+            fresh.openChannel()
         }
         if (closed.get()) {
             runCatching { ch.close() }
+            closeHandles()
             throw IOException(CLOSED_MESSAGE)
         }
         control = ch
@@ -310,15 +317,17 @@ class SftpVfsProvider(
         val live = session?.takeIf { runCatching { it.isAlive() }.getOrDefault(false) }
         if (live == null) reconnect(forceReconnect = true)
         val ch = try {
-            session!!.openChannel()
+            requireSession().openChannel()
         } catch (e: IOException) {
+            if (closed.get()) throw IOException(CLOSED_MESSAGE)
             reconnect(forceReconnect = true)
-            session!!.openChannel()
+            requireSession().openChannel()
         }
         dedicated.add(ch)
         if (closed.get()) {
             runCatching { ch.close() }
             dedicated.remove(ch)
+            closeHandles()
             throw IOException(CLOSED_MESSAGE)
         }
         ch
@@ -333,6 +342,10 @@ class SftpVfsProvider(
             }
         }
     }
+
+    /** Salinan lokal sesi; disconnect() bisa meng-null-kan [session] kapan saja, jadi jangan pakai `session!!`. */
+    private fun requireSession(): SftpSessionHandle =
+        session ?: throw IOException(CLOSED_MESSAGE)
 
     private fun ensureOpen() {
         if (closed.get()) throw IOException(CLOSED_MESSAGE)

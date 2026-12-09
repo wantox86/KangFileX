@@ -4,6 +4,7 @@ import com.wantox86.kangfilex.domain.vfs.HostKeyDecision
 import com.wantox86.kangfilex.domain.vfs.HostKeyPrompt
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -90,7 +91,7 @@ class HostKeyPromptCoordinatorTest {
 
     @Test
     fun uiDetachedAfterQueuedRequestFailsClosed() = runTest {
-        val c = HostKeyPromptCoordinator()
+        val c = HostKeyPromptCoordinator(detachGraceMs = 0)
         c.setUiAttached(true)
         val first = async { c.confirm(prompt) }
         val second = async { c.confirm(prompt.copy(host = "other")) }
@@ -106,7 +107,7 @@ class HostKeyPromptCoordinatorTest {
 
     @Test
     fun uiDetachWhilePromptWaitingRejectsImmediatelyAndIgnoresLateAnswer() = runTest {
-        val c = HostKeyPromptCoordinator()
+        val c = HostKeyPromptCoordinator(detachGraceMs = 0)
         c.setUiAttached(true)
         val result = async { c.confirm(prompt) }
         advanceUntilIdle()
@@ -130,5 +131,66 @@ class HostKeyPromptCoordinatorTest {
         assertNotNull(c.pending.value)
         c.resolve(c.pending.value!!.id, HostKeyDecision.TRUST)
         assertEquals(HostKeyDecision.TRUST, result.await())
+    }
+
+    @Test
+    fun briefDetachThenReattachKeepsPromptWaitingAndAnswerable() = runTest {
+        val c = HostKeyPromptCoordinator(detachGraceMs = 800, scope = backgroundScope)
+        c.setUiAttached(true)
+        val result = async { c.confirm(prompt) }
+        advanceUntilIdle()
+        val before = c.pending.value!!
+
+        c.setUiAttached(false) // rotasi: activity lama berhenti
+        advanceTimeBy(300)
+        c.setUiAttached(true) // activity baru tampil
+        advanceTimeBy(5_000) // lewat masa tenggang: detach lama tak boleh berlaku
+        assertEquals("prompt sama masih menunggu", before, c.pending.value)
+        assertEquals(false, result.isCompleted)
+
+        c.resolve(before.id, HostKeyDecision.TRUST)
+        assertEquals(HostKeyDecision.TRUST, result.await())
+    }
+
+    @Test
+    fun detachBeyondGraceFailsClosedAndLateAnswerIgnored() = runTest {
+        val c = HostKeyPromptCoordinator(detachGraceMs = 800, scope = backgroundScope)
+        c.setUiAttached(true)
+        val result = async { c.confirm(prompt) }
+        advanceUntilIdle()
+        val id = c.pending.value!!.id
+
+        c.setUiAttached(false)
+        advanceTimeBy(799)
+        assertEquals("masih dalam masa tenggang", false, result.isCompleted)
+        advanceTimeBy(2)
+        advanceUntilIdle()
+
+        assertEquals(HostKeyDecision.UNAVAILABLE, result.await())
+        assertNull(c.pending.value)
+        c.resolve(id, HostKeyDecision.TRUST)
+        assertEquals(HostKeyDecision.UNAVAILABLE, c.confirm(prompt))
+    }
+
+    @Test
+    fun repeatedDetachDoesNotExtendGraceAndReattachLaterDoesNotResurrect() = runTest {
+        val c = HostKeyPromptCoordinator(detachGraceMs = 800, scope = backgroundScope)
+        c.setUiAttached(true)
+        val result = async { c.confirm(prompt) }
+        advanceUntilIdle()
+
+        c.setUiAttached(false)
+        advanceTimeBy(500)
+        c.setUiAttached(false) // panggilan false berulang tak boleh memperpanjang tenggang
+        advanceTimeBy(400)
+        advanceUntilIdle()
+        assertEquals(HostKeyDecision.UNAVAILABLE, result.await())
+
+        c.setUiAttached(true) // attach setelahnya hanya untuk permintaan BARU
+        val again = async { c.confirm(prompt) }
+        advanceUntilIdle()
+        assertNotNull(c.pending.value)
+        c.resolve(c.pending.value!!.id, HostKeyDecision.REJECT)
+        assertEquals(HostKeyDecision.REJECT, again.await())
     }
 }

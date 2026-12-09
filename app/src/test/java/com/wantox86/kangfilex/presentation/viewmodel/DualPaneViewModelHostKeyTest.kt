@@ -69,7 +69,7 @@ class DualPaneViewModelHostKeyTest {
         val local = LocalFake()
         val queueScope = CoroutineScope(SupervisorJob() + dispatcher)
         val queue = TransferQueueManager(vfsProvider = local, scope = queueScope, ioDispatcher = dispatcher)
-        val coordinator = HostKeyPromptCoordinator()
+        val coordinator = HostKeyPromptCoordinator(detachGraceMs = 0)
         val store = FakeKnownHostStore()
         val vm = DualPaneViewModel(
             vfsProvider = local,

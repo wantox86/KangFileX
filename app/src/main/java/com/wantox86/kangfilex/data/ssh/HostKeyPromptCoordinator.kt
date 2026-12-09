@@ -4,6 +4,11 @@ import com.wantox86.kangfilex.domain.vfs.HostKeyConfirmer
 import com.wantox86.kangfilex.domain.vfs.HostKeyDecision
 import com.wantox86.kangfilex.domain.vfs.HostKeyPrompt
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -15,13 +20,19 @@ import java.util.concurrent.atomic.AtomicLong
 data class PendingHostKeyPrompt(val id: Long, val prompt: HostKeyPrompt)
 
 /**
- * Jembatan konfirmasi TOFU antara lapisan koneksi (thread I/O) dan UI. Hidup selama proses (di `AppContainer`),
- * sehingga prompt yang sedang tampil selamat dari rotasi layar.
+ * Jembatan konfirmasi TOFU antara lapisan koneksi (thread I/O) dan UI. Hidup selama proses (di `AppContainer`);
+ * data prompt ada di sini (bukan di Compose), jadi setelah activity di-recreate (rotasi) dialog muncul lagi
+ * dengan data yang sama. Agar rotasi tidak membatalkan prompt, "UI lepas" ([setUiAttached] false) berlaku
+ * setelah masa tenggang singkat [detachGraceMs]; attach ulang di dalam masa itu (activity baru) membatalkannya.
  *
- * FAIL-CLOSED: bila UI tidak terpasang ([setUiAttached] false) saat permintaan datang, permintaan langsung
- * dijawab [HostKeyDecision.UNAVAILABLE] tanpa pernah mempercayai apa pun. Prompt dijawab satu per satu.
+ * FAIL-CLOSED: bila UI tidak terpasang saat permintaan datang, permintaan langsung dijawab
+ * [HostKeyDecision.UNAVAILABLE] tanpa pernah mempercayai apa pun. Jawaban TRUST hanya datang dari [resolve]
+ * (aksi pengguna di UI untuk prompt aktif); tak ada jalur trust implisit. Prompt dijawab satu per satu.
  */
-class HostKeyPromptCoordinator : HostKeyConfirmer {
+class HostKeyPromptCoordinator(
+    private val detachGraceMs: Long = DETACH_GRACE_MS,
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+) : HostKeyConfirmer {
 
     private val ids = AtomicLong(0)
     private val serial = Mutex()
@@ -31,24 +42,57 @@ class HostKeyPromptCoordinator : HostKeyConfirmer {
     // Satu lock untuk (uiAttached, waiting) agar "UI lepas" dan "prompt didaftarkan" tak bisa saling menyalip.
     private val lock = Any()
     private var uiAttached = false
+    private var detachPending = false
+    private var detachGen = 0L
     private var waiting: Pair<Long, CompletableDeferred<HostKeyDecision>>? = null
 
     /**
      * UI memberi tahu apakah ia tampil (>= STARTED). Saat berubah menjadi false (app ke latar belakang/layar mati/
-     * UI dilepas), prompt AKTIF langsung dijawab [HostKeyDecision.UNAVAILABLE] dan antrean menyusul (tiap permintaan
-     * antre memeriksa ulang [uiAttached]) sehingga thread I/O yang menunggu tidak tertahan dan tidak ada trust.
+     * UI dilepas) dan TIDAK attach lagi dalam [detachGraceMs] (rotasi me-recreate activity dalam hitungan ratusan
+     * ms), prompt AKTIF dijawab [HostKeyDecision.UNAVAILABLE] dan antrean menyusul (tiap permintaan antre memeriksa
+     * ulang [uiAttached]) sehingga thread I/O yang menunggu tidak tertahan dan tidak ada trust. Dengan
+     * `detachGraceMs <= 0` pelepasan berlaku seketika.
      */
     fun setUiAttached(attached: Boolean) {
         synchronized(lock) {
-            uiAttached = attached
-            if (!attached) waiting?.second?.complete(HostKeyDecision.UNAVAILABLE)
+            if (attached) {
+                detachGen++ // batalkan detach tertunda
+                detachPending = false
+                uiAttached = true
+                return
+            }
+            if (!uiAttached || detachPending) return // sudah lepas / sudah dijadwalkan: jangan perpanjang masa tenggang
+            if (detachGraceMs <= 0) {
+                detachNow()
+                return
+            }
+            detachPending = true
+            val gen = ++detachGen
+            scope.launch {
+                delay(detachGraceMs)
+                synchronized(lock) {
+                    if (gen != detachGen) return@synchronized // UI attach ulang saat menunggu
+                    detachNow()
+                }
+            }
         }
+    }
+
+    private fun detachNow() {
+        detachPending = false
+        uiAttached = false
+        waiting?.second?.complete(HostKeyDecision.UNAVAILABLE)
     }
 
     /** Dipanggil UI saat pengguna memilih. Jawaban untuk id yang bukan prompt aktif diabaikan. */
     fun resolve(id: Long, decision: HostKeyDecision) {
         val w = synchronized(lock) { waiting } ?: return
         if (w.first == id) w.second.complete(decision)
+    }
+
+    companion object {
+        /** Masa tenggang sebelum "UI lepas" berlaku; cukup untuk recreate activity saat rotasi, tetap singkat saat ke latar. */
+        const val DETACH_GRACE_MS = 800L
     }
 
     override suspend fun confirm(prompt: HostKeyPrompt): HostKeyDecision {

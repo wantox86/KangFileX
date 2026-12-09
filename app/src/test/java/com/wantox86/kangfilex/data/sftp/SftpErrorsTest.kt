@@ -169,4 +169,20 @@ class SftpErrorsTest {
             SftpErrors.mapConnectFailure(JSchException("Auth fail"), null, false, hostJustTrusted = true).kind
         )
     }
+
+    @Test
+    fun trustedRetryHintOnlyForServerClosedPatternsNotRealTimeouts() {
+        for (msg in listOf("Connection closed by server", "End of IO Stream Read", "Connection reset", "Broken pipe")) {
+            assertEquals(msg, SftpErrors.HOST_TRUSTED_RETRY_MESSAGE,
+                SftpErrors.mapConnectFailure(JSchException(msg), null, false, hostJustTrusted = true).message)
+        }
+        val timeout = SftpErrors.mapConnectFailure(
+            JSchException("timeout: socket is not established", java.net.SocketTimeoutException("connect timed out")),
+            null, false, hostJustTrusted = true
+        )
+        assertEquals(ConnectionErrorKind.TIMEOUT, timeout.kind)
+        assertEquals(VfsConnectionException.defaultMessage(ConnectionErrorKind.TIMEOUT), timeout.message)
+        val unknown = SftpErrors.mapConnectFailure(JSchException("something odd"), null, false, hostJustTrusted = true)
+        assertEquals(VfsConnectionException.defaultMessage(ConnectionErrorKind.UNKNOWN), unknown.message)
+    }
 }

@@ -65,6 +65,25 @@ class TransferEngineHostileNameTest {
     }
 
     @Test
+    fun controlCharNamesAreSkippedForAnyProviderWhileLegalNamesTransfer() = runTest {
+        val root = tmp.newFolder("dest3")
+        val ctl = listOf("a\r\nDELE x", "a\nb", "a\rb", "tab\tname", "c1\u0085x", "del\u007Fx", "esc\u001bx")
+        val legal = listOf("sp ace.txt", "uni\u00e9\u4e2d.txt", "emoji\uD83D\uDE00.txt", "a..b", "[x]*?", "back\\slash")
+        val src = HostileSource()
+        val engine = TransferEngine(src, LocalVfsProvider(ioDispatcher = StandardTestDispatcher(testScheduler)), ioDispatcher = StandardTestDispatcher(testScheduler))
+
+        val result = engine.execute(
+            TransferRequest("j", TransferOperation.MOVE, (ctl + legal).map { vf(it) }, root.absolutePath, "local")
+        ) { ConflictDecision(ConflictAction.OVERWRITE) }
+
+        assertEquals(ctl.size, result.errors.size)
+        assertTrue("galat tak memuat CR/LF mentah", result.errors.none { it.contains('\r') || it.contains('\n') })
+        assertEquals(legal.size, result.filesTransferred)
+        assertEquals("sumber nama hostile tak dihapus", legal.size, src.deleted.size)
+        assertTrue(src.deleted.none { p -> ctl.any { p.endsWith(it) } })
+    }
+
+    @Test
     fun hostileChildInsideDirectoryIsSkippedButSafeSiblingsTransfer() = runTest {
         val root = tmp.newFolder("dest2")
         val src = HostileSource(

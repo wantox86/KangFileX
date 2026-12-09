@@ -264,16 +264,16 @@ class TransferEngine(
 
             val source = entry.file
 
-            // Defense in depth: nama dari provider (server) tak dipercaya. Nama kosong/`.`/`..`/memuat `/` atau NUL
+            // Defense in depth: nama dari provider (server) tak dipercaya. Nama kosong/`.`/`..`/memuat `/`, NUL, atau karakter kontrol C0/C1 (mis. CRLF: injeksi perintah FTP)
             // bisa menulis di luar folder tujuan (path traversal). Gagal per-item, tidak ada penulisan sama sekali,
             // dan pada MOVE sumbernya tidak dihapus (return false).
-            if (!EntryNames.isSafeComponent(source.name)) {
+            if (!EntryNames.isSafeListedName(source.name)) {
                 filesSkipped += entry.totalFileCount
                 filesCompleted += entry.totalFileCount
                 progressBytes += entry.totalByteSize
                 errors.add(
                     "Entri '${safeDisplayName(source.name)}' dilewati: nama dari sumber tidak aman " +
-                        "(memuat pemisah path atau karakter terlarang)"
+                        "(memuat pemisah path, NUL, atau karakter kontrol seperti CR/LF)"
                 )
                 emitProgress(currentFileName = "", force = true)
                 return false

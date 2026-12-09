@@ -289,7 +289,7 @@ class TofuHostKeyRepositoryTest {
     @Test
     fun uiDetachWhileWaitingOnCoordinatorFailsClosedQuicklyWithoutTrust() {
         val store = FakeKnownHostStore()
-        val coordinator = HostKeyPromptCoordinator().apply { setUiAttached(true) }
+        val coordinator = HostKeyPromptCoordinator(detachGraceMs = 0).apply { setUiAttached(true) }
         val r = repo(store, coordinator, timeout = 60_000L)
         val result = java.util.concurrent.atomic.AtomicInteger(-1)
         val t = Thread { result.set(r.check(host, keyA)) }
@@ -311,7 +311,7 @@ class TofuHostKeyRepositoryTest {
     @Test
     fun threadInterruptWhileWaitingFailsClosedQuickly() {
         val store = FakeKnownHostStore()
-        val coordinator = HostKeyPromptCoordinator().apply { setUiAttached(true) }
+        val coordinator = HostKeyPromptCoordinator(detachGraceMs = 0).apply { setUiAttached(true) }
         val r = repo(store, coordinator, timeout = 60_000L)
         val result = java.util.concurrent.atomic.AtomicInteger(-1)
         val t = Thread { result.set(r.check(host, keyA)) }

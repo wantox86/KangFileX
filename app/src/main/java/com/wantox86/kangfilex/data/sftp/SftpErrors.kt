@@ -28,7 +28,7 @@ object SftpErrors {
     const val KEY_ALGORITHM_UNSUPPORTED_MESSAGE =
         "Tipe key ini belum didukung di perangkat ini; gunakan key RSA (2048+ bit) atau ECDSA"
     const val HOST_TRUSTED_RETRY_MESSAGE =
-        "Koneksi terputus setelah host dipercaya (server menutup sesi yang menunggu terlalu lama). Host sudah tersimpan, coba hubungkan lagi"
+        "Koneksi terputus setelah host dipercaya (server menutup sesi yang menunggu terlalu lama). Host sudah tersimpan; bila koneksi terputus lagi, coba hubungkan lagi"
     const val CONNECTION_LOST_MESSAGE = "Koneksi SFTP terputus"
 
     fun mapConnectFailure(
@@ -61,7 +61,9 @@ object SftpErrors {
             messages.contains("algorithm negotiation fail") -> ConnectionErrorKind.CONFIG_INVALID
             else -> ConnectionErrorKind.UNKNOWN
         }
-        if (hostJustTrusted && (kind == ConnectionErrorKind.UNKNOWN || kind == ConnectionErrorKind.TIMEOUT)) {
+        // Hanya untuk pola putus-oleh-server (jsch: "Connection closed", EOF, reset); timeout jaringan sungguhan tetap pesan biasa.
+        if (hostJustTrusted && (kind == ConnectionErrorKind.UNKNOWN || kind == ConnectionErrorKind.TIMEOUT) &&
+            looksLikeServerClosed(messages, causes)) {
             return VfsConnectionException(kind, HOST_TRUSTED_RETRY_MESSAGE, error)
         }
         val message = when {
@@ -111,6 +113,12 @@ object SftpErrors {
         return e is SocketException || e is java.io.EOFException || e is SocketTimeoutException ||
             causeChain(e).any { it is JSchException }
     }
+
+    private fun looksLikeServerClosed(messages: String, causes: List<Throwable>): Boolean =
+        causes.any { it is java.io.EOFException } ||
+            messages.contains("connection closed") || messages.contains("end of io stream") ||
+            messages.contains("connection reset") || messages.contains("broken pipe") ||
+            messages.contains("socket is closed") || messages.contains("eof")
 
     private fun looksLikeConnectionDrop(message: String?): Boolean {
         val m = message?.lowercase() ?: return false
