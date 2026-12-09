@@ -1,6 +1,8 @@
 package com.wantox86.kangfilex.data
 
 import com.wantox86.kangfilex.data.ftp.FtpVfsProvider
+import com.wantox86.kangfilex.data.sftp.FakeSftpConnector
+import com.wantox86.kangfilex.data.sftp.SftpVfsProvider
 import com.wantox86.kangfilex.data.smb.SmbVfsProvider
 import com.wantox86.kangfilex.domain.model.ProtocolType
 import com.wantox86.kangfilex.domain.model.ServerConfig
@@ -38,6 +40,16 @@ class DefaultVfsProviderFactoryTest {
         val ftps = factory.create(configFor("id-ftps", ProtocolType.FTPS), "pw-uji")
         assertTrue(ftps is FtpVfsProvider)
         assertEquals("id-ftps", ftps.providerId)
+    }
+
+    @Test
+    fun createsSftpProviderWhenConnectorConfigured() {
+        val withSftp = DefaultVfsProviderFactory(sftpConnector = FakeSftpConnector())
+
+        val sftp = withSftp.create(configFor("id-sftp", ProtocolType.SFTP), "pw-uji")
+
+        assertTrue(sftp is SftpVfsProvider)
+        assertEquals("id-sftp", sftp.providerId)
     }
 
     @Test

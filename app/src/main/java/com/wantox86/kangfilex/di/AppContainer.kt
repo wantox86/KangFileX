@@ -10,6 +10,10 @@ import com.wantox86.kangfilex.data.security.CredentialVault
 import com.wantox86.kangfilex.data.security.LazyCredentialVault
 import com.wantox86.kangfilex.data.security.SharedPrefsSecretBlobStore
 import com.wantox86.kangfilex.data.security.TinkAeadProvider
+import com.wantox86.kangfilex.data.sftp.JschSftpConnector
+import com.wantox86.kangfilex.data.ssh.HostKeyPromptCoordinator
+import com.wantox86.kangfilex.data.ssh.KnownHostStore
+import com.wantox86.kangfilex.data.ssh.RoomKnownHostStore
 import com.wantox86.kangfilex.domain.vfs.VfsProviderFactory
 import com.wantox86.kangfilex.domain.vfs.VfsProviderRegistry
 
@@ -34,7 +38,14 @@ class AppContainer(context: Context) {
 
     val providerRegistry: VfsProviderRegistry = VfsProviderRegistry(LocalVfsProvider())
 
-    var providerFactory: VfsProviderFactory = DefaultVfsProviderFactory()
+    val knownHostStore: KnownHostStore by lazy { RoomKnownHostStore(database.knownHostDao()) }
+
+    /** Jembatan konfirmasi TOFU host key ke UI (fail-closed bila UI tidak terpasang). */
+    val hostKeyPromptCoordinator: HostKeyPromptCoordinator = HostKeyPromptCoordinator()
+
+    var providerFactory: VfsProviderFactory = DefaultVfsProviderFactory(
+        sftpConnector = JschSftpConnector(LazyKnownHostStore { knownHostStore }, hostKeyPromptCoordinator)
+    )
 
     companion object {
         @Volatile
@@ -43,4 +54,12 @@ class AppContainer(context: Context) {
         fun requireInstance(): AppContainer =
             instance ?: error("AppContainer belum diinisialisasi")
     }
+}
+
+private class LazyKnownHostStore(private val factory: () -> KnownHostStore) : KnownHostStore {
+    private val delegate: KnownHostStore by lazy(factory)
+    override fun findByHostPort(host: String, port: Int) = delegate.findByHostPort(host, port)
+    override fun replaceAll(entry: com.wantox86.kangfilex.data.ssh.KnownHost) = delegate.replaceAll(entry)
+    override fun remove(host: String, port: Int, keyType: String) = delegate.remove(host, port, keyType)
+    override fun observeAll() = delegate.observeAll()
 }
