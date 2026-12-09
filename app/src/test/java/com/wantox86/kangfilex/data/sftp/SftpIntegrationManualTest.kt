@@ -221,6 +221,70 @@ class SftpIntegrationManualTest {
     }
 
     @Test
+    fun globAndBackslashNamedDirectoriesMkdirRenameListDelete() = runBlocking {
+        requireServer()
+        val store = FakeKnownHostStore()
+        val p = provider(store, ScriptedConfirmer(HostKeyDecision.TRUST))
+        assertTrue(p.connect().exceptionOrNull()?.toString(), p.connect().isSuccess)
+        val dir = "$root/kfit-glob-${System.nanoTime()}"
+        assertTrue(p.createDirectory(dir).isSuccess)
+        try {
+            val names = listOf("glob[1]*?", "back\\slash", "x*y", "a[1]", "q?", "[..]", "*")
+            for (n in names) {
+                val d = "$dir/$n"
+                val mk = p.createDirectory(d)
+                assertTrue("mkdir $n: ${mk.exceptionOrNull()}", mk.isSuccess)
+                assertTrue("exists $n", p.exists(d))
+                // mkdir kedua harus dikenali sebagai sudah ada (stat meng-unquote, mkdir tidak boleh menyimpang)
+                assertTrue(p.createDirectory(d).exceptionOrNull() is java.nio.file.FileAlreadyExistsException)
+                p.openOutputStream("$d/f.txt", true).use { it.write(7) }
+                assertEquals("list isi $n", listOf("f.txt"), p.listFiles(d).getOrThrow().map { it.name })
+            }
+            // Tidak ada folder 'literal backslash' hasil mkdir salah-quote: nama persis sama dengan yang dibuat.
+            assertEquals(names.toSet(), p.listFiles(dir).getOrThrow().map { it.name }.toSet())
+
+            for (n in names) {
+                val renamed = "$n-ren"
+                val rr = p.rename("$dir/$n", "$dir/$renamed")
+                assertTrue("rename $n: ${rr.exceptionOrNull()}", rr.isSuccess)
+                assertFalse(p.exists("$dir/$n"))
+                assertTrue(p.exists("$dir/$renamed"))
+            }
+            assertEquals(names.map { "$it-ren" }.toSet(), p.listFiles(dir).getOrThrow().map { it.name }.toSet())
+            // rename file ke nama bergaya glob
+            p.openOutputStream("$dir/plain.bin", true).use { it.write(1) }
+            assertTrue(p.rename("$dir/plain.bin", "$dir/g[2]*?.bin").isSuccess)
+            assertTrue(p.exists("$dir/g[2]*?.bin"))
+            for (n in names) assertTrue("delete $n", p.delete("$dir/$n-ren", recursive = true).isSuccess)
+            assertTrue(p.delete("$dir/g[2]*?.bin", false).isSuccess)
+            assertTrue(p.listFiles(dir).getOrThrow().isEmpty())
+        } finally {
+            p.delete(dir, recursive = true)
+            p.disconnect()
+        }
+    }
+
+    @Test
+    fun serverEntriesWithControlCharsAreHiddenFromListing() = runBlocking {
+        requireServer()
+        val store = FakeKnownHostStore()
+        val p = provider(store, ScriptedConfirmer(HostKeyDecision.TRUST))
+        assertTrue(p.connect().isSuccess)
+        val dir = "$root/kfit-ctl-${System.nanoTime()}"
+        assertTrue(p.createDirectory(dir).isSuccess)
+        try {
+            p.openOutputStream("$dir/aman.txt", true).use { it.write(1) }
+            p.openOutputStream("$dir/nl\nbaris.txt", true).use { it.write(1) }
+            p.openOutputStream("$dir/bel\u0007.txt", true).use { it.write(1) }
+            assertEquals(listOf("aman.txt"), p.listFiles(dir).getOrThrow().map { it.name })
+        } finally {
+            p.disconnect()
+            // bersihkan lewat konektor baru tanpa filter tidak mungkin; hapus recursive aman karena entri tersaring
+            // dilewati -> sisanya dibersihkan oleh penghapusan kontainer sementara.
+        }
+    }
+
+    @Test
     fun cancelledUploadLeavesNoPartialAfterCallerCleanup() = runBlocking {
         requireServer()
         val store = FakeKnownHostStore()

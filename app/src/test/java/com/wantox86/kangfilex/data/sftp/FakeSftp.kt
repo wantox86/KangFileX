@@ -31,6 +31,8 @@ class FakeSftpFs {
 
     val nodes = LinkedHashMap<String, Node>().apply { put("/", Node(true)) }
     val ops = CopyOnWriteArrayList<String>()
+    /** Entri mentah yang selalu ikut dikembalikan `list()` (mensimulasikan nama hostile dari server). */
+    val injected = CopyOnWriteArrayList<SftpEntry>()
 
     fun dir(path: String) { nodes[path] = Node(true) }
     fun file(path: String, content: String = "") { nodes[path] = Node(false, content.toByteArray()) }
@@ -62,7 +64,7 @@ class FakeSftpChannel(
         if (fs.nodes[path]?.isDir != true) throw FileNotFoundException(path)
         return fs.nodes.entries
             .filter { it.key != path && it.key.startsWith(prefix) && !it.key.removePrefix(prefix).contains('/') }
-            .map { (k, n) -> SftpEntry(k.removePrefix(prefix), n.isDir, n.symlink, n.data.size.toLong(), 0L) }
+            .map { (k, n) -> SftpEntry(k.removePrefix(prefix), n.isDir, n.symlink, n.data.size.toLong(), 0L) } + fs.injected
     }
 
     override fun stat(path: String): SftpEntry? {

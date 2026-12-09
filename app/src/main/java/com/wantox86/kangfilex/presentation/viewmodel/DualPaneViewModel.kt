@@ -18,6 +18,7 @@ import com.wantox86.kangfilex.domain.transfer.TransferOperation
 import com.wantox86.kangfilex.domain.transfer.TransferRequest
 import com.wantox86.kangfilex.domain.vfs.ConnectionErrorKind
 import com.wantox86.kangfilex.data.ssh.HostKeyPromptCoordinator
+import com.wantox86.kangfilex.data.net.HostNames
 import com.wantox86.kangfilex.data.ssh.KnownHost
 import com.wantox86.kangfilex.data.ssh.KnownHostStore
 import com.wantox86.kangfilex.data.ssh.PendingHostKeyPrompt
@@ -25,6 +26,7 @@ import com.wantox86.kangfilex.domain.model.ProtocolType
 import com.wantox86.kangfilex.domain.vfs.HostKeyDecision
 import com.wantox86.kangfilex.domain.vfs.ServerConnectionTester
 import com.wantox86.kangfilex.domain.vfs.ServerTestResult
+import com.wantox86.kangfilex.domain.vfs.VfsConnectionException
 import com.wantox86.kangfilex.domain.vfs.VfsProvider
 import com.wantox86.kangfilex.domain.vfs.VfsProviderFactory
 import com.wantox86.kangfilex.domain.vfs.VfsProviderRegistry
@@ -586,6 +588,15 @@ class DualPaneViewModel(
         viewModelScope.launch(mainDispatcher) {
             try {
                 withContext(ioDispatcher) { store.remove(host.host, host.port, host.keyType) }
+                // Kepercayaan dicabut: putuskan sesi SFTP hidup ke host:port itu agar tak terus dipakai.
+                _uiState.value.servers
+                    .filter { item ->
+                        item.status == ServerConnectionStatus.CONNECTED &&
+                            item.config.protocol == ProtocolType.SFTP &&
+                            item.config.port == host.port &&
+                            HostNames.toAscii(item.config.host)?.lowercase() == host.host
+                    }
+                    .forEach { dropServerSession(it.config.id) }
                 _events.tryEmit(UiEvent.ShowSnackbar("Host ${host.host}:${host.port} dihapus dari known hosts"))
             } catch (ce: CancellationException) {
                 throw ce
@@ -1124,8 +1135,29 @@ class DualPaneViewModel(
                 updatePane(paneId) { it.copy(errorMessage = message) }
                 syncPane(paneId)
                 _events.tryEmit(UiEvent.ShowSnackbar(message))
+                // Host key ditolak/berubah/tak terverifikasi atau auth gagal saat reconnect: sesi tak lagi tepercaya,
+                // jangan biarkan badge 'Terhubung' + isi cache terlihat seolah masih valid.
+                if (error is VfsConnectionException && error.kind in SESSION_INVALIDATING_KINDS) {
+                    dropServerSession(providerId)
+                }
             }
         )
+    }
+
+    private suspend fun dropServerSession(serverId: String) {
+        val registry = providerRegistry ?: return
+        if (serverId == vfsProvider.providerId) return
+        try {
+            withContext(ioDispatcher) {
+                transferQueueManager.cancelJobsUsing(serverId)
+                registry.disconnectServer(serverId)
+            }
+            rebuildServerState()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            // Best effort; status disinkronkan lagi pada rebuild berikutnya.
+        }
     }
 
     private fun treeFor(paneId: PaneId): TreeStateManager = when (paneId) {
@@ -1207,8 +1239,15 @@ class DualPaneViewModel(
     companion object {
         const val MAX_STORED_REPORTS = 20
         private const val DEFAULT_TEST_TIMEOUT_MILLIS = 25_000L
-        // 120 s jendela konfirmasi TOFU + 30 s koneksi/auth.
+        // 90 s jendela konfirmasi TOFU + 30 s koneksi/auth + margin.
+        // Harus > TofuHostKeyRepository.PROMPT_TIMEOUT_MILLIS (90 s) + connect + listing.
         private const val SFTP_TEST_TIMEOUT_MILLIS = 150_000L
+        private val SESSION_INVALIDATING_KINDS = setOf(
+            ConnectionErrorKind.HOST_KEY_CHANGED,
+            ConnectionErrorKind.HOST_KEY_REJECTED,
+            ConnectionErrorKind.HOST_KEY_UNVERIFIED,
+            ConnectionErrorKind.AUTH_FAILED
+        )
         private const val DETAIL_ACTION_LABEL = "Detail"
     }
 }

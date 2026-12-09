@@ -4,6 +4,7 @@ import com.wantox86.kangfilex.domain.model.ServerConfig
 import com.wantox86.kangfilex.domain.model.VfsFile
 import com.wantox86.kangfilex.domain.model.displayUri
 import com.wantox86.kangfilex.domain.vfs.ConnectionErrorKind
+import com.wantox86.kangfilex.domain.vfs.EntryNames
 import com.wantox86.kangfilex.domain.vfs.VfsConnectionException
 import com.wantox86.kangfilex.domain.vfs.VfsProvider
 import kotlinx.coroutines.CancellationException
@@ -40,32 +41,30 @@ class SftpVfsProvider(
 
     private val closed = AtomicBoolean(false)
     private val mutex = Mutex()
-    private var session: SftpSessionHandle? = null
-    private var control: SftpChannel? = null
+    @Volatile private var session: SftpSessionHandle? = null
+    @Volatile private var control: SftpChannel? = null
     private val dedicated = ConcurrentHashMap.newKeySet<SftpChannel>()
+
+    /** Thread I/O yang sedang membuka koneksi (bisa menunggu prompt TOFU); diinterupsi oleh [disconnect]. */
+    private val connecting = HashSet<Thread>()
 
     override suspend fun connect(): Result<Unit> = withContext(ioDispatcher) {
         runCatchingSafe {
             ensureOpen()
-            mutex.withLock {
-                // Interruptible: pembatalan menginterupsi thread yang menunggu konfirmasi TOFU/jaringan.
-                runInterruptible(ioDispatcher) { ensureControlLocked(forceReconnect = false) }
-            }
+            mutex.withLock { reconnect(forceReconnect = false) }
             Unit
         }
     }
 
+    /**
+     * Tidak menunggu [mutex]: percobaan connect yang sedang menunggu prompt TOFU (<= 90 s) memegang mutex, jadi
+     * Disconnect harus menandai closed + menginterupsi thread connect + menutup handle langsung.
+     */
     override suspend fun disconnect() {
         closed.set(true)
         withContext(ioDispatcher) {
-            mutex.withLock {
-                val c = control
-                val s = session
-                control = null
-                session = null
-                runCatching { c?.close() }
-                runCatching { s?.close() }
-            }
+            synchronized(connecting) { connecting.forEach { it.interrupt() } }
+            closeHandles()
             val remaining = dedicated.toList()
             dedicated.clear()
             for (ch in remaining) runCatching { ch.close() }
@@ -73,21 +72,26 @@ class SftpVfsProvider(
         }
     }
 
+    private fun closeHandles() {
+        val c = control
+        val s = session
+        control = null
+        session = null
+        runCatching { c?.close() }
+        runCatching { s?.close() }
+    }
+
+    /** Tanpa mutex (status atomik/volatile) supaya tidak ikut menunggu prompt TOFU. */
     override suspend fun isConnected(): Boolean {
         if (closed.get()) return false
-        return withContext(ioDispatcher) {
-            mutex.withLock {
-                if (closed.get()) return@withLock false
-                runCatching { session?.isAlive() == true && control?.isAlive() == true }.getOrDefault(false)
-            }
-        }
+        return runCatching { session?.isAlive() == true && control?.isAlive() == true }.getOrDefault(false)
     }
 
     override suspend fun listFiles(path: String): Result<List<VfsFile>> = runCatchingSafe {
         ensureOpen()
         val normalized = normalizePath(path)
         withControl { ch ->
-            ch.list(normalized).map { e ->
+            SftpPaths.safeEntries(ch.list(normalized)).map { e ->
                 VfsFile(
                     name = e.name,
                     path = joinPath(normalized, e.name),
@@ -151,13 +155,13 @@ class SftpVfsProvider(
         if (normalized == "/") throw IllegalArgumentException("Root tidak dapat dihapus")
         withControl { ch ->
             val (parent, name) = splitParentAndName(normalized)
-            val entry = ch.list(parent).firstOrNull { it.name == name }
+            val entry = SftpPaths.safeEntries(ch.list(parent)).firstOrNull { it.name == name }
                 ?: throw FileNotFoundException("File atau folder tidak ditemukan: $normalized")
             when {
                 entry.isSymlink || !entry.isDirectory -> ch.deleteFile(normalized)
                 recursive -> deleteRecursively(ch, normalized)
                 else -> {
-                    if (ch.list(normalized).isNotEmpty()) throw IOException("Folder tidak kosong: $normalized")
+                    if (ch.list(normalized).any { it.name != "." && it.name != ".." }) throw IOException("Folder tidak kosong: $normalized")
                     ch.removeDir(normalized)
                 }
             }
@@ -188,7 +192,7 @@ class SftpVfsProvider(
     override fun toString(): String = "SftpVfsProvider(providerId=$providerId, uri=${config.displayUri()})"
 
     private fun deleteRecursively(ch: SftpChannel, dir: String) {
-        for (child in ch.list(dir)) {
+        for (child in SftpPaths.safeEntries(ch.list(dir))) {
             val p = joinPath(dir, child.name)
             if (child.isSymlink || !child.isDirectory) ch.deleteFile(p) else deleteRecursively(ch, p)
         }
@@ -202,7 +206,7 @@ class SftpVfsProvider(
             var fresh = false
             var ch = control?.takeIf { session?.isAlive() == true && runCatching { it.isAlive() }.getOrDefault(false) }
             if (ch == null) {
-                ch = runInterruptible(ioDispatcher) { ensureControlLocked(forceReconnect = true) }
+                ch = reconnect(forceReconnect = true)
                 fresh = true
             }
             try {
@@ -211,13 +215,30 @@ class SftpVfsProvider(
                 throw e
             } catch (e: IOException) {
                 if (!fresh && !closed.get() && SftpErrors.isConnectionDrop(e)) {
-                    block(runInterruptible(ioDispatcher) { ensureControlLocked(forceReconnect = true, dropSession = true) })
+                    block(reconnect(forceReconnect = true, dropSession = true))
                 } else {
                     throw e
                 }
             }
         }
     }
+
+    /** Membuka/menyambung ulang di thread I/O; interruptible oleh pembatalan coroutine DAN oleh [disconnect]. */
+    private suspend fun reconnect(forceReconnect: Boolean, dropSession: Boolean = false): SftpChannel =
+        runInterruptible(ioDispatcher) {
+            val thread = Thread.currentThread()
+            synchronized(connecting) {
+                if (closed.get()) throw IOException(CLOSED_MESSAGE)
+                connecting.add(thread)
+            }
+            try {
+                ensureControlLocked(forceReconnect, dropSession)
+            } finally {
+                synchronized(connecting) { connecting.remove(thread) }
+                // Interupsi dari disconnect() tak boleh bocor ke thread pool.
+                if (closed.get()) Thread.interrupted()
+            }
+        }
 
     /**
      * Menjamin ada sesi hidup + kanal kontrol hidup. [forceReconnect] membuka ulang kanal kontrol; [dropSession]
@@ -240,6 +261,7 @@ class SftpVfsProvider(
             runCatching { existingSession?.close() }
             session = null
             session = openSession()
+            if (closed.get()) { closeHandles(); throw IOException(CLOSED_MESSAGE) }
         } else {
             runCatching { control?.close() }
             control = null
@@ -257,6 +279,7 @@ class SftpVfsProvider(
             throw IOException(CLOSED_MESSAGE)
         }
         control = ch
+        if (closed.get()) { closeHandles(); throw IOException(CLOSED_MESSAGE) }
         return ch
     }
 
@@ -285,11 +308,11 @@ class SftpVfsProvider(
     private suspend fun openDedicatedChannel(): SftpChannel = mutex.withLock {
         ensureOpen()
         val live = session?.takeIf { runCatching { it.isAlive() }.getOrDefault(false) }
-        if (live == null) runInterruptible(ioDispatcher) { ensureControlLocked(forceReconnect = true) }
+        if (live == null) reconnect(forceReconnect = true)
         val ch = try {
             session!!.openChannel()
         } catch (e: IOException) {
-            runInterruptible(ioDispatcher) { ensureControlLocked(forceReconnect = true) }
+            reconnect(forceReconnect = true)
             session!!.openChannel()
         }
         dedicated.add(ch)
@@ -352,6 +375,13 @@ class SftpVfsProvider(
 }
 
 internal object SftpPaths {
+    /**
+     * Membuang entri dengan nama berbahaya dari server (kosong, `.`/`..`, memuat `/`, NUL, atau karakter kontrol).
+     * Entri yang dibuang tidak dicatat namanya (bisa berisi data hostile); listing tetap berjalan.
+     */
+    fun safeEntries(entries: List<SftpEntry>): List<SftpEntry> =
+        entries.filter { EntryNames.isSafeListedName(it.name) }
+
     /** Menormalkan ke path absolut berpemisah `/`, menolak segmen `..`; `\\` dipertahankan sebagai karakter nama. */
     fun normalize(rawPath: String): String {
         val trimmed = rawPath.trim()

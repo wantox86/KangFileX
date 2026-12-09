@@ -39,6 +39,11 @@ class TofuHostKeyRepository(
     var failure: HostKeyFailure? = null
         private set
 
+    /** True bila user baru saja men-trust key pada koneksi ini (untuk pesan 'coba lagi' bila koneksi lalu putus). */
+    @Volatile
+    var trustedByUser: Boolean = false
+        private set
+
     override fun check(host: String, key: ByteArray?): Int {
         failure = null
         return try {
@@ -91,6 +96,7 @@ class TofuHostKeyRepository(
                         trustedAt = nowMillis()
                     )
                 )
+                trustedByUser = true
                 HostKeyRepository.OK
             }
             HostKeyDecision.REJECT ->
@@ -127,6 +133,10 @@ class TofuHostKeyRepository(
     override fun getHostKey(host: String?, type: String?): Array<HostKey> = emptyArray()
 
     companion object {
-        const val PROMPT_TIMEOUT_MILLIS = 120_000L
+        /**
+         * Batas menunggu jawaban user. Sengaja DI BAWAH LoginGraceTime default OpenSSH (120 s) supaya server belum
+         * menutup koneksi saat user menekan Trust. Test Connection (150 s) harus tetap lebih besar dari ini.
+         */
+        const val PROMPT_TIMEOUT_MILLIS = 90_000L
     }
 }

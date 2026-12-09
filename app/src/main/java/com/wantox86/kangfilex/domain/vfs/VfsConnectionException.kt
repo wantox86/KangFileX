@@ -37,7 +37,7 @@ class VfsConnectionException(
             ConnectionErrorKind.HOST_KEY_CHANGED ->
                 "Host key server BERUBAH dan tidak dipercaya, koneksi dibatalkan (kemungkinan serangan MITM)"
             ConnectionErrorKind.HOST_KEY_UNVERIFIED ->
-                "Host key server tidak dapat diverifikasi: buka aplikasi dan hubungkan server secara manual untuk mempercayai host ini"
+                "Host belum dipercaya: buka aplikasi dan hubungkan server sekali untuk memverifikasi host key"
             ConnectionErrorKind.UNKNOWN -> "Gagal terhubung ke server"
         }
     }

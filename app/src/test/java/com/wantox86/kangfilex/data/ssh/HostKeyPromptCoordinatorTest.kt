@@ -97,10 +97,38 @@ class HostKeyPromptCoordinatorTest {
         advanceUntilIdle()
 
         c.setUiAttached(false)
-        c.resolve(c.pending.value!!.id, HostKeyDecision.REJECT)
         advanceUntilIdle()
 
-        assertEquals(HostKeyDecision.REJECT, first.await())
+        assertEquals("prompt aktif dibatalkan saat UI lepas", HostKeyDecision.UNAVAILABLE, first.await())
         assertEquals(HostKeyDecision.UNAVAILABLE, second.await())
+        assertNull(c.pending.value)
+    }
+
+    @Test
+    fun uiDetachWhilePromptWaitingRejectsImmediatelyAndIgnoresLateAnswer() = runTest {
+        val c = HostKeyPromptCoordinator()
+        c.setUiAttached(true)
+        val result = async { c.confirm(prompt) }
+        advanceUntilIdle()
+        val id = c.pending.value!!.id
+
+        c.setUiAttached(false)
+        advanceUntilIdle()
+
+        assertEquals(HostKeyDecision.UNAVAILABLE, result.await())
+        assertNull(c.pending.value)
+        c.resolve(id, HostKeyDecision.TRUST) // jawaban basi tak boleh berpengaruh
+        assertEquals(HostKeyDecision.UNAVAILABLE, c.confirm(prompt))
+    }
+
+    @Test
+    fun reattachAfterDetachAsksAgain() = runTest {
+        val c = HostKeyPromptCoordinator()
+        c.setUiAttached(true); c.setUiAttached(false); c.setUiAttached(true)
+        val result = async { c.confirm(prompt) }
+        advanceUntilIdle()
+        assertNotNull(c.pending.value)
+        c.resolve(c.pending.value!!.id, HostKeyDecision.TRUST)
+        assertEquals(HostKeyDecision.TRUST, result.await())
     }
 }

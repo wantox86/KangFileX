@@ -14,6 +14,7 @@ import com.wantox86.kangfilex.data.ssh.TofuHostKeyRepository
 import com.wantox86.kangfilex.domain.model.AuthType
 import com.wantox86.kangfilex.domain.model.ServerConfig
 import com.wantox86.kangfilex.domain.vfs.ConnectionErrorKind
+import com.wantox86.kangfilex.domain.vfs.EntryNames
 import com.wantox86.kangfilex.domain.vfs.HostKeyConfirmer
 import com.wantox86.kangfilex.domain.vfs.VfsConnectionException
 import java.io.FileNotFoundException
@@ -75,7 +76,8 @@ class JschSftpConnector(
         if (host.isEmpty()) {
             throw VfsConnectionException(ConnectionErrorKind.CONFIG_INVALID, "Host server belum diisi")
         }
-        val asciiHost = HostNames.toAscii(host) ?: host
+        val asciiHost = HostNames.toAscii(host)
+            ?: throw VfsConnectionException(ConnectionErrorKind.CONFIG_INVALID, "Host server tidak valid")
         val user = config.username?.trim().orEmpty()
         if (user.isEmpty()) {
             throw VfsConnectionException(ConnectionErrorKind.CONFIG_INVALID, "Username belum diisi")
@@ -133,7 +135,7 @@ class JschSftpConnector(
             if (t is InterruptedException) Thread.currentThread().interrupt()
             if (t is VfsConnectionException) throw t
             if (t is java.util.concurrent.CancellationException) throw t
-            throw SftpErrors.mapConnectFailure(t, repo.failure, useKey)
+            throw SftpErrors.mapConnectFailure(t, repo.failure, useKey, repo.trustedByUser)
         } finally {
             key?.privateKey?.fill(0)
             key?.passphrase?.fill(0)
@@ -243,7 +245,7 @@ internal class JschSftpChannel(private val ch: ChannelSftp) : SftpChannel {
             ChannelSftp.LsEntrySelector.CONTINUE
         }
         val parent = if (path.endsWith("/")) path else "$path/"
-        raw.filter { it.filename != "." && it.filename != ".." }.map { e ->
+        raw.filter { EntryNames.isSafeListedName(it.filename) }.map { e ->
             val a = e.attrs
             if (a.isLink) {
                 val target = try {
@@ -282,7 +284,8 @@ internal class JschSftpChannel(private val ch: ChannelSftp) : SftpChannel {
         }
     }
 
-    override fun mkdir(path: String) = op(path) { ch.mkdir(quoteSftpPath(path)) }
+    // ChannelSftp.mkdir (jsch 2.x) TIDAK meng-unquote glob: path dikirim apa adanya ke server. Jangan di-quote.
+    override fun mkdir(path: String) = op(path) { ch.mkdir(path) }
     override fun deleteFile(path: String) = op(path) { ch.rm(quoteSftpPath(path)) }
     override fun removeDir(path: String) = op(path) { ch.rmdir(quoteSftpPath(path)) }
     override fun rename(oldPath: String, newPath: String) =

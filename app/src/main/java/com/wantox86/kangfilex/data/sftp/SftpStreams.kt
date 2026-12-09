@@ -125,15 +125,21 @@ class SftpOutputStream(
 
     private fun verify(): Throwable? {
         var missing = false
+        var checkFailed = false
         val remote = try {
             channel.size(path)
         } catch (_: FileNotFoundException) {
             missing = true
             null
         } catch (_: Throwable) {
+            // Gagal memeriksa ukuran (selain 'tidak ditemukan') BUKAN berarti lolos: tandai tak terverifikasi.
+            checkFailed = true
             null
         }
         return when {
+            checkFailed -> UploadUnverifiedException(
+                "Upload tidak dapat diverifikasi: gagal memeriksa ukuran file di server setelah diunggah. Periksa server secara manual."
+            )
             missing -> UploadUnverifiedException(
                 "Upload tidak dapat diverifikasi: file tidak ditemukan di server setelah diunggah. Periksa server secara manual."
             )

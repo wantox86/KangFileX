@@ -1,6 +1,7 @@
 package com.wantox86.kangfilex.domain.transfer
 
 import com.wantox86.kangfilex.domain.model.VfsFile
+import com.wantox86.kangfilex.domain.vfs.EntryNames
 import com.wantox86.kangfilex.domain.vfs.UploadUnverifiedException
 import com.wantox86.kangfilex.domain.vfs.VfsProvider
 import kotlinx.coroutines.CancellationException
@@ -262,6 +263,21 @@ class TransferEngine(
             coroutineContext.ensureActive()
 
             val source = entry.file
+
+            // Defense in depth: nama dari provider (server) tak dipercaya. Nama kosong/`.`/`..`/memuat `/` atau NUL
+            // bisa menulis di luar folder tujuan (path traversal). Gagal per-item, tidak ada penulisan sama sekali,
+            // dan pada MOVE sumbernya tidak dihapus (return false).
+            if (!EntryNames.isSafeComponent(source.name)) {
+                filesSkipped += entry.totalFileCount
+                filesCompleted += entry.totalFileCount
+                progressBytes += entry.totalByteSize
+                errors.add(
+                    "Entri '${safeDisplayName(source.name)}' dilewati: nama dari sumber tidak aman " +
+                        "(memuat pemisah path atau karakter terlarang)"
+                )
+                emitProgress(currentFileName = "", force = true)
+                return false
+            }
 
             // Symlink folder dilewati agar tidak menyalin/menghapus target symlink dan menjaga folder induk pada MOVE
             if (source.isDirectory && source.isSymlink) {

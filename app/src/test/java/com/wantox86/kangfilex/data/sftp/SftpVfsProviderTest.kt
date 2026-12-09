@@ -262,14 +262,15 @@ class SftpVfsProviderTest {
     }
 
     @Test
-    fun uploadVerificationSkippedWhenStatFailsForOtherReasons() = runTest {
+    fun uploadVerificationFailureForOtherReasonsIsUnverifiedNotSilentlySkipped() = runTest {
         val c = FakeSftpConnector()
         val p = provider(c)
         val out = p.openOutputStream("/m", overwrite = true)
         c.sessions.single().channels.last().sizeThrows = IOException("stat unsupported")
 
         out.write(ByteArray(4))
-        out.close()
+        assertThrows(UploadUnverifiedException::class.java) { out.close() }
+        assertTrue("tidak boleh menghapus bila belum terbukti parsial", c.fs.ops.none { it.startsWith("rm ") })
     }
 
     @Test

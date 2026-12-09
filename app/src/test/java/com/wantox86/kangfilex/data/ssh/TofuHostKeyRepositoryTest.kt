@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -265,5 +266,64 @@ class TofuHostKeyRepositoryTest {
         val store = FakeKnownHostStore()
         store.replaceAll(KnownHost(host, 22, "ecdsa-sha2-nistp256", "SHA256:x", 1L))
         assertEquals(listOf("ecdsa-sha2-nistp256"), repo(store, RecordingConfirmer(HostKeyDecision.REJECT)).trustedKeyTypes())
+    }
+
+    @Test
+    fun promptTimeoutStaysBelowOpenSshLoginGraceTimeAndTestConnectionBudget() {
+        assertTrue(TofuHostKeyRepository.PROMPT_TIMEOUT_MILLIS <= 90_000L)
+        assertTrue(TofuHostKeyRepository.PROMPT_TIMEOUT_MILLIS < 120_000L)
+    }
+
+    @Test
+    fun trustedByUserFlagOnlySetAfterExplicitTrust() {
+        val trusted = repo(FakeKnownHostStore(), RecordingConfirmer(HostKeyDecision.TRUST))
+        assertFalse(trusted.trustedByUser)
+        trusted.check(host, keyA)
+        assertTrue(trusted.trustedByUser)
+
+        val rejected = repo(FakeKnownHostStore(), RecordingConfirmer(HostKeyDecision.REJECT))
+        rejected.check(host, keyA)
+        assertFalse(rejected.trustedByUser)
+    }
+
+    @Test
+    fun uiDetachWhileWaitingOnCoordinatorFailsClosedQuicklyWithoutTrust() {
+        val store = FakeKnownHostStore()
+        val coordinator = HostKeyPromptCoordinator().apply { setUiAttached(true) }
+        val r = repo(store, coordinator, timeout = 60_000L)
+        val result = java.util.concurrent.atomic.AtomicInteger(-1)
+        val t = Thread { result.set(r.check(host, keyA)) }
+        t.start()
+        val deadline = System.currentTimeMillis() + 5_000
+        while (coordinator.pending.value == null && System.currentTimeMillis() < deadline) Thread.sleep(10)
+        assertNotNull("prompt harus sempat muncul", coordinator.pending.value)
+
+        coordinator.setUiAttached(false)
+        t.join(5_000)
+
+        assertFalse("worker tak boleh tertahan", t.isAlive)
+        assertNotEquals(HostKeyRepository.OK, result.get())
+        assertEquals(HostKeyFailure.UNVERIFIED, r.failure)
+        assertTrue(store.rows.isEmpty())
+        assertNull(coordinator.pending.value)
+    }
+
+    @Test
+    fun threadInterruptWhileWaitingFailsClosedQuickly() {
+        val store = FakeKnownHostStore()
+        val coordinator = HostKeyPromptCoordinator().apply { setUiAttached(true) }
+        val r = repo(store, coordinator, timeout = 60_000L)
+        val result = java.util.concurrent.atomic.AtomicInteger(-1)
+        val t = Thread { result.set(r.check(host, keyA)) }
+        t.start()
+        val deadline = System.currentTimeMillis() + 5_000
+        while (coordinator.pending.value == null && System.currentTimeMillis() < deadline) Thread.sleep(10)
+
+        t.interrupt()
+        t.join(5_000)
+
+        assertFalse(t.isAlive)
+        assertNotEquals(HostKeyRepository.OK, result.get())
+        assertTrue(store.rows.isEmpty())
     }
 }

@@ -28,36 +28,47 @@ class HostKeyPromptCoordinator : HostKeyConfirmer {
     private val _pending = MutableStateFlow<PendingHostKeyPrompt?>(null)
     val pending: StateFlow<PendingHostKeyPrompt?> = _pending.asStateFlow()
 
-    @Volatile
+    // Satu lock untuk (uiAttached, waiting) agar "UI lepas" dan "prompt didaftarkan" tak bisa saling menyalip.
+    private val lock = Any()
     private var uiAttached = false
-
-    @Volatile
     private var waiting: Pair<Long, CompletableDeferred<HostKeyDecision>>? = null
 
+    /**
+     * UI memberi tahu apakah ia tampil (>= STARTED). Saat berubah menjadi false (app ke latar belakang/layar mati/
+     * UI dilepas), prompt AKTIF langsung dijawab [HostKeyDecision.UNAVAILABLE] dan antrean menyusul (tiap permintaan
+     * antre memeriksa ulang [uiAttached]) sehingga thread I/O yang menunggu tidak tertahan dan tidak ada trust.
+     */
     fun setUiAttached(attached: Boolean) {
-        uiAttached = attached
+        synchronized(lock) {
+            uiAttached = attached
+            if (!attached) waiting?.second?.complete(HostKeyDecision.UNAVAILABLE)
+        }
     }
 
     /** Dipanggil UI saat pengguna memilih. Jawaban untuk id yang bukan prompt aktif diabaikan. */
     fun resolve(id: Long, decision: HostKeyDecision) {
-        val w = waiting ?: return
+        val w = synchronized(lock) { waiting } ?: return
         if (w.first == id) w.second.complete(decision)
     }
 
     override suspend fun confirm(prompt: HostKeyPrompt): HostKeyDecision {
-        if (!uiAttached) return HostKeyDecision.UNAVAILABLE
+        if (!synchronized(lock) { uiAttached }) return HostKeyDecision.UNAVAILABLE
         return serial.withLock {
-            if (!uiAttached) return@withLock HostKeyDecision.UNAVAILABLE
             val id = ids.incrementAndGet()
             val deferred = CompletableDeferred<HostKeyDecision>()
-            waiting = id to deferred
-            _pending.value = PendingHostKeyPrompt(id, prompt)
+            synchronized(lock) {
+                if (!uiAttached) return@withLock HostKeyDecision.UNAVAILABLE
+                waiting = id to deferred
+                _pending.value = PendingHostKeyPrompt(id, prompt)
+            }
             try {
                 deferred.await()
             } finally {
                 // Berlaku juga saat dibatalkan/timeout: prompt hilang dari UI, tidak ada trust diam-diam.
-                waiting = null
-                _pending.value = null
+                synchronized(lock) {
+                    waiting = null
+                    _pending.value = null
+                }
             }
         }
     }

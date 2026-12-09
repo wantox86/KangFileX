@@ -27,12 +27,15 @@ object SftpErrors {
         "Server dan aplikasi tidak punya algoritma SSH yang cocok (server mungkin terlalu lama atau hanya menawarkan algoritma yang dinonaktifkan karena tidak aman)"
     const val KEY_ALGORITHM_UNSUPPORTED_MESSAGE =
         "Tipe key ini belum didukung di perangkat ini; gunakan key RSA (2048+ bit) atau ECDSA"
+    const val HOST_TRUSTED_RETRY_MESSAGE =
+        "Koneksi terputus setelah host dipercaya (server menutup sesi yang menunggu terlalu lama). Host sudah tersimpan, coba hubungkan lagi"
     const val CONNECTION_LOST_MESSAGE = "Koneksi SFTP terputus"
 
     fun mapConnectFailure(
         error: Throwable,
         hostKeyFailure: HostKeyFailure?,
-        usedKeyAuth: Boolean
+        usedKeyAuth: Boolean,
+        hostJustTrusted: Boolean = false
     ): VfsConnectionException {
         if (error is VfsConnectionException) return error
         when (hostKeyFailure) {
@@ -57,6 +60,9 @@ object SftpErrors {
                 ConnectionErrorKind.AUTH_FAILED
             messages.contains("algorithm negotiation fail") -> ConnectionErrorKind.CONFIG_INVALID
             else -> ConnectionErrorKind.UNKNOWN
+        }
+        if (hostJustTrusted && (kind == ConnectionErrorKind.UNKNOWN || kind == ConnectionErrorKind.TIMEOUT)) {
+            return VfsConnectionException(kind, HOST_TRUSTED_RETRY_MESSAGE, error)
         }
         val message = when {
             kind == ConnectionErrorKind.AUTH_FAILED ->

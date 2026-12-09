@@ -151,6 +151,22 @@ class SftpErrorsTest {
         val e = VfsConnectionException(ConnectionErrorKind.HOST_KEY_CHANGED)
         assertTrue(TransferFailureMessages.describe(e).contains("BERUBAH"))
         val u = VfsConnectionException(ConnectionErrorKind.HOST_KEY_UNVERIFIED)
-        assertTrue(TransferFailureMessages.describe(u).contains("tidak dapat diverifikasi"))
+        assertTrue(TransferFailureMessages.describe(u).contains("belum dipercaya"))
+    }
+
+    @Test
+    fun connectionDroppedRightAfterTrustGivesRetryHint() {
+        val e = SftpErrors.mapConnectFailure(JSchException("Connection reset"), null, false, hostJustTrusted = true)
+        assertEquals(SftpErrors.HOST_TRUSTED_RETRY_MESSAGE, e.message)
+        assertTrue(e.message.orEmpty().contains("coba hubungkan lagi"))
+        // Tanpa trust barusan, pesan generik; auth failed tak ditimpa.
+        assertEquals(
+            VfsConnectionException.defaultMessage(ConnectionErrorKind.UNKNOWN),
+            SftpErrors.mapConnectFailure(JSchException("Connection reset"), null, false).message
+        )
+        assertEquals(
+            ConnectionErrorKind.AUTH_FAILED,
+            SftpErrors.mapConnectFailure(JSchException("Auth fail"), null, false, hostJustTrusted = true).kind
+        )
     }
 }

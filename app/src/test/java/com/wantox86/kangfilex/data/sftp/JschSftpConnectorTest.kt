@@ -50,6 +50,13 @@ class JschSftpConnectorTest {
     }
 
     @Test
+    fun invalidHostIsConfigInvalidNotRawFallback() {
+        assertEquals(ConnectionErrorKind.CONFIG_INVALID, failure(sftpConfig().copy(host = "bad host name"), "pw").kind)
+        assertEquals(ConnectionErrorKind.CONFIG_INVALID, failure(sftpConfig().copy(host = "a@b"), "pw").kind)
+        assertEquals("tak boleh ada prompt/koneksi", 0, prompts.get())
+    }
+
+    @Test
     fun missingPasswordIsRejected() {
         assertEquals(ConnectionErrorKind.CONFIG_INVALID, failure(sftpConfig(), null).kind)
         assertEquals(ConnectionErrorKind.CONFIG_INVALID, failure(sftpConfig(), "").kind)
