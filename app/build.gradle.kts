@@ -61,7 +61,7 @@ android {
         // Tes integrasi SFTP manual (butuh server nyata) hanya ikut bila env KF_SFTP_IT_HOST diset.
         unitTests.all { test ->
             if (System.getenv("KF_SFTP_IT_HOST").isNullOrBlank()) {
-                test.exclude("**/SftpIntegrationManualTest*")
+                test.exclude("**/Sftp*ManualTest*")
             }
         }
     }
