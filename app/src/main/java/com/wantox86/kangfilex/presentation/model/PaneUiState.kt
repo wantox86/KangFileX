@@ -42,7 +42,8 @@ data class MainUiState(
     val fileOpDialog: FileOpDialogState? = null,
     val servers: List<ServerUiItem> = emptyList(),
     val serverForm: ServerFormState? = null,
-    val pendingServerAction: PendingServerAction? = null
+    val pendingServerAction: PendingServerAction? = null,
+    val knownHostsOpen: Boolean = false
 ) {
     val hasClipboardItems: Boolean get() = clipboard?.items?.isNotEmpty() == true
 

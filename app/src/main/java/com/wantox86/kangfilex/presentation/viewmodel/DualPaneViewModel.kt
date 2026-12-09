@@ -17,6 +17,12 @@ import com.wantox86.kangfilex.domain.transfer.ConflictDecision
 import com.wantox86.kangfilex.domain.transfer.TransferOperation
 import com.wantox86.kangfilex.domain.transfer.TransferRequest
 import com.wantox86.kangfilex.domain.vfs.ConnectionErrorKind
+import com.wantox86.kangfilex.data.ssh.HostKeyPromptCoordinator
+import com.wantox86.kangfilex.data.ssh.KnownHost
+import com.wantox86.kangfilex.data.ssh.KnownHostStore
+import com.wantox86.kangfilex.data.ssh.PendingHostKeyPrompt
+import com.wantox86.kangfilex.domain.model.ProtocolType
+import com.wantox86.kangfilex.domain.vfs.HostKeyDecision
 import com.wantox86.kangfilex.domain.vfs.ServerConnectionTester
 import com.wantox86.kangfilex.domain.vfs.ServerTestResult
 import com.wantox86.kangfilex.domain.vfs.VfsProvider
@@ -76,7 +82,9 @@ class DualPaneViewModel(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val providerRegistry: VfsProviderRegistry? = null,
     private val serverRepository: ServerRepository? = null,
-    private val providerFactory: VfsProviderFactory? = null
+    private val providerFactory: VfsProviderFactory? = null,
+    private val hostKeyCoordinator: HostKeyPromptCoordinator? = null,
+    private val knownHostStore: KnownHostStore? = null
 ) : ViewModel() {
 
     private val leftTree = TreeStateManager(vfsProvider.providerId)
@@ -99,6 +107,18 @@ class DualPaneViewModel(
     val transferDetail: StateFlow<TransferReport?> = _transferDetail.asStateFlow()
 
     private val connectingIds = MutableStateFlow<Set<String>>(emptySet())
+
+    /** Prompt TOFU host key yang sedang menunggu jawaban pengguna (null = tidak ada). */
+    val hostKeyPrompt: StateFlow<PendingHostKeyPrompt?> =
+        hostKeyCoordinator?.pending ?: MutableStateFlow<PendingHostKeyPrompt?>(null).asStateFlow()
+
+    /** Daftar host SSH tepercaya (untuk dialog Kelola Known Hosts); dikoleksi UI hanya saat dialog terbuka. */
+    val knownHosts: kotlinx.coroutines.flow.Flow<List<KnownHost>> =
+        (knownHostStore?.observeAll() ?: kotlinx.coroutines.flow.flowOf(emptyList()))
+            .catch { error ->
+                if (error is CancellationException) throw error
+                emit(emptyList())
+            }
 
     // Serialisasi rebuildServerState: tanpa ini dua rebuild bisa interleave dan snapshot lama menimpa yang baru.
     private val rebuildMutex = Mutex()
@@ -544,11 +564,38 @@ class DualPaneViewModel(
         )
     }
 
-    fun onAddServerClick(section: RootNetworkSection) {
-        if (section == RootNetworkSection.SFTP) {
-            _events.tryEmit(UiEvent.ShowSnackbar("SSH / SFTP akan diaktifkan di Phase 4"))
-            return
+    /** UI memberi tahu apakah ia sedang tampil (bisa bertanya TOFU). Tanpa UI, host key baru ditolak (fail-closed). */
+    fun setHostKeyUiAttached(attached: Boolean) {
+        hostKeyCoordinator?.setUiAttached(attached)
+    }
+
+    fun onHostKeyDecision(id: Long, decision: HostKeyDecision) {
+        hostKeyCoordinator?.resolve(id, decision)
+    }
+
+    fun onKnownHostsClick() {
+        _uiState.update { it.copy(knownHostsOpen = true) }
+    }
+
+    fun onKnownHostsDismiss() {
+        _uiState.update { it.copy(knownHostsOpen = false) }
+    }
+
+    fun onKnownHostDelete(host: KnownHost) {
+        val store = knownHostStore ?: return
+        viewModelScope.launch(mainDispatcher) {
+            try {
+                withContext(ioDispatcher) { store.remove(host.host, host.port, host.keyType) }
+                _events.tryEmit(UiEvent.ShowSnackbar("Host ${host.host}:${host.port} dihapus dari known hosts"))
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                _events.tryEmit(UiEvent.ShowSnackbar("Gagal menghapus known host"))
+            }
         }
+    }
+
+    fun onAddServerClick(section: RootNetworkSection) {
         _uiState.update { it.copy(serverForm = ServerFormState(section)) }
     }
 
@@ -632,7 +679,9 @@ class DualPaneViewModel(
                 }
             }
         }
-        return ServerConnectionTester(factory, ioDispatcher).test(config, secret)
+        // SFTP: waktu menunggu konfirmasi TOFU pengguna tidak boleh ikut memicu timeout tes koneksi.
+        val timeout = if (config.protocol == ProtocolType.SFTP) SFTP_TEST_TIMEOUT_MILLIS else DEFAULT_TEST_TIMEOUT_MILLIS
+        return ServerConnectionTester(factory, ioDispatcher, timeout).test(config, secret)
     }
 
     fun onServerClick(serverId: String) {
@@ -1135,7 +1184,9 @@ class DualPaneViewModel(
         private val startTransferService: () -> Unit = {},
         private val providerRegistry: VfsProviderRegistry? = null,
         private val serverRepository: ServerRepository? = null,
-        private val providerFactory: VfsProviderFactory? = null
+        private val providerFactory: VfsProviderFactory? = null,
+        private val hostKeyCoordinator: HostKeyPromptCoordinator? = null,
+        private val knownHostStore: KnownHostStore? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1146,13 +1197,18 @@ class DualPaneViewModel(
                 startTransferService = startTransferService,
                 providerRegistry = providerRegistry,
                 serverRepository = serverRepository,
-                providerFactory = providerFactory
+                providerFactory = providerFactory,
+                hostKeyCoordinator = hostKeyCoordinator,
+                knownHostStore = knownHostStore
             ) as T
         }
     }
 
     companion object {
         const val MAX_STORED_REPORTS = 20
+        private const val DEFAULT_TEST_TIMEOUT_MILLIS = 25_000L
+        // 120 s jendela konfirmasi TOFU + 30 s koneksi/auth.
+        private const val SFTP_TEST_TIMEOUT_MILLIS = 150_000L
         private const val DETAIL_ACTION_LABEL = "Detail"
     }
 }

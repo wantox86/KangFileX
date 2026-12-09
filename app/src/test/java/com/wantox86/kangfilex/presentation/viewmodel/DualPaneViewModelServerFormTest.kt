@@ -203,27 +203,17 @@ class DualPaneViewModelServerFormTest {
     }
 
     @Test
-    fun onAddServerClickSftpEmitsSnackbarAndKeepsFormNull() = runTest {
+    fun onAddServerClickSftpOpensSftpForm() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val env = createEnv(dispatcher)
         val vm = env.viewModel
-
-        val events = mutableListOf<UiEvent>()
-        val eventJob = launch(dispatcher) {
-            vm.events.collect { events.add(it) }
-        }
         try {
             advanceUntilIdle()
 
             vm.onAddServerClick(RootNetworkSection.SFTP)
-            advanceUntilIdle()
-            eventJob.cancelAndJoin()
 
-            assertNull(vm.uiState.value.serverForm)
-            val snackbars = events.filterIsInstance<UiEvent.ShowSnackbar>()
-            assertTrue(snackbars.any { it.message == "SSH / SFTP akan diaktifkan di Phase 4" })
+            assertEquals(ServerFormState(RootNetworkSection.SFTP, null), vm.uiState.value.serverForm)
         } finally {
-            eventJob.cancelAndJoin()
             env.close()
         }
     }

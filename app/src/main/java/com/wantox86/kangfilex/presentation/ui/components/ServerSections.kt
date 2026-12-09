@@ -111,6 +111,11 @@ fun rememberServerSectionsState(
         }
     }
 
+    val sftpHasConnected = servers.any {
+        RootNetworkSection.SFTP.matches(it.config.protocol) &&
+            it.status == ServerConnectionStatus.CONNECTED
+    }
+
     var ftpExpanded by rememberSaveable(paneId, RootNetworkSection.FTP) {
         mutableStateOf(ftpHasConnected)
     }
@@ -123,10 +128,23 @@ fun rememberServerSectionsState(
         }
     }
 
+    var sftpExpanded by rememberSaveable(paneId, RootNetworkSection.SFTP) {
+        mutableStateOf(sftpHasConnected)
+    }
+    var sftpUserToggled by rememberSaveable(paneId, RootNetworkSection.SFTP, "toggled") {
+        mutableStateOf(false)
+    }
+    LaunchedEffect(sftpHasConnected) {
+        if (sftpHasConnected && !sftpUserToggled) {
+            sftpExpanded = true
+        }
+    }
+
     return ServerSectionsState(
         expandedMap = mapOf(
             RootNetworkSection.SMB to smbExpanded,
-            RootNetworkSection.FTP to ftpExpanded
+            RootNetworkSection.FTP to ftpExpanded,
+            RootNetworkSection.SFTP to sftpExpanded
         ),
         onToggleSection = { section ->
             when (section) {
@@ -138,7 +156,10 @@ fun rememberServerSectionsState(
                     ftpUserToggled = true
                     ftpExpanded = !ftpExpanded
                 }
-                RootNetworkSection.SFTP -> Unit
+                RootNetworkSection.SFTP -> {
+                    sftpUserToggled = true
+                    sftpExpanded = !sftpExpanded
+                }
             }
         }
     )
@@ -151,16 +172,6 @@ fun LazyListScope.serverSections(
     actions: ServerPaneActions
 ) {
     for (section in RootNetworkSection.entries) {
-        if (section == RootNetworkSection.SFTP) {
-            item(key = "net_${paneId}_${section}") {
-                InactiveNetworkSectionItem(
-                    section = section,
-                    onClick = { actions.onAddServer(RootNetworkSection.SFTP) }
-                )
-            }
-            continue
-        }
-
         val sectionServers = servers.filter { section.matches(it.config.protocol) }
         val expanded = state.isExpanded(section)
 
@@ -597,61 +608,5 @@ private fun AddServerRowItem(
             maxLines = 2,
             overflow = TextOverflow.Ellipsis
         )
-    }
-}
-
-@Composable
-private fun InactiveNetworkSectionItem(
-    section: RootNetworkSection,
-    onClick: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 6.dp, vertical = 2.dp)
-            .clip(RoundedCornerShape(6.dp))
-            .background(KangColors.Surface.copy(alpha = 0.7f))
-            .clickable(onClick = onClick)
-            .heightIn(min = 48.dp)
-            .padding(horizontal = 10.dp, vertical = 9.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Icon(
-            imageVector = Icons.Default.Terminal,
-            contentDescription = section.title,
-            tint = KangColors.NetworkGreen,
-            modifier = Modifier.size(20.dp)
-        )
-        Spacer(modifier = Modifier.width(10.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = section.title,
-                style = MaterialTheme.typography.bodyMedium,
-                color = KangColors.TextPrimary,
-                fontWeight = FontWeight.Medium,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-            Text(
-                text = section.subtitle,
-                style = MaterialTheme.typography.bodySmall,
-                color = KangColors.TextSecondary,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        Spacer(modifier = Modifier.width(6.dp))
-        Box(
-            modifier = Modifier
-                .clip(RoundedCornerShape(4.dp))
-                .background(KangColors.SurfaceElevated)
-                .padding(horizontal = 6.dp, vertical = 2.dp)
-        ) {
-            Text(
-                text = section.targetPhase,
-                style = MaterialTheme.typography.labelSmall,
-                color = KangColors.TextMuted
-            )
-        }
     }
 }
