@@ -118,10 +118,16 @@ class ServerConnectionTester(
                 message = "Nama share belum diisi"
             )
         }
-        if (config.protocol.isFtpFamily && config.port !in 1..65535) {
+        if ((config.protocol.isFtpFamily || config.protocol == ProtocolType.SFTP) && config.port !in 1..65535) {
             return ServerTestResult.Failure(
                 kind = ConnectionErrorKind.CONFIG_INVALID,
                 message = "Port tidak valid (1-65535)"
+            )
+        }
+        if (config.protocol == ProtocolType.SFTP && config.username.isNullOrBlank()) {
+            return ServerTestResult.Failure(
+                kind = ConnectionErrorKind.CONFIG_INVALID,
+                message = "Username belum diisi"
             )
         }
         return null

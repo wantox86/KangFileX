@@ -42,7 +42,9 @@ class MainActivity : ComponentActivity() {
             startTransferService = { ensureNotificationPermissionAndStartService() },
             providerRegistry = container.providerRegistry,
             serverRepository = container.serverRepository,
-            providerFactory = container.providerFactory
+            providerFactory = container.providerFactory,
+            hostKeyCoordinator = container.hostKeyPromptCoordinator,
+            knownHostStore = container.knownHostStore
         )
     }
 

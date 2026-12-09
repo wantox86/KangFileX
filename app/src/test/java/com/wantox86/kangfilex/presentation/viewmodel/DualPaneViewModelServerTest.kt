@@ -76,6 +76,7 @@ class DualPaneViewModelServerTest {
     ) : VfsProvider {
         private val tree: MutableMap<String, List<VfsFile>> = initialTree.toMutableMap()
         val listFilesCalls = mutableListOf<String>()
+        var listFailure: Throwable? = null
         val createdDirectories = mutableListOf<String>()
         val renamedPaths = mutableListOf<Pair<String, String>>()
         val deletedPaths = mutableListOf<Pair<String, Boolean>>()
@@ -103,6 +104,7 @@ class DualPaneViewModelServerTest {
 
         override suspend fun listFiles(path: String): Result<List<VfsFile>> {
             listFilesCalls.add(path)
+            listFailure?.let { return Result.failure(it) }
             return Result.success(tree[path].orEmpty())
         }
 
@@ -212,7 +214,8 @@ class DualPaneViewModelServerTest {
 
     private fun createEnv(
         dispatcher: CoroutineDispatcher,
-        connectResult: Result<Unit> = Result.success(Unit)
+        connectResult: Result<Unit> = Result.success(Unit),
+        knownHostStore: com.wantox86.kangfilex.data.ssh.KnownHostStore? = null
     ): ServerTestEnv {
         val localRoot = localVolume.rootPath
         val localProvider = FakeVfsProvider(
@@ -265,7 +268,8 @@ class DualPaneViewModelServerTest {
             ioDispatcher = dispatcher,
             providerRegistry = registry,
             serverRepository = repository,
-            providerFactory = factory
+            providerFactory = factory,
+            knownHostStore = knownHostStore
         )
         return ServerTestEnv(
             viewModel = viewModel,
@@ -488,6 +492,84 @@ class DualPaneViewModelServerTest {
             assertNotNull(serverProvider)
             assertTrue(serverProvider!!.listFilesCalls.contains("/"))
             assertTrue(env.localProvider.listFilesCalls.isEmpty())
+        } finally {
+            env.close()
+        }
+    }
+
+    @Test
+    fun hostKeyFailureWhileListingDropsSessionSoBadgeIsNotStale() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val env = createEnv(dispatcher)
+        val vm = env.viewModel
+        try {
+            vm.onPermissionChanged(true)
+            vm.saveServer(smbConfig, "secret-test-value")
+            advanceUntilIdle()
+            vm.onServerConnect(smbConfig.id)
+            advanceUntilIdle()
+            assertEquals(ServerConnectionStatus.CONNECTED, vm.uiState.value.servers.first().status)
+
+            // Server restart/MITM: reconnect saat listing ditolak karena host key.
+            val sp = env.serverProviders.getValue(smbConfig.id)
+            sp.listFailure = VfsConnectionException(ConnectionErrorKind.HOST_KEY_CHANGED)
+            vm.onRefreshBoth()
+            advanceUntilIdle()
+
+            assertEquals(ServerConnectionStatus.DISCONNECTED, vm.uiState.value.servers.first().status)
+            assertEquals(1, sp.disconnectCount)
+            assertFalse(env.registry.isServerConnected(smbConfig.id))
+        } finally {
+            env.close()
+        }
+    }
+
+    @Test
+    fun ordinaryListingFailureKeepsSessionConnected() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val env = createEnv(dispatcher)
+        val vm = env.viewModel
+        try {
+            vm.onPermissionChanged(true)
+            vm.saveServer(smbConfig, "secret-test-value")
+            advanceUntilIdle()
+            vm.onServerConnect(smbConfig.id)
+            advanceUntilIdle()
+
+            env.serverProviders.getValue(smbConfig.id).listFailure = java.io.IOException("Permission denied")
+            vm.onRefreshBoth()
+            advanceUntilIdle()
+
+            assertEquals(ServerConnectionStatus.CONNECTED, vm.uiState.value.servers.first().status)
+        } finally {
+            env.close()
+        }
+    }
+
+    @Test
+    fun deletingKnownHostDisconnectsLiveSftpSessionForThatHostPort() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val store = com.wantox86.kangfilex.data.ssh.FakeKnownHostStore()
+        val env = createEnv(dispatcher, knownHostStore = store)
+        val vm = env.viewModel
+        val sftp = smbConfig.copy(id = "srv-sftp", protocol = ProtocolType.SFTP, host = "Files.Example.test", port = 22, shareName = null)
+        val other = smbConfig.copy(id = "srv-other", protocol = ProtocolType.SFTP, host = "other.test", port = 22, shareName = null)
+        val known = com.wantox86.kangfilex.data.ssh.KnownHost("files.example.test", 22, "ssh-ed25519", "SHA256:abc", 1L)
+        store.replaceAll(known)
+        try {
+            vm.onPermissionChanged(true)
+            vm.saveServer(sftp, "pw"); vm.saveServer(other, "pw")
+            advanceUntilIdle()
+            vm.onServerConnect(sftp.id); vm.onServerConnect(other.id)
+            advanceUntilIdle()
+            assertTrue(env.registry.isServerConnected(sftp.id) && env.registry.isServerConnected(other.id))
+
+            vm.onKnownHostDelete(known)
+            advanceUntilIdle()
+
+            assertFalse("sesi host yang dicabut harus putus", env.registry.isServerConnected(sftp.id))
+            assertTrue("host lain tak terpengaruh", env.registry.isServerConnected(other.id))
+            assertEquals(1, env.serverProviders.getValue(sftp.id).disconnectCount)
         } finally {
             env.close()
         }

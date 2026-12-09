@@ -274,4 +274,132 @@ class ServerFormValidationTest {
             assertEquals("Host tidak valid", errors.host)
         }
     }
+
+    private fun sftpInput(
+        authType: AuthType = AuthType.PASSWORD,
+        username: String = "wawan",
+        editingAuthType: AuthType? = null,
+        passwordEntered: Boolean = true,
+        keySelected: Boolean = false,
+        passphraseEntered: Boolean = false,
+        rootPath: String = "/",
+        portText: String = "22"
+    ) = ServerFormInput(
+        section = RootNetworkSection.SFTP,
+        label = "VPS",
+        host = "vps.example.com",
+        protocol = ProtocolType.SFTP,
+        portText = portText,
+        shareName = "",
+        domain = "",
+        anonymous = false,
+        username = username,
+        passiveMode = true,
+        rootPath = rootPath,
+        authType = authType,
+        editingAuthType = editingAuthType,
+        passwordEntered = passwordEntered,
+        keySelected = keySelected,
+        passphraseEntered = passphraseEntered
+    )
+
+    @Test
+    fun sftpRequiresUsername() {
+        assertNotNull(ServerFormValidation.validate(sftpInput(username = " ")).username)
+        assertNull(ServerFormValidation.validate(sftpInput()).username)
+    }
+
+    @Test
+    fun sftpDefaultPortIs22() {
+        assertEquals(22, ServerFormValidation.defaultPort(ProtocolType.SFTP))
+    }
+
+    @Test
+    fun sftpPasswordRequiredForNewServerButReusableOnEditOfPasswordServer() {
+        assertNotNull(ServerFormValidation.validate(sftpInput(passwordEntered = false)).password)
+        assertNull(
+            ServerFormValidation.validate(
+                sftpInput(passwordEntered = false, editingAuthType = AuthType.PASSWORD)
+            ).password
+        )
+        // Edit dari server berkey ke password: secret lama bukan password -> wajib isi.
+        assertNotNull(
+            ServerFormValidation.validate(
+                sftpInput(passwordEntered = false, editingAuthType = AuthType.PRIVATE_KEY)
+            ).password
+        )
+    }
+
+    @Test
+    fun sftpKeyRequiredForNewKeyServer() {
+        val errors = ServerFormValidation.validate(sftpInput(authType = AuthType.PRIVATE_KEY))
+        assertNotNull(errors.privateKey)
+        assertTrue(errors.hasErrors)
+        assertNull(
+            ServerFormValidation.validate(
+                sftpInput(authType = AuthType.PRIVATE_KEY, keySelected = true)
+            ).privateKey
+        )
+    }
+
+    @Test
+    fun sftpKeyServerEditCanKeepStoredKeyButPassphraseChangeNeedsNewKey() {
+        assertNull(
+            ServerFormValidation.validate(
+                sftpInput(authType = AuthType.PRIVATE_KEY, editingAuthType = AuthType.PRIVATE_KEY)
+            ).privateKey
+        )
+        assertNotNull(
+            ServerFormValidation.validate(
+                sftpInput(
+                    authType = AuthType.PRIVATE_KEY,
+                    editingAuthType = AuthType.PRIVATE_KEY,
+                    passphraseEntered = true
+                )
+            ).privateKey
+        )
+        // Edit dari password ke key tanpa memilih file: wajib pilih.
+        assertNotNull(
+            ServerFormValidation.validate(
+                sftpInput(authType = AuthType.PRIVATE_KEY, editingAuthType = AuthType.PASSWORD)
+            ).privateKey
+        )
+    }
+
+    @Test
+    fun sftpRejectsParentTraversalInRootPathAndBadPort() {
+        assertNotNull(ServerFormValidation.validate(sftpInput(rootPath = "/a/../b")).rootPath)
+        assertNotNull(ServerFormValidation.validate(sftpInput(portText = "70000")).port)
+        assertNull(ServerFormValidation.validate(sftpInput(rootPath = "/home/user/Foto Liburan")).rootPath)
+    }
+
+    @Test
+    fun sftpDoesNotRequireFtpOnlyFieldsAndNonSftpDoesNotRequireUsername() {
+        assertFalse(ServerFormValidation.validate(sftpInput()).hasErrors)
+        // FTP/SMB tidak terpengaruh aturan username/key SFTP.
+        assertFalse(ServerFormValidation.validate(ftpInput(username = "")).hasErrors)
+    }
+
+    @Test
+    fun buildConfigSftpKeyAuthKeepsAuthTypeAndNeverAnonymous() {
+        val cfg = ServerFormValidation.buildConfig(
+            sftpInput(authType = AuthType.PRIVATE_KEY, keySelected = true, rootPath = " home/u/ ").copy(anonymous = true),
+            id = "id-1",
+            existing = null
+        )
+        assertEquals(ProtocolType.SFTP, cfg.protocol)
+        assertEquals(AuthType.PRIVATE_KEY, cfg.authType)
+        assertFalse(cfg.anonymous)
+        assertEquals("wawan", cfg.username)
+        assertEquals("/home/u", cfg.rootPath)
+        assertEquals(22, cfg.port)
+        assertNull(cfg.shareName)
+    }
+
+    @Test
+    fun buildConfigSftpPasswordAuth() {
+        val cfg = ServerFormValidation.buildConfig(sftpInput(), "id-2", null)
+        assertEquals(AuthType.PASSWORD, cfg.authType)
+        assertEquals("sftp://vps.example.com:22/", cfg.displayUri())
+    }
 }

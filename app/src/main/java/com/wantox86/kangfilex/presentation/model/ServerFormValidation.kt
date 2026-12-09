@@ -16,7 +16,13 @@ data class ServerFormInput(
     val anonymous: Boolean,
     val username: String,
     val passiveMode: Boolean,
-    val rootPath: String
+    val rootPath: String,
+    val authType: AuthType = AuthType.PASSWORD,
+    /** Auth tipe server yang sedang diedit (null = server baru); menentukan apakah secret lama masih bisa dipakai. */
+    val editingAuthType: AuthType? = null,
+    val passwordEntered: Boolean = false,
+    val keySelected: Boolean = false,
+    val passphraseEntered: Boolean = false
 )
 
 data class ServerFormErrors(
@@ -24,14 +30,20 @@ data class ServerFormErrors(
     val host: String? = null,
     val port: String? = null,
     val shareName: String? = null,
-    val rootPath: String? = null
+    val rootPath: String? = null,
+    val username: String? = null,
+    val password: String? = null,
+    val privateKey: String? = null
 ) {
     val hasErrors: Boolean
         get() = label != null ||
             host != null ||
             port != null ||
             shareName != null ||
-            rootPath != null
+            rootPath != null ||
+            username != null ||
+            password != null ||
+            privateKey != null
 }
 
 object ServerFormValidation {
@@ -76,11 +88,34 @@ object ServerFormValidation {
             null
         }
 
+        val isSftp = input.section == RootNetworkSection.SFTP || input.protocol == ProtocolType.SFTP
         val isFtp = input.section == RootNetworkSection.FTP || input.protocol.isFtpFamily
-        val rootPathError = if (isFtp && hasParentTraversalSegment(input.rootPath)) {
+        val rootPathError = if ((isFtp || isSftp) && hasParentTraversalSegment(input.rootPath)) {
             "Root path tidak boleh mengandung segmen '..'"
         } else {
             null
+        }
+
+        var usernameError: String? = null
+        var passwordError: String? = null
+        var privateKeyError: String? = null
+        if (isSftp) {
+            if (input.username.trim().isEmpty()) usernameError = "Username wajib diisi"
+            when (input.authType) {
+                AuthType.PRIVATE_KEY -> {
+                    val reusable = input.editingAuthType == AuthType.PRIVATE_KEY
+                    privateKeyError = when {
+                        input.keySelected -> null
+                        !reusable -> "Pilih file private key"
+                        input.passphraseEntered -> "Pilih ulang file key untuk mengganti passphrase"
+                        else -> null
+                    }
+                }
+                else -> {
+                    val reusable = input.editingAuthType == AuthType.PASSWORD
+                    if (!input.passwordEntered && !reusable) passwordError = "Password wajib diisi"
+                }
+            }
         }
 
         return ServerFormErrors(
@@ -88,7 +123,10 @@ object ServerFormValidation {
             host = hostError,
             port = portError,
             shareName = shareError,
-            rootPath = rootPathError
+            rootPath = rootPathError,
+            username = usernameError,
+            password = passwordError,
+            privateKey = privateKeyError
         )
     }
 
@@ -126,16 +164,18 @@ object ServerFormValidation {
             normalizeRootPath(input.rootPath)
         }
 
-        val resolvedPassiveMode = if (isSmb) true else input.passiveMode
-        val resolvedUsername = if (input.anonymous) {
+        val resolvedPassiveMode = if (isSmb || effectiveProtocol == ProtocolType.SFTP) true else input.passiveMode
+        val isSftp = effectiveProtocol == ProtocolType.SFTP
+        val anonymous = input.anonymous && !isSftp
+        val resolvedUsername = if (anonymous) {
             null
         } else {
             input.username.trim().ifEmpty { null }
         }
-        val resolvedAuthType = if (input.anonymous) {
-            AuthType.ANONYMOUS
-        } else {
-            AuthType.PASSWORD
+        val resolvedAuthType = when {
+            anonymous -> AuthType.ANONYMOUS
+            isSftp && input.authType == AuthType.PRIVATE_KEY -> AuthType.PRIVATE_KEY
+            else -> AuthType.PASSWORD
         }
 
         return ServerConfig(
@@ -150,7 +190,7 @@ object ServerFormValidation {
             shareName = resolvedShareName,
             passiveMode = resolvedPassiveMode,
             domain = resolvedDomain,
-            anonymous = input.anonymous,
+            anonymous = anonymous,
             createdAt = existing?.createdAt ?: 0L,
             updatedAt = 0L
         )

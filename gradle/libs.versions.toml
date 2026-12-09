@@ -12,6 +12,7 @@ room = "2.6.1"
 tink = "1.15.0"
 smbj = "0.13.0"
 commonsNet = "3.11.1"
+jsch = "2.28.9"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -38,6 +39,7 @@ androidx-room-compiler = { group = "androidx.room", name = "room-compiler", vers
 tink-android = { group = "com.google.crypto.tink", name = "tink-android", version.ref = "tink" }
 smbj = { group = "com.hierynomus", name = "smbj", version.ref = "smbj" }
 commons-net = { group = "commons-net", name = "commons-net", version.ref = "commonsNet" }
+jsch = { group = "com.github.mwiede", name = "jsch", version.ref = "jsch" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

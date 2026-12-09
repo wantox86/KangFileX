@@ -9,6 +9,9 @@ enum class ConnectionErrorKind {
     SHARE_NOT_FOUND,
     CONFIG_INVALID,
     TLS_ERROR,
+    HOST_KEY_REJECTED,
+    HOST_KEY_CHANGED,
+    HOST_KEY_UNVERIFIED,
     UNKNOWN
 }
 
@@ -30,6 +33,11 @@ class VfsConnectionException(
             ConnectionErrorKind.SHARE_NOT_FOUND -> "Share tidak ditemukan di server"
             ConnectionErrorKind.CONFIG_INVALID -> "Konfigurasi server tidak valid"
             ConnectionErrorKind.TLS_ERROR -> "Gagal membangun koneksi aman (TLS), cek sertifikat server"
+            ConnectionErrorKind.HOST_KEY_REJECTED -> "Host key server ditolak, koneksi dibatalkan"
+            ConnectionErrorKind.HOST_KEY_CHANGED ->
+                "Host key server BERUBAH dan tidak dipercaya, koneksi dibatalkan (kemungkinan serangan MITM)"
+            ConnectionErrorKind.HOST_KEY_UNVERIFIED ->
+                "Host belum dipercaya: buka aplikasi dan hubungkan server sekali untuk memverifikasi host key"
             ConnectionErrorKind.UNKNOWN -> "Gagal terhubung ke server"
         }
     }

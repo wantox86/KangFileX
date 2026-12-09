@@ -45,7 +45,8 @@ fun KangTopBar(
     onTogglePaneClick: () -> Unit,
     onRefreshBothClick: () -> Unit,
     onCollapseAllClick: () -> Unit,
-    onAboutClick: () -> Unit
+    onAboutClick: () -> Unit,
+    onKnownHostsClick: () -> Unit = {}
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
 
@@ -126,6 +127,13 @@ fun KangTopBar(
                         onClick = {
                             menuExpanded = false
                             onCollapseAllClick()
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Kelola Known Hosts") },
+                        onClick = {
+                            menuExpanded = false
+                            onKnownHostsClick()
                         }
                     )
                     DropdownMenuItem(

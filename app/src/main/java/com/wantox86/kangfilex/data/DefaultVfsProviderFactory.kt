@@ -3,6 +3,8 @@ package com.wantox86.kangfilex.data
 import com.wantox86.kangfilex.data.ftp.CommonsNetFtpConnector
 import com.wantox86.kangfilex.data.ftp.FtpConnector
 import com.wantox86.kangfilex.data.ftp.FtpVfsProvider
+import com.wantox86.kangfilex.data.sftp.SftpConnector
+import com.wantox86.kangfilex.data.sftp.SftpVfsProvider
 import com.wantox86.kangfilex.data.smb.SmbSessionConnector
 import com.wantox86.kangfilex.data.smb.SmbVfsProvider
 import com.wantox86.kangfilex.data.smb.SmbjSessionConnector
@@ -13,7 +15,8 @@ import com.wantox86.kangfilex.domain.vfs.VfsProviderFactory
 
 class DefaultVfsProviderFactory(
     private val smbConnector: SmbSessionConnector = SmbjSessionConnector(),
-    private val ftpConnector: FtpConnector = CommonsNetFtpConnector()
+    private val ftpConnector: FtpConnector = CommonsNetFtpConnector(),
+    private val sftpConnector: SftpConnector? = null
 ) : VfsProviderFactory {
 
     override fun create(config: ServerConfig, secret: String?): VfsProvider = when (config.protocol) {
@@ -31,8 +34,15 @@ class DefaultVfsProviderFactory(
             connector = ftpConnector
         )
 
-        ProtocolType.LOCAL,
-        ProtocolType.SFTP -> throw UnsupportedOperationException(
+        ProtocolType.SFTP -> SftpVfsProvider(
+            config = config,
+            secret = secret,
+            connector = sftpConnector ?: throw UnsupportedOperationException(
+                "Konektor SFTP belum dikonfigurasi"
+            )
+        )
+
+        ProtocolType.LOCAL -> throw UnsupportedOperationException(
             "Protokol ${config.protocol} belum didukung"
         )
     }

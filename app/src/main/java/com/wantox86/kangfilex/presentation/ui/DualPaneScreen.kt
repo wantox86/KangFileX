@@ -24,10 +24,14 @@ import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -40,7 +44,10 @@ import com.wantox86.kangfilex.presentation.model.PaneId
 import com.wantox86.kangfilex.presentation.ui.components.CenterActionBar
 import com.wantox86.kangfilex.presentation.ui.components.FileOpDialogHost
 import com.wantox86.kangfilex.presentation.ui.components.FilePane
+import com.wantox86.kangfilex.domain.vfs.HostKeyDecision
 import com.wantox86.kangfilex.presentation.ui.components.KangTopBar
+import com.wantox86.kangfilex.presentation.ui.components.KnownHostsDialog
+import com.wantox86.kangfilex.presentation.ui.components.TofuHostKeyDialog
 import com.wantox86.kangfilex.presentation.ui.components.ServerActionDialogHost
 import com.wantox86.kangfilex.presentation.ui.components.ServerFormDialog
 import com.wantox86.kangfilex.presentation.ui.components.ServerPaneActions
@@ -70,6 +77,25 @@ fun DualPaneScreen(
     val transferState by viewModel.transferState.collectAsStateWithLifecycle()
     val transferDetail by viewModel.transferDetail.collectAsStateWithLifecycle()
     val serversInUse by viewModel.serversInUse.collectAsStateWithLifecycle()
+    val hostKeyPrompt by viewModel.hostKeyPrompt.collectAsStateWithLifecycle()
+
+    // TOFU fail-closed: UI hanya dianggap bisa bertanya saat layar benar-benar tampil (>= STARTED).
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, viewModel) {
+        viewModel.setHostKeyUiAttached(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> viewModel.setHostKeyUiAttached(true)
+                Lifecycle.Event.ON_STOP -> viewModel.setHostKeyUiAttached(false)
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            viewModel.setHostKeyUiAttached(false)
+        }
+    }
     val snackbarHostState = remember { SnackbarHostState() }
     val leftListState = rememberLazyListState()
     val rightListState = rememberLazyListState()
@@ -129,7 +155,8 @@ fun DualPaneScreen(
                 onTogglePaneClick = { viewModel.toggleActivePane() },
                 onRefreshBothClick = { viewModel.onRefreshBoth() },
                 onCollapseAllClick = { viewModel.onCollapseAll() },
-                onAboutClick = { viewModel.onAboutClick() }
+                onAboutClick = { viewModel.onAboutClick() },
+                onKnownHostsClick = { viewModel.onKnownHostsClick() }
             )
         }
     ) { innerPadding ->
@@ -211,6 +238,22 @@ fun DualPaneScreen(
             onDismiss = viewModel::onServerFormDismiss,
             onSave = { config, password -> viewModel.saveServer(config, password) },
             onTest = { config, password -> viewModel.testServerConnection(config, password) }
+        )
+    }
+
+    hostKeyPrompt?.let { pending ->
+        TofuHostKeyDialog(
+            prompt = pending.prompt,
+            onDecision = { decision: HostKeyDecision -> viewModel.onHostKeyDecision(pending.id, decision) }
+        )
+    }
+
+    if (uiState.knownHostsOpen) {
+        val knownHosts by viewModel.knownHosts.collectAsStateWithLifecycle(initialValue = emptyList())
+        KnownHostsDialog(
+            hosts = knownHosts,
+            onDelete = viewModel::onKnownHostDelete,
+            onDismiss = viewModel::onKnownHostsDismiss
         )
     }
 

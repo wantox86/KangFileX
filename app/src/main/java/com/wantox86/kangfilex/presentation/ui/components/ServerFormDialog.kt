@@ -1,5 +1,10 @@
 package com.wantox86.kangfilex.presentation.ui.components
 
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -49,6 +54,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.snapshotFlow
@@ -62,6 +68,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -72,6 +79,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.wantox86.kangfilex.data.repository.ServerRepository
+import com.wantox86.kangfilex.data.sftp.SftpSecret
+import com.wantox86.kangfilex.domain.model.AuthType
 import com.wantox86.kangfilex.domain.model.ProtocolType
 import com.wantox86.kangfilex.domain.model.ServerConfig
 import com.wantox86.kangfilex.domain.vfs.ServerTestResult
@@ -80,7 +89,9 @@ import com.wantox86.kangfilex.presentation.model.ServerFormInput
 import com.wantox86.kangfilex.presentation.model.ServerFormState
 import com.wantox86.kangfilex.presentation.model.ServerFormValidation
 import com.wantox86.kangfilex.presentation.ui.theme.KangColors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Ambang tinggi layar (dp) di bawahnya form memakai layout kompak.
@@ -135,8 +146,13 @@ fun ServerFormDialog(
     val editing = state.editing
     val isEdit = editing != null
     val isSmb = state.section == RootNetworkSection.SMB
+    val isSftp = state.section == RootNetworkSection.SFTP
     val formKey = editing?.id ?: "new_${state.section.name}"
-    val initialProtocol = editing?.protocol ?: if (isSmb) ProtocolType.SMB else ProtocolType.FTP
+    val initialProtocol = editing?.protocol ?: when {
+        isSmb -> ProtocolType.SMB
+        isSftp -> ProtocolType.SFTP
+        else -> ProtocolType.FTP
+    }
 
     val serverId = rememberSaveable(formKey) {
         editing?.id ?: ServerRepository.newId()
@@ -162,6 +178,21 @@ fun ServerFormDialog(
     var username by rememberSaveable(formKey) { mutableStateOf(editing?.username.orEmpty()) }
     // Password disimpan hanya di memori sementara (BUKAN rememberSaveable agar tidak masuk Bundle)
     var password by remember(formKey) { mutableStateOf("") }
+    var authTypeName by rememberSaveable(formKey) {
+        mutableStateOf(
+            if (editing?.authType == AuthType.PRIVATE_KEY) AuthType.PRIVATE_KEY.name else AuthType.PASSWORD.name
+        )
+    }
+    val authType = remember(authTypeName) { AuthType.valueOf(authTypeName) }
+    // Isi private key & passphrase HANYA di memori (remember, BUKAN rememberSaveable): tidak masuk Bundle,
+    // hilang saat rotasi/proses dimatikan sehingga pengguna perlu memilih ulang.
+    var keyBytes by remember(formKey) { mutableStateOf<ByteArray?>(null) }
+    var keyFileName by remember(formKey) { mutableStateOf<String?>(null) }
+    var keyError by remember(formKey) { mutableStateOf<String?>(null) }
+    var passphrase by remember(formKey) { mutableStateOf("") }
+    DisposableEffect(formKey) {
+        onDispose { keyBytes?.fill(0) }
+    }
     var passiveMode by rememberSaveable(formKey) { mutableStateOf(editing?.passiveMode ?: true) }
     var rootPath by rememberSaveable(formKey) { mutableStateOf(editing?.rootPath ?: "/") }
 
@@ -186,7 +217,12 @@ fun ServerFormDialog(
         anonymous = anonymous,
         username = username,
         passiveMode = passiveMode,
-        rootPath = rootPath
+        rootPath = rootPath,
+        authType = authType,
+        editingAuthType = editing?.authType,
+        passwordEntered = password.isNotBlank(),
+        keySelected = keyBytes != null,
+        passphraseEntered = passphrase.isNotEmpty()
     )
     val errors = remember(formInput) { ServerFormValidation.validate(formInput) }
 
@@ -194,11 +230,15 @@ fun ServerFormDialog(
     val visibleHostError = if (attemptedSubmit || hostTouched) errors.host else null
     val visiblePortError = if (attemptedSubmit || portText.isNotEmpty()) errors.port else null
     val visibleShareError = if (attemptedSubmit || shareTouched) errors.shareName else null
+    val visibleUsernameError = if (attemptedSubmit) errors.username else null
+    val visiblePasswordError = if (attemptedSubmit) errors.password else null
+    val visibleKeyError = keyError ?: if (attemptedSubmit) errors.privateKey else null
     val visibleRootPathError = if (attemptedSubmit || rootPath.isNotEmpty()) errors.rootPath else null
 
     val titleText = when {
         isEdit -> "Edit Server"
         isSmb -> "Tambah Server SMB"
+        isSftp -> "Tambah Server SSH / SFTP"
         else -> "Tambah Server FTP / FTPS"
     }
 
@@ -211,11 +251,40 @@ fun ServerFormDialog(
     val compact = isCompactFormHeight(configuration.screenHeightDp)
     val stackedActions = compactActionsStacked(configuration.screenWidthDp, configuration.fontScale)
 
+    val context = LocalContext.current
+    val keyPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) {
+            scope.launch {
+                val loaded = withContext(Dispatchers.IO) { readKeyFile(context, uri) }
+                when (loaded) {
+                    is KeyFileResult.Ok -> {
+                        keyBytes?.fill(0)
+                        keyBytes = loaded.bytes
+                        keyFileName = loaded.displayName
+                        keyError = null
+                    }
+                    is KeyFileResult.Error -> keyError = loaded.message
+                }
+                clearTestResult()
+            }
+        }
+    }
+
+    // Secret yang dikirim ke tes/simpan: password, atau bundel private key (+passphrase). null = pertahankan yang lama.
+    val buildSecret: () -> String? = {
+        when {
+            anonymous && !isSftp -> null
+            isSftp && authType == AuthType.PRIVATE_KEY ->
+                keyBytes?.let { SftpSecret.encodeKey(it, passphrase) }
+            else -> password.ifBlank { null }
+        }
+    }
+
     val performTest: (hideIme: () -> Unit) -> Unit = { hideIme ->
         attemptedSubmit = true
         if (!errors.hasErrors) {
             val config = ServerFormValidation.buildConfig(formInput, serverId, editing)
-            val pwd = if (anonymous) null else password.ifBlank { null }
+            val pwd = buildSecret()
             hideIme()
             isTesting = true
             testResult = null
@@ -233,7 +302,7 @@ fun ServerFormDialog(
         attemptedSubmit = true
         if (!errors.hasErrors) {
             val config = ServerFormValidation.buildConfig(formInput, serverId, editing)
-            val pwd = if (anonymous) null else password.ifBlank { null }
+            val pwd = buildSecret()
             onSave(config, pwd)
         }
     }
@@ -297,7 +366,7 @@ fun ServerFormDialog(
                             colors = serverFormTextFieldColors()
                         )
 
-                        if (!isSmb) {
+                        if (!isSmb && !isSftp) {
                             Column(modifier = Modifier.fillMaxWidth()) {
                                 Text(
                                     text = "Tipe Protokol",
@@ -432,26 +501,72 @@ fun ServerFormDialog(
                             )
                         }
 
-                        FormSwitchRow(
-                            title = "Anonymous / Guest",
-                            subtitle = if (anonymous) "Masuk tanpa username & password" else null,
-                            checked = anonymous,
-                            onCheckedChange = { checked ->
-                                anonymous = checked
-                                clearTestResult()
-                            }
-                        )
-
-                        if (protocol == ProtocolType.FTP && !anonymous) {
-                            Text(
-                                text = "Password dikirim tanpa enkripsi (FTP biasa). Gunakan FTPES/FTPS bila server mendukung.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = KangColors.ErrorRed,
-                                modifier = Modifier.fillMaxWidth()
+                        if (!isSftp) {
+                            FormSwitchRow(
+                                title = "Anonymous / Guest",
+                                subtitle = if (anonymous) "Masuk tanpa username & password" else null,
+                                checked = anonymous,
+                                onCheckedChange = { checked ->
+                                    anonymous = checked
+                                    clearTestResult()
+                                }
                             )
+
+                            if (protocol == ProtocolType.FTP && !anonymous) {
+                                Text(
+                                    text = "Password dikirim tanpa enkripsi (FTP biasa). Gunakan FTPES/FTPS bila server mendukung.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = KangColors.ErrorRed,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
                         }
 
-                        if (!anonymous) {
+                        if (isSftp) {
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Text(
+                                    text = "Tipe Autentikasi",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = KangColors.TextSecondary
+                                )
+                                Spacer(modifier = Modifier.height(4.dp))
+                                FlowRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    val authOptions = listOf(
+                                        AuthType.PASSWORD to "Password",
+                                        AuthType.PRIVATE_KEY to "SSH Private Key"
+                                    )
+                                    for ((option, optionLabel) in authOptions) {
+                                        val isSelected = authType == option
+                                        FilterChip(
+                                            selected = isSelected,
+                                            onClick = {
+                                                authTypeName = option.name
+                                                clearTestResult()
+                                            },
+                                            label = { Text(optionLabel) },
+                                            colors = FilterChipDefaults.filterChipColors(
+                                                containerColor = KangColors.SurfaceElevated,
+                                                labelColor = KangColors.TextSecondary,
+                                                selectedContainerColor = KangColors.AccentOrangeSubtle,
+                                                selectedLabelColor = KangColors.AccentOrange
+                                            ),
+                                            border = FilterChipDefaults.filterChipBorder(
+                                                enabled = true,
+                                                selected = isSelected,
+                                                borderColor = KangColors.Divider,
+                                                selectedBorderColor = KangColors.AccentOrange
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!anonymous || isSftp) {
                             OutlinedTextField(
                                 value = username,
                                 onValueChange = {
@@ -462,7 +577,17 @@ fun ServerFormDialog(
                                     .fillMaxWidth()
                                     .then(rememberBringIntoViewOnFocusModifier()),
                                 singleLine = true,
-                                label = { Text("Username") },
+                                label = { Text(if (isSftp) "Username *" else "Username") },
+                                isError = visibleUsernameError != null,
+                                supportingText = visibleUsernameError?.let { err ->
+                                    {
+                                        Text(
+                                            text = err,
+                                            color = KangColors.ErrorRed,
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                    }
+                                },
                                 keyboardOptions = KeyboardOptions(
                                     autoCorrectEnabled = false,
                                     imeAction = ImeAction.Next
@@ -470,48 +595,130 @@ fun ServerFormDialog(
                                 colors = serverFormTextFieldColors()
                             )
 
-                            OutlinedTextField(
-                                value = password,
-                                onValueChange = {
-                                    password = it
-                                    clearTestResult()
-                                },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .then(rememberBringIntoViewOnFocusModifier()),
-                                singleLine = true,
-                                label = { Text("Password") },
-                                visualTransformation = PasswordVisualTransformation(),
-                                supportingText = if (isEdit) {
-                                    {
+                            if (!isSftp || authType == AuthType.PASSWORD) {
+                                OutlinedTextField(
+                                    value = password,
+                                    onValueChange = {
+                                        password = it
+                                        clearTestResult()
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .then(rememberBringIntoViewOnFocusModifier()),
+                                    singleLine = true,
+                                    label = { Text(if (isSftp) "Password *" else "Password") },
+                                    isError = visiblePasswordError != null,
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    supportingText = if (visiblePasswordError != null) {
+                                        {
+                                            Text(
+                                                text = visiblePasswordError,
+                                                color = KangColors.ErrorRed,
+                                                style = MaterialTheme.typography.bodySmall
+                                            )
+                                        }
+                                    } else if (isEdit) {
+                                        {
+                                            Text(
+                                                text = "Kosongkan untuk tetap memakai password lama",
+                                                color = KangColors.TextMuted,
+                                                style = MaterialTheme.typography.bodySmall
+                                            )
+                                        }
+                                    } else {
+                                        null
+                                    },
+                                    keyboardOptions = KeyboardOptions(
+                                        keyboardType = KeyboardType.Password,
+                                        autoCorrectEnabled = false,
+                                        imeAction = if (isSmb) ImeAction.Done else ImeAction.Next
+                                    ),
+                                    colors = serverFormTextFieldColors()
+                                )
+                            }
+
+                            if (isSftp && authType == AuthType.PRIVATE_KEY) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(KangColors.SurfaceElevated.copy(alpha = 0.6f))
+                                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = "Private Key *",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = KangColors.TextSecondary
+                                    )
+                                    Text(
+                                        text = when {
+                                            keyFileName != null -> "Dipilih: $keyFileName"
+                                            isEdit && editing?.authType == AuthType.PRIVATE_KEY ->
+                                                "Key tersimpan terenkripsi. Pilih ulang file untuk menggantinya."
+                                            else -> "Belum ada file dipilih (PEM / OpenSSH)"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = KangColors.TextPrimary
+                                    )
+                                    OutlinedButton(
+                                        onClick = { keyPicker.launch(arrayOf("*/*")) },
+                                        modifier = Modifier.heightIn(min = 48.dp),
+                                        border = BorderStroke(1.dp, KangColors.Divider),
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            contentColor = KangColors.TextPrimary
+                                        )
+                                    ) {
+                                        Text(if (keyFileName == null) "Pilih File Key" else "Ganti File Key")
+                                    }
+                                    visibleKeyError?.let { err ->
                                         Text(
-                                            text = "Kosongkan untuk tetap memakai password lama",
-                                            color = KangColors.TextMuted,
+                                            text = err,
+                                            color = KangColors.ErrorRed,
                                             style = MaterialTheme.typography.bodySmall
                                         )
                                     }
-                                } else {
-                                    null
-                                },
-                                keyboardOptions = KeyboardOptions(
-                                    keyboardType = KeyboardType.Password,
-                                    autoCorrectEnabled = false,
-                                    imeAction = if (isSmb) ImeAction.Done else ImeAction.Next
-                                ),
-                                colors = serverFormTextFieldColors()
-                            )
+                                    Text(
+                                        text = "Isi file dibaca langsung dan disimpan terenkripsi; file aslinya tidak dirujuk lagi.",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = KangColors.TextMuted
+                                    )
+                                }
+
+                                OutlinedTextField(
+                                    value = passphrase,
+                                    onValueChange = {
+                                        passphrase = it
+                                        clearTestResult()
+                                    },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .then(rememberBringIntoViewOnFocusModifier()),
+                                    singleLine = true,
+                                    label = { Text("Passphrase (opsional)") },
+                                    visualTransformation = PasswordVisualTransformation(),
+                                    keyboardOptions = KeyboardOptions(
+                                        keyboardType = KeyboardType.Password,
+                                        autoCorrectEnabled = false,
+                                        imeAction = ImeAction.Next
+                                    ),
+                                    colors = serverFormTextFieldColors()
+                                )
+                            }
                         }
 
                         if (!isSmb) {
-                            FormSwitchRow(
-                                title = "Mode Passive",
-                                subtitle = "Disarankan untuk koneksi di balik NAT/firewall",
-                                checked = passiveMode,
-                                onCheckedChange = { checked ->
-                                    passiveMode = checked
-                                    clearTestResult()
-                                }
-                            )
+                            if (!isSftp) {
+                                FormSwitchRow(
+                                    title = "Mode Passive",
+                                    subtitle = "Disarankan untuk koneksi di balik NAT/firewall",
+                                    checked = passiveMode,
+                                    onCheckedChange = { checked ->
+                                        passiveMode = checked
+                                        clearTestResult()
+                                    }
+                                )
+                            }
 
                             OutlinedTextField(
                                 value = rootPath,
@@ -524,7 +731,12 @@ fun ServerFormDialog(
                                     .then(rememberBringIntoViewOnFocusModifier()),
                                 singleLine = true,
                                 label = { Text("Root Path") },
-                                placeholder = { Text("/", color = KangColors.TextMuted) },
+                                placeholder = {
+                                    Text(
+                                        if (isSftp) "/ atau mis. /home/user" else "/",
+                                        color = KangColors.TextMuted
+                                    )
+                                },
                                 isError = visibleRootPathError != null,
                                 supportingText = visibleRootPathError?.let { err ->
                                     {
@@ -988,3 +1200,41 @@ private fun serverFormTextFieldColors() = OutlinedTextFieldDefaults.colors(
     unfocusedLabelColor = KangColors.TextSecondary,
     errorLabelColor = KangColors.ErrorRed
 )
+
+private sealed interface KeyFileResult {
+    class Ok(val bytes: ByteArray, val displayName: String?) : KeyFileResult
+    class Error(val message: String) : KeyFileResult
+}
+
+/** Membaca file key dari SAF dengan batas ukuran; isi langsung dipakai, URI tidak disimpan. */
+private fun readKeyFile(context: Context, uri: Uri): KeyFileResult {
+    return try {
+        val name = runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull()
+        val input = context.contentResolver.openInputStream(uri)
+            ?: return KeyFileResult.Error("Tidak bisa membuka file")
+        input.use { stream ->
+            val buf = ByteArray(SftpSecret.MAX_KEY_BYTES + 1)
+            var total = 0
+            while (total < buf.size) {
+                val n = stream.read(buf, total, buf.size - total)
+                if (n < 0) break
+                total += n
+            }
+            val bytes = buf.copyOf(total)
+            buf.fill(0)
+            when (val check = SftpSecret.checkKeyFile(bytes, truncated = total > SftpSecret.MAX_KEY_BYTES)) {
+                is SftpSecret.KeyCheck.Ok -> KeyFileResult.Ok(bytes, name)
+                is SftpSecret.KeyCheck.Invalid -> {
+                    bytes.fill(0)
+                    KeyFileResult.Error(check.message)
+                }
+            }
+        }
+    } catch (_: Exception) {
+        KeyFileResult.Error("Gagal membaca file key")
+    }
+}

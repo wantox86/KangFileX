@@ -58,6 +58,12 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = true
+        // Tes integrasi SFTP manual (butuh server nyata) hanya ikut bila env KF_SFTP_IT_HOST diset.
+        unitTests.all { test ->
+            if (System.getenv("KF_SFTP_IT_HOST").isNullOrBlank()) {
+                test.exclude("**/SftpIntegrationManualTest*")
+            }
+        }
     }
 }
 
@@ -83,6 +89,7 @@ dependencies {
     implementation(libs.tink.android)
     implementation(libs.smbj)
     implementation(libs.commons.net)
+    implementation(libs.jsch)
 
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)

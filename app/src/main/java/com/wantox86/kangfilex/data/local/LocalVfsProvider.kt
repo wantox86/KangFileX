@@ -90,6 +90,7 @@ class LocalVfsProvider(
 
     override suspend fun openOutputStream(path: String, overwrite: Boolean): OutputStream =
         withContext(ioDispatcher) {
+            requireNoTraversal(path)
             val file = File(path)
             if (file.exists() && !overwrite) {
                 throw IOException("File already exists and overwrite is disabled: $path")
@@ -107,6 +108,7 @@ class LocalVfsProvider(
 
     override suspend fun createDirectory(path: String): Result<Unit> = withContext(ioDispatcher) {
         runCatching {
+            requireNoTraversal(path)
             val dir = File(path)
             if (dir.exists()) {
                 if (dir.isDirectory) return@runCatching
@@ -158,6 +160,7 @@ class LocalVfsProvider(
     override suspend fun rename(oldPath: String, newPath: String): Result<Unit> =
         withContext(ioDispatcher) {
             runCatching {
+                requireNoTraversal(newPath)
                 val source = File(oldPath)
                 val dest = File(newPath)
                 if (!source.exists()) {
@@ -179,6 +182,16 @@ class LocalVfsProvider(
     override suspend fun exists(path: String): Boolean = withContext(ioDispatcher) {
         val target = File(path)
         target.exists() || isSymbolicLinkSafe(target)
+    }
+
+    /**
+     * Path tulis tak boleh memuat segmen `..` atau NUL (path traversal dari nama entri server yang tak dipercaya).
+     * Path dari UI/engine selalu absolut dan kanonik, jadi perilaku normal tidak berubah.
+     */
+    private fun requireNoTraversal(path: String) {
+        if (path.indexOf('\u0000') >= 0 || path.split('/').any { it == ".." }) {
+            throw IOException("Path tidak valid (memuat '..' atau karakter terlarang)")
+        }
     }
 
     private fun deleteDirectorySafely(dir: File): Boolean {
