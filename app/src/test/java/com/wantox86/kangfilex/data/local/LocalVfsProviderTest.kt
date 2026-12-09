@@ -4,6 +4,7 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Assume
 import org.junit.Rule
@@ -55,9 +56,11 @@ class LocalVfsProviderTest {
         assertFalse(items[2].isDirectory)
         assertFalse(items[3].isDirectory)
 
+        // KF-31: listing awal tak lagi menghitung anak subfolder (lazy lewat countChildren)
         val betaItem = items[1]
-        assertEquals(1, betaItem.childDirCount)
-        assertEquals(2, betaItem.childFileCount)
+        assertNull(betaItem.childDirCount)
+        assertNull(betaItem.childFileCount)
+        assertEquals(1 to 2, provider.countChildren(dirBeta.absolutePath))
         assertEquals(5L, items[3].size)
     }
 

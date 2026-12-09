@@ -9,7 +9,9 @@ data class SmbEntry(
     val name: String,
     val isDirectory: Boolean,
     val size: Long,
-    val lastModified: Long
+    val lastModified: Long,
+    /** Reparse point bertag SYMLINK/MOUNT_POINT (junction). Default `false`. */
+    val isSymlink: Boolean = false
 )
 
 /**

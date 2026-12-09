@@ -79,7 +79,7 @@ class SmbVfsProvider(
                     size = entry.size,
                     lastModified = entry.lastModified,
                     providerId = providerId,
-                    isSymlink = false,
+                    isSymlink = entry.isSymlink,
                     childDirCount = null,
                     childFileCount = null
                 )

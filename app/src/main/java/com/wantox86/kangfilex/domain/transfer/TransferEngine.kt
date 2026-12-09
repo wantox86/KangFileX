@@ -2,6 +2,7 @@ package com.wantox86.kangfilex.domain.transfer
 
 import com.wantox86.kangfilex.domain.model.VfsFile
 import com.wantox86.kangfilex.domain.vfs.EntryNames
+import com.wantox86.kangfilex.domain.vfs.RecursionLimits
 import com.wantox86.kangfilex.domain.vfs.UploadUnverifiedException
 import com.wantox86.kangfilex.domain.vfs.VfsProvider
 import kotlinx.coroutines.CancellationException
@@ -52,20 +53,20 @@ class TransferEngine(
 
         val sameProvider = sourceProvider.providerId == destProvider.providerId
 
-        // Guard self-copy / subfolder BEFORE any write I/O
+        // Guard self-copy / subfolder BEFORE any write I/O. Dibandingkan pada bentuk path biasa DAN kanonis
+        // (symlink diselesaikan), supaya tujuan yang lewat symlink ke dalam folder sumber juga tertolak.
         if (sameProvider) {
+            val canonicalDest = canonicalOrNormalized(destProvider, destDir)
             for (source in request.sources) {
-                if (source.isDirectory) {
+                // Symlink tidak pernah ditelusuri (dilewati), jadi tidak relevan untuk guard ini.
+                if (source.isDirectory && !source.isSymlink) {
                     val normalizedSource = ConflictResolver.normalizePath(source.path)
-                    val isSelf = destDir == normalizedSource
-                    val isSubfolder = if (normalizedSource == "/") {
-                        destDir.startsWith("/") && destDir != "/"
-                    } else {
-                        destDir.startsWith("$normalizedSource/")
-                    }
-                    if (isSelf || isSubfolder) {
+                    val canonicalSource = canonicalOrNormalized(sourceProvider, source.path)
+                    val isInside = isSelfOrInside(destDir, normalizedSource) ||
+                        isSelfOrInside(canonicalDest, canonicalSource)
+                    if (isInside) {
                         throw TransferException(
-                            "Tidak bisa menyalin/memindahkan folder '${source.name}' ke dirinya sendiri atau subfoldernya"
+                            "Tidak bisa menyalin/memindahkan folder '${safeDisplayName(source.name)}' ke dirinya sendiri atau subfoldernya"
                         )
                     }
                 }
@@ -79,7 +80,9 @@ class TransferEngine(
         }
 
         // Phase 1: Preparation - recursively expand directories and count total files & bytes
-        val plannedSources = request.sources.map { planEntry(it) }
+        // visitedCanonicalPaths = himpunan path kanonis folder pada jalur rekursi saat ini (deteksi siklus).
+        val visitedCanonicalPaths = HashSet<String>()
+        val plannedSources = request.sources.map { planEntry(it, depth = 0, visitedCanonicalPaths) }
         val totalFiles = plannedSources.sumOf { it.totalFileCount }
         val totalBytes = plannedSources.sumOf { it.totalByteSize }
 
@@ -110,12 +113,38 @@ class TransferEngine(
             filesTransferred = session.filesTransferred,
             filesSkipped = session.filesSkipped,
             bytesTransferred = session.transferredBytes,
-            errors = session.errors.toList()
+            errors = session.errors.toList(),
+            symlinksSkipped = session.symlinksSkipped,
+            skippedSymlinkNames = session.skippedSymlinkNames.toList()
         )
     }
 
-    private suspend fun planEntry(file: VfsFile): PlannedEntry {
+    private fun isSelfOrInside(candidate: String, ancestor: String): Boolean {
+        if (candidate == ancestor) return true
+        return if (ancestor == "/") candidate.startsWith("/") && candidate != "/" else candidate.startsWith("$ancestor/")
+    }
+
+    private suspend fun canonicalOrNormalized(provider: VfsProvider, path: String): String {
+        val normalized = ConflictResolver.normalizePath(path)
+        return try {
+            ConflictResolver.normalizePath(provider.canonicalPath(path)).ifEmpty { normalized }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            normalized
+        }
+    }
+
+    private suspend fun planEntry(
+        file: VfsFile,
+        depth: Int,
+        visitedCanonicalPaths: MutableSet<String>
+    ): PlannedEntry {
         coroutineContext.ensureActive()
+        // Symlink (file maupun folder) tidak ditelusuri dan tidak dihitung: akan dilewati saat eksekusi.
+        if (file.isSymlink) {
+            return PlannedEntry(file = file, children = emptyList(), totalFileCount = 0, totalByteSize = 0L)
+        }
         if (!file.isDirectory) {
             return PlannedEntry(
                 file = file,
@@ -124,24 +153,33 @@ class TransferEngine(
                 totalByteSize = file.size.coerceAtLeast(0L)
             )
         }
-        if (file.isSymlink) {
-            return PlannedEntry(
-                file = file,
-                children = emptyList(),
-                totalFileCount = 0,
-                totalByteSize = 0L
+        if (depth >= MAX_RECURSION_DEPTH) {
+            throw TransferException(
+                "Struktur folder terlalu dalam (lebih dari $MAX_RECURSION_DEPTH tingkat) pada '${safeDisplayName(file.name)}'; " +
+                    "transfer dibatalkan sebelum ada yang ditulis"
             )
         }
-        val children = sourceProvider.listFiles(file.path).getOrElse { cause ->
-            throw TransferException("Gagal membaca isi folder '${file.name}'", cause)
+        val canonical = canonicalOrNormalized(sourceProvider, file.path)
+        if (!visitedCanonicalPaths.add(canonical)) {
+            throw TransferException(
+                "Terdeteksi loop folder pada '${safeDisplayName(file.name)}' (folder yang sama muncul lagi di dalam dirinya); " +
+                    "transfer dibatalkan sebelum ada yang ditulis"
+            )
         }
-        val plannedChildren = children.map { planEntry(it) }
-        return PlannedEntry(
-            file = file,
-            children = plannedChildren,
-            totalFileCount = plannedChildren.sumOf { it.totalFileCount },
-            totalByteSize = plannedChildren.sumOf { it.totalByteSize }
-        )
+        try {
+            val children = sourceProvider.listFiles(file.path).getOrElse { cause ->
+                throw TransferException("Gagal membaca isi folder '${safeDisplayName(file.name)}'", cause)
+            }
+            val plannedChildren = children.map { planEntry(it, depth + 1, visitedCanonicalPaths) }
+            return PlannedEntry(
+                file = file,
+                children = plannedChildren,
+                totalFileCount = plannedChildren.sumOf { it.totalFileCount },
+                totalByteSize = plannedChildren.sumOf { it.totalByteSize }
+            )
+        } finally {
+            visitedCanonicalPaths.remove(canonical)
+        }
     }
 
     private suspend fun findExistingFile(destPath: String): VfsFile? {
@@ -249,6 +287,9 @@ class TransferEngine(
         var hasEmittedProgress: Boolean = false
             private set
         val errors: MutableList<String> = mutableListOf()
+        var symlinksSkipped: Int = 0
+            private set
+        val skippedSymlinkNames: MutableList<String> = mutableListOf()
 
         private var filesCompleted: Int = 0
         private var progressBytes: Long = 0L
@@ -279,11 +320,15 @@ class TransferEngine(
                 return false
             }
 
-            // Symlink folder dilewati agar tidak menyalin/menghapus target symlink dan menjaga folder induk pada MOVE
-            if (source.isDirectory && source.isSymlink) {
-                filesSkipped += 1
-                errors.add("Folder '${safeDisplayName(source.name)}' adalah symlink dan dilewati (symlink folder tidak didukung)")
-                emitProgress(currentFileName = source.name, force = true)
+            // Kebijakan symlink (file ATAU folder): tidak ditelusuri, tidak disalin, tidak dihapus. Dicatat terpisah
+            // (symlinksSkipped), bukan sebagai galat dan bukan di filesSkipped, supaya tidak terhitung ganda.
+            // Pada MOVE mengembalikan false sehingga folder induk sumber dipertahankan (link & targetnya tak tersentuh).
+            if (source.isSymlink) {
+                symlinksSkipped += 1
+                if (skippedSymlinkNames.size < TransferResult.MAX_SKIPPED_SYMLINK_NAMES) {
+                    skippedSymlinkNames.add(safeDisplayName(source.name))
+                }
+                emitProgress(currentFileName = "", force = true)
                 return false
             }
 
@@ -562,5 +607,6 @@ class TransferEngine(
     companion object {
         const val DEFAULT_BUFFER_SIZE: Int = 128 * 1024
         private const val PROGRESS_THROTTLE_MS: Long = 100L
+        const val MAX_RECURSION_DEPTH: Int = RecursionLimits.MAX_DEPTH
     }
 }

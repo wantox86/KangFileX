@@ -120,6 +120,12 @@ object FtpClientFactory {
     }
 }
 
+/**
+ * `isSymlink` hanya dari listing `ls -l` (baris berawalan 'l', via [FTPFile.isSymbolicLink]). Listing MLSD
+ * (`type=OS.unix=slink`) TIDAK bisa dikenali: `MLSxEntryParser` commons-net membuang entri bertipe tak dikenal
+ * (mengembalikan null; dipastikan lewat tes), jadi symlink semacam itu tidak muncul sama sekali. Server yang
+ * menyelesaikan link sendiri atau tidak memberi info symlink -> `false` (tak bisa dibedakan dari entri biasa).
+ */
 fun FTPFile.toFtpEntry(): FtpEntry? {
     val entryName = name ?: return null
     if (entryName.isEmpty() || entryName == "." || entryName == "..") return null

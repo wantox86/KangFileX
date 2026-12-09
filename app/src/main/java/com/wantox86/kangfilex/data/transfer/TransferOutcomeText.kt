@@ -46,11 +46,11 @@ object TransferOutcomeTexts {
         is TransferOutcome.Completed -> {
             val result = outcome.result
             val (failures, partials) = splitCompletedErrors(result.errors)
-            val base = if (result.filesSkipped > 0) {
+            val base = (if (result.filesSkipped > 0) {
                 "${result.filesTransferred} file selesai (${result.filesSkipped} dilewati)"
             } else {
                 "${result.filesTransferred} file selesai"
-            }
+            }) + symlinkSuffix(result)
             when {
                 failures.isNotEmpty() -> "$base, ${failures.size} gagal"
                 partials.isNotEmpty() -> "$base, ${partials.size} file parsial tertinggal"
@@ -82,7 +82,10 @@ object TransferOutcomeTexts {
     fun report(outcome: TransferOutcome): TransferReport? = when (outcome) {
         is TransferOutcome.Completed -> {
             val (failures, partials) = splitCompletedErrors(outcome.result.errors)
-            if (failures.isEmpty() && partials.isEmpty()) {
+            val symlinkItems = outcome.result.skippedSymlinkNames.map { name ->
+                TransferFailureMessages.truncate("Symlink dilewati (tidak diikuti/disalin/dihapus): $name", MAX_REPORT_ITEM_CHARS)
+            }
+            if (failures.isEmpty() && partials.isEmpty() && symlinkItems.isEmpty()) {
                 null
             } else {
                 val failureItems = failures.map { failure ->
@@ -93,9 +96,13 @@ object TransferOutcomeTexts {
                 }
                 TransferReport(
                     jobId = outcome.jobId,
-                    title = completedTitle(outcome.operation, hasProblems = true),
-                    summary = completedFailureSummary(outcome.result, failures.size, partials.size),
-                    items = capReportItems(failureItems, partialItems)
+                    title = completedTitle(outcome.operation, hasProblems = failures.isNotEmpty() || partials.isNotEmpty()),
+                    summary = if (failures.isEmpty() && partials.isEmpty()) {
+                        "${outcome.result.filesTransferred} file selesai${symlinkSuffix(outcome.result)}"
+                    } else {
+                        completedFailureSummary(outcome.result, failures.size, partials.size)
+                    },
+                    items = capReportItems(failureItems, partialItems) + symlinkItems
                 )
             }
         }
@@ -142,11 +149,11 @@ object TransferOutcomeTexts {
         val title = completedTitle(outcome.operation, hasProblems)
 
         if (!hasProblems) {
-            val summary = if (result.filesSkipped > 0) {
+            val summary = (if (result.filesSkipped > 0) {
                 "${result.filesTransferred} file selesai, ${result.filesSkipped} dilewati (${Formatters.formatFileSize(result.bytesTransferred)})"
             } else {
                 "${result.filesTransferred} file (${Formatters.formatFileSize(result.bytesTransferred)})"
-            }
+            }) + symlinkSuffix(result)
             return TransferOutcomeText(
                 title = title,
                 collapsed = summary,
@@ -250,7 +257,12 @@ object TransferOutcomeTexts {
             if (result.filesSkipped > 0) {
                 append(", ${result.filesSkipped} dilewati")
             }
+            append(symlinkSuffix(result))
         }
+
+    /** Symlink dilewati dilaporkan terpisah dari file dilewati/gagal (tidak terhitung ganda). */
+    private fun symlinkSuffix(result: TransferResult): String =
+        if (result.symlinksSkipped > 0) ", ${result.symlinksSkipped} symlink dilewati" else ""
 
     private fun splitCompletedErrors(errors: List<String>): Pair<List<String>, List<String>> {
         if (errors.isEmpty()) return emptyList<String>() to emptyList()

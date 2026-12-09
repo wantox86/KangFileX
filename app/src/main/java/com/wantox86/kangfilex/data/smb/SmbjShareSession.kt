@@ -20,6 +20,8 @@ import com.wantox86.kangfilex.data.net.HostNames
 import com.wantox86.kangfilex.domain.model.ProtocolType
 import com.wantox86.kangfilex.domain.model.ServerConfig
 import com.wantox86.kangfilex.domain.vfs.ConnectionErrorKind
+import com.wantox86.kangfilex.domain.vfs.RecursionDepthExceededException
+import com.wantox86.kangfilex.domain.vfs.RecursionLimits
 import com.wantox86.kangfilex.domain.vfs.VfsConnectionException
 import java.io.FileNotFoundException
 import java.io.FilterInputStream
@@ -363,11 +365,19 @@ class SmbjShareSession(
                 FileAttributes.FILE_ATTRIBUTE_DIRECTORY
             )
             val lastModified = info.lastWriteTime?.toEpochMillis() ?: 0L
+            // Reparse point: untuk entri ini field EaSize berisi reparse tag (MS-FSCC 2.4.17). Hanya tag
+            // SYMLINK/MOUNT_POINT yang dianggap symlink; reparse lain (dedup, cloud files) tetap file biasa.
+            val isReparse = EnumWithValue.EnumUtils.isSet(
+                info.fileAttributes,
+                FileAttributes.FILE_ATTRIBUTE_REPARSE_POINT
+            )
+            val isLink = isReparse && isLinkReparseTag(info.eaSize)
             SmbEntry(
                 name = name,
                 isDirectory = isDir,
                 size = if (isDir) 0L else info.endOfFile,
-                lastModified = lastModified
+                lastModified = lastModified,
+                isSymlink = isLink
             )
         }
     }
@@ -442,13 +452,33 @@ class SmbjShareSession(
         val smbPath = toSmbPath(path)
         try {
             when {
-                share.folderExists(smbPath) -> share.rmdir(smbPath, recursive)
+                share.folderExists(smbPath) ->
+                    if (recursive) deleteFolderGuarded(path, depth = 0) else share.rmdir(smbPath, false)
                 share.fileExists(smbPath) -> share.rm(smbPath)
                 else -> throw FileNotFoundException("File atau folder tidak ditemukan: /$path")
             }
         } catch (e: SMBApiException) {
             throw mapSmbFileException(e, path)
         }
+    }
+
+    /**
+     * Hapus rekursif sendiri (bukan `rmdir(recursive=true)` smbj) supaya junction/symlink TIDAK ditelusuri dan
+     * kedalaman dibatasi. Link bertipe file dihapus sebagai link; link folder (junction) TIDAK dihapus dan
+     * membuat operasi gagal dengan pesan jelas (SMB tak punya API aman tanpa mengikuti target; isi target tak disentuh).
+     */
+    private fun deleteFolderGuarded(path: String, depth: Int) {
+        if (depth >= RecursionLimits.MAX_DEPTH) throw RecursionDepthExceededException()
+        for (child in list(path)) {
+            val childPath = if (path.isEmpty()) child.name else "$path/${child.name}"
+            when {
+                child.isSymlink && child.isDirectory ->
+                    throw IOException("Folder berisi symlink/junction '${child.name}' yang tidak dihapus demi keamanan; hapus link itu di server")
+                child.isDirectory -> deleteFolderGuarded(childPath, depth + 1)
+                else -> share.rm(toSmbPath(childPath))
+            }
+        }
+        share.rmdir(toSmbPath(path), false)
     }
 
     override fun rename(oldPath: String, newPath: String) {
@@ -614,4 +644,13 @@ class SmbjShareSession(
             }
         }
     }
+}
+
+private const val IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003L
+private const val IO_REPARSE_TAG_SYMLINK = 0xA000000CL
+
+/** `true` bila reparse tag (dari EaSize entri listing) adalah symlink atau junction (mount point). */
+internal fun isLinkReparseTag(tag: Long): Boolean {
+    val t = tag and 0xFFFFFFFFL
+    return t == IO_REPARSE_TAG_SYMLINK || t == IO_REPARSE_TAG_MOUNT_POINT
 }

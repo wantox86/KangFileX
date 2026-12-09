@@ -5,6 +5,8 @@ import com.wantox86.kangfilex.domain.model.VfsFile
 import com.wantox86.kangfilex.domain.model.displayUri
 import com.wantox86.kangfilex.domain.vfs.ConnectionErrorKind
 import com.wantox86.kangfilex.domain.vfs.EntryNames
+import com.wantox86.kangfilex.domain.vfs.RecursionDepthExceededException
+import com.wantox86.kangfilex.domain.vfs.RecursionLimits
 import com.wantox86.kangfilex.domain.vfs.VfsConnectionException
 import com.wantox86.kangfilex.domain.vfs.VfsProvider
 import kotlinx.coroutines.CancellationException
@@ -161,7 +163,7 @@ class SftpVfsProvider(
                 ?: throw FileNotFoundException("File atau folder tidak ditemukan: $normalized")
             when {
                 entry.isSymlink || !entry.isDirectory -> ch.deleteFile(normalized)
-                recursive -> deleteRecursively(ch, normalized)
+                recursive -> deleteRecursively(ch, normalized, depth = 0)
                 else -> {
                     if (ch.list(normalized).any { it.name != "." && it.name != ".." }) throw IOException("Folder tidak kosong: $normalized")
                     ch.removeDir(normalized)
@@ -193,10 +195,12 @@ class SftpVfsProvider(
 
     override fun toString(): String = "SftpVfsProvider(providerId=$providerId, uri=${config.displayUri()})"
 
-    private fun deleteRecursively(ch: SftpChannel, dir: String) {
+    private fun deleteRecursively(ch: SftpChannel, dir: String, depth: Int) {
+        if (depth >= RecursionLimits.MAX_DEPTH) throw RecursionDepthExceededException()
         for (child in SftpPaths.safeEntries(ch.list(dir))) {
             val p = joinPath(dir, child.name)
-            if (child.isSymlink || !child.isDirectory) ch.deleteFile(p) else deleteRecursively(ch, p)
+            // Symlink dihapus sebagai LINK (rm), tidak pernah ditelusuri/dihapus targetnya.
+            if (child.isSymlink || !child.isDirectory) ch.deleteFile(p) else deleteRecursively(ch, p, depth + 1)
         }
         ch.removeDir(dir)
     }
