@@ -90,7 +90,7 @@ class TreeStateManagerFlattenPerfTest {
     }
 
     /**
-     * Regresi relatif (tahan beban mesin): path server dulu ~12-45x lebih lambat dari lokal karena Regex+trim dibuat
+     * Regresi relatif (tahan beban mesin): path server dulu ~12-45x lebih lambat dari lokal (revert parsial: ~6x) karena Regex+trim dibuat
      * per node di tiap flatten(). Setelah jalur cepat, selisihnya kecil (satu digit).
      */
     @Test
@@ -100,7 +100,7 @@ class TreeStateManagerFlattenPerfTest {
         val tServer = timeFlatten(server, reps = 30).coerceAtLeast(1L)
         val tLocal = timeFlatten(local, reps = 30).coerceAtLeast(1L)
         println("PERF ratio server/local = ${tServer.toDouble() / tLocal}")
-        assertTrue("server ${tServer / 1000}us vs lokal ${tLocal / 1000}us", tServer < tLocal * 8)
+        assertTrue("server ${tServer / 1000}us vs lokal ${tLocal / 1000}us", tServer < tLocal * 4)
     }
 
     @Test
