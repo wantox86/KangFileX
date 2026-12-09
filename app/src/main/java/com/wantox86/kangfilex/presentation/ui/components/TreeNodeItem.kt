@@ -43,18 +43,17 @@ import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.wantox86.kangfilex.R
 import com.wantox86.kangfilex.presentation.model.DisplayNames
 import com.wantox86.kangfilex.presentation.model.TreeNodeUiState
 import com.wantox86.kangfilex.presentation.ui.theme.KangColors
 import com.wantox86.kangfilex.util.Formatters
 
 private val INDENT_STEP = 18.dp
-
-/** Content description badge symlink (aksesibilitas); teks subtitle juga memuat penanda 'Symlink'. */
-internal const val SYMLINK_DESCRIPTION = "Symbolic link"
 
 @Composable
 fun TreeNodeItem(
@@ -165,7 +164,8 @@ fun TreeNodeItem(
             if (node.file.isSymlink) {
                 Icon(
                     imageVector = Icons.Default.Link,
-                    contentDescription = SYMLINK_DESCRIPTION,
+                    // Subtitle sudah memuat label (R.string.symlink_label); null agar TalkBack tidak membaca dua kali.
+                    contentDescription = null,
                     tint = KangColors.AccentOrange,
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
@@ -188,7 +188,8 @@ fun TreeNodeItem(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            val subtitle = remember(node.file, node.depth) { buildSubtitle(node) }
+            val symlinkLabel = stringResource(R.string.symlink_label)
+            val subtitle = remember(node.file, node.depth, symlinkLabel) { buildSubtitle(node, symlinkLabel) }
             if (subtitle.isNotEmpty()) {
                 Text(
                     text = subtitle,
@@ -236,10 +237,10 @@ private fun resolveNodeIcon(node: TreeNodeUiState): Pair<ImageVector, Color> {
     }
 }
 
-internal fun buildSubtitle(node: TreeNodeUiState): String {
+internal fun buildSubtitle(node: TreeNodeUiState, symlinkLabel: String): String {
     val base = buildBaseSubtitle(node)
     return if (node.file.isSymlink) {
-        if (base.isEmpty()) "Symlink" else "Symlink \u2022 $base"
+        if (base.isEmpty()) symlinkLabel else "$symlinkLabel \u2022 $base"
     } else {
         base
     }
@@ -254,7 +255,8 @@ private fun buildBaseSubtitle(node: TreeNodeUiState): String {
             counts
         }
     }
-    val size = Formatters.formatFileSize(node.file.size)
+    // Symlink dengan target tak diketahui (size < 0): tampilkan "\u2014", jangan "0 B" yang menyesatkan.
+    val size = if (node.file.isSymlink && node.file.size < 0L) "\u2014" else Formatters.formatFileSize(node.file.size)
     val time = Formatters.formatTimestamp(node.file.lastModified)
     return if (time.isNotEmpty()) "$size • $time" else size
 }

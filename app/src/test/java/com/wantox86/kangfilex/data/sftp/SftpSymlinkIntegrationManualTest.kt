@@ -40,6 +40,8 @@ import java.nio.file.Paths
  * deltree/x.txt  deltree/tokeep -> ../keep  deltree/up -> ..
  * movetree/m.txt  movetree/mup -> ..
  * many/target.txt  many/l001..l200 -> target.txt
+ * mvloop/data.txt  mvloop/inner/x.txt  lnkmv -> mvloop        (M2: MOVE folder ke symlink ke dirinya sendiri)
+ * folder bernama "glob[1]" + bintang (karakter glob)           (realpath tidak boleh di-quote)
  * ```
  * Opsional: `KF_SFTP_IT_BIG=1` menjalankan upload+download file sparse 3 GiB (butuh >= ~7 GB disk bebas).
  * Catatan: container server dengan `--memory 128m` terbukti meng-OOM-kill sftp-server di sekitar 2 GiB (cgroup
@@ -186,6 +188,38 @@ class SftpSymlinkIntegrationManualTest {
         assertFalse(p.exists("$sym/deltree"))
         assertTrue("target symlink tak boleh terhapus", p.exists("$sym/keep/precious.txt"))
         assertTrue("induk (via up -> ..) tak boleh terhapus", p.exists("$sym/tree/real.txt"))
+        p.disconnect()
+    }
+
+    @Test
+    fun realpathResolvesSymlinksAndDoesNotGlobQuote() = runBlocking {
+        requireServer()
+        val p = connected()
+        val root = p.canonicalPathOrNull(sym!!)!!
+        assertEquals("$root/tree/sub", p.canonicalPathOrNull("$sym/tree/ld"))
+        assertEquals("up -> .. selesai ke induk tree", root, p.canonicalPathOrNull("$sym/tree/up"))
+        assertEquals("$root/mvloop", p.canonicalPathOrNull("$sym/lnkmv"))
+        // nama berisi karakter glob harus diteruskan apa adanya (jsch realpath tidak meng-unquote)
+        assertEquals("$root/glob[1]*", p.canonicalPathOrNull("$sym/glob[1]*"))
+        p.disconnect()
+    }
+
+    @Test
+    fun moveFolderIntoSymlinkToItselfIsRefusedAndDataIntact() = runBlocking {
+        requireServer()
+        val p = connected()
+        val src = p.listFiles(sym!!).getOrThrow().first { it.name == "mvloop" }
+        try {
+            TransferEngine(p, p).execute(
+                TransferRequest("j", TransferOperation.MOVE, listOf(src), "$sym/lnkmv")
+            ) { ConflictDecision(ConflictAction.OVERWRITE) }
+            org.junit.Assert.fail("harus ditolak")
+        } catch (e: com.wantox86.kangfilex.domain.transfer.TransferException) {
+            assertTrue(e.message, e.message!!.contains("dirinya sendiri"))
+        }
+        assertTrue(p.exists("$sym/mvloop/data.txt"))
+        assertTrue(p.exists("$sym/mvloop/inner/x.txt"))
+        assertFalse("tak boleh ada mvloop/mvloop", p.exists("$sym/mvloop/mvloop"))
         p.disconnect()
     }
 

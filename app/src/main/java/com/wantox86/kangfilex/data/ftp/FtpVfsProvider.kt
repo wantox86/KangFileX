@@ -165,6 +165,9 @@ class FtpVfsProvider(
             if (entry.isSymlink || !entry.isDirectory) {
                 conn.deleteFile(normalized)
             } else if (recursive) {
+                RecursionLimits.verifyDepth(normalized) { d ->
+                    conn.list(d).filter { !it.isSymlink && it.isDirectory }.map { joinPath(d, it.name) }
+                }
                 deleteDirectoryRecursively(conn, normalized, depth = 0)
             } else {
                 val children = conn.list(normalized)

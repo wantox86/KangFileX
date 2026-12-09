@@ -17,10 +17,10 @@ class TreeNodeSubtitleTest {
         val linkDir = plainDir.copy(isSymlink = true)
         val linkFile = VfsFile("f", "/f", false, 3L * 1024 * 1024 * 1024, 0L, "local", isSymlink = true)
 
-        assertEquals("Folder", buildSubtitle(node(plainDir)))
-        assertEquals("Symlink • Folder", buildSubtitle(node(linkDir)))
-        assertTrue(buildSubtitle(node(linkFile)).startsWith("Symlink • 3.0 GB"))
-        assertFalse(buildSubtitle(node(VfsFile("f", "/f", false, 1L, 0L, "local"))).contains("Symlink"))
-        assertEquals("Symbolic link", SYMLINK_DESCRIPTION)
+        val label = "Tautan simbolis"
+        assertEquals("Folder", buildSubtitle(node(plainDir), label))
+        assertEquals("$label • Folder", buildSubtitle(node(linkDir), label))
+        assertTrue(buildSubtitle(node(linkFile), label).startsWith("$label • 3.0 GB"))
+        assertFalse(buildSubtitle(node(VfsFile("f", "/f", false, 1L, 0L, "local")), label).contains(label))
     }
 }

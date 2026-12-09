@@ -201,7 +201,7 @@ class DualPaneViewModel(
                 tree.setFocusedTarget(parent, node.file.providerId)
                 syncPane(paneId)
             }
-            val sizeText = Formatters.formatFileSize(node.file.size)
+            val sizeText = if (node.file.isSymlink && node.file.size < 0L) "\u2014" else Formatters.formatFileSize(node.file.size)
             _events.tryEmit(UiEvent.ShowSnackbar("${node.file.name} ($sizeText)"))
             return
         }
@@ -214,6 +214,8 @@ class DualPaneViewModel(
             tree.setExpanded(node.id, true)
             if (tree.hasLoadedChildren(node.id)) {
                 syncPane(paneId)
+                // Hitungan yang belum selesai saat folder di-collapse (job berhenti) dilanjutkan dari cache.
+                resumeChildCounts(paneId, node.file.providerId, node.id)
             } else {
                 loadChildren(paneId, node.file.providerId, node.file.path)
             }
@@ -1154,6 +1156,16 @@ class DualPaneViewModel(
 
     private val childCountJobs = HashMap<String, Job>()
 
+    /** Sumber waktu monotonik (ms) untuk throttle sinkronisasi hitungan anak; bisa diganti pada tes. */
+    internal var childCountClockMs: () -> Long = { System.nanoTime() / 1_000_000L }
+
+    private fun resumeChildCounts(paneId: PaneId, providerId: String, nodeId: String) {
+        if (childCountJobs["$paneId|$nodeId"]?.isActive == true) return
+        val provider = providerFor(providerId) ?: return
+        val cached = treeFor(paneId).cachedChildren(nodeId) ?: return
+        startChildCounts(paneId, nodeId, provider, cached)
+    }
+
     /**
      * Hitungan anak subfolder dimuat menyusul (lazy) setelah listing tampil: batch kecil, konkurensi terbatas,
      * dibatalkan saat folder dimuat ulang/ditutup/berganti (cache anak dibuang). Provider tanpa dukungan
@@ -1162,6 +1174,8 @@ class DualPaneViewModel(
     private fun startChildCounts(paneId: PaneId, nodeId: String, provider: VfsProvider, files: List<VfsFile>) {
         val key = "$paneId|$nodeId"
         childCountJobs.remove(key)?.cancel()
+        // Provider tanpa dukungan hitungan (SFTP/FTP/SMB): jangan jalankan job sia-sia (N listing/permintaan jaringan).
+        if (!provider.supportsChildCounts) return
         val targets = files
             .filter { it.isDirectory && !it.isSymlink && it.childDirCount == null }
             .map { it.path }
@@ -1169,6 +1183,10 @@ class DualPaneViewModel(
         val tree = treeFor(paneId)
         childCountJobs[key] = viewModelScope.launch(mainDispatcher) {
             val gate = Semaphore(CHILD_COUNT_CONCURRENCY)
+            // syncPane = flatten penuh pohon; pada ribuan subfolder jangan dijalankan tiap batch (32).
+            // Disinkronkan paling cepat tiap CHILD_COUNT_SYNC_MIN_INTERVAL_MS, dan SELALU di-flush di akhir.
+            var dirty = false
+            var lastSyncMs = Long.MIN_VALUE
             try {
                 for (chunk in targets.chunked(CHILD_COUNT_BATCH)) {
                     val results = coroutineScope {
@@ -1189,8 +1207,15 @@ class DualPaneViewModel(
                     }
                     val found = results.filterNotNull().toMap()
                     if (!tree.applyChildCounts(nodeId, found)) return@launch
-                    if (found.isNotEmpty()) syncPane(paneId)
+                    if (found.isNotEmpty()) dirty = true
+                    val now = childCountClockMs()
+                    if (dirty && (lastSyncMs == Long.MIN_VALUE || now - lastSyncMs >= CHILD_COUNT_SYNC_MIN_INTERVAL_MS)) {
+                        syncPane(paneId)
+                        lastSyncMs = now
+                        dirty = false
+                    }
                 }
+                if (dirty) syncPane(paneId)
             } finally {
                 if (childCountJobs[key] === coroutineContext[Job]) childCountJobs.remove(key)
             }
@@ -1293,6 +1318,7 @@ class DualPaneViewModel(
         const val MAX_STORED_REPORTS = 20
         private const val CHILD_COUNT_CONCURRENCY = 4
         private const val CHILD_COUNT_BATCH = 32
+        internal const val CHILD_COUNT_SYNC_MIN_INTERVAL_MS = 200L
         private const val DEFAULT_TEST_TIMEOUT_MILLIS = 25_000L
         // 90 s jendela konfirmasi TOFU + 30 s koneksi/auth + margin.
         // Harus > TofuHostKeyRepository.PROMPT_TIMEOUT_MILLIS (90 s) + connect + listing.

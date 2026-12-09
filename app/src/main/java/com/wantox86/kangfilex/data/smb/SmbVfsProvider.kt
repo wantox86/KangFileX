@@ -31,6 +31,9 @@ class SmbVfsProvider(
 
     override val providerId: String = config.id
 
+    /** Windows/SMB membandingkan nama tanpa memedulikan huruf besar/kecil. */
+    override val caseInsensitive: Boolean get() = true
+
     private val closed = AtomicBoolean(false)
     private val sessionMutex = Mutex()
 
@@ -130,7 +133,7 @@ class SmbVfsProvider(
             throw IllegalArgumentException("Root share tidak dapat dihapus")
         }
         withSession { session ->
-            session.delete(relPath, recursive)
+            SmbDeletePlanner.delete(session, relPath, recursive)
         }
     }
 

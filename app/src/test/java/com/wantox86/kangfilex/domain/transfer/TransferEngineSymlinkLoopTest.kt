@@ -154,7 +154,7 @@ class TransferEngineSymlinkLoopTest {
     private class WritesCounter(
         override val providerId: String,
         private val listing: (String) -> List<VfsFile>,
-        private val canonical: (String) -> String = { it }
+        private val canonical: ((String) -> String)? = null
     ) : VfsProvider {
         var writes = 0
         override suspend fun connect() = Result.success(Unit)
@@ -169,7 +169,8 @@ class TransferEngineSymlinkLoopTest {
         override suspend fun delete(path: String, recursive: Boolean) = Result.success(Unit)
         override suspend fun rename(oldPath: String, newPath: String) = Result.failure<Unit>(UnsupportedOperationException())
         override suspend fun exists(path: String) = path == "/dest"
-        override suspend fun canonicalPath(path: String) = canonical(path)
+        override suspend fun canonicalPathOrNull(path: String): String? = canonical?.invoke(path)
+        override val canonicalPathIsCheap: Boolean get() = canonical != null
     }
 
     private fun d(path: String) = VfsFile(path.substringAfterLast('/'), path, true, 0L, 0L, "src")

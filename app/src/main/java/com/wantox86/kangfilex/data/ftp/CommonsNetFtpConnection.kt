@@ -125,6 +125,10 @@ object FtpClientFactory {
  * (`type=OS.unix=slink`) TIDAK bisa dikenali: `MLSxEntryParser` commons-net membuang entri bertipe tak dikenal
  * (mengembalikan null; dipastikan lewat tes), jadi symlink semacam itu tidak muncul sama sekali. Server yang
  * menyelesaikan link sendiri atau tidak memberi info symlink -> `false` (tak bisa dibedakan dari entri biasa).
+ *
+ * Keterbatasan diketahui (m8): pada baris `ls -l` untuk symlink, nama diambil sebelum " -> " oleh parser commons-net;
+ * nama file biasa yang MEMUAT " -> " dan berupa symlink bisa terpotong. Karena itu pengaman MOVE folder pada FTP tidak
+ * bergantung pada path kanonis, melainkan pada deteksi symlink di jalur tujuan (lihat `TransferEngine`).
  */
 fun FTPFile.toFtpEntry(): FtpEntry? {
     val entryName = name ?: return null

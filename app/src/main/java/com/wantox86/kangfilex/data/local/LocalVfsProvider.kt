@@ -140,6 +140,10 @@ class LocalVfsProvider(
                         throw IOException("Directory is not empty: $path")
                     }
                     val deleted = if (recursive) {
+                        // Pre-check kedalaman: gagal SEBELUM ada yang terhapus (bukan state parsial di tengah jalan).
+                        RecursionLimits.verifyDepth(target) { d ->
+                            d.listFiles()?.filter { !isSymbolicLinkSafe(it) && it.isDirectory }.orEmpty()
+                        }
                         deleteDirectorySafely(target, depth = 0)
                     } else {
                         target.delete()
@@ -177,15 +181,19 @@ class LocalVfsProvider(
             }
         }
 
-    override suspend fun canonicalPath(path: String): String = withContext(ioDispatcher) {
+    override suspend fun canonicalPathOrNull(path: String): String? = withContext(ioDispatcher) {
         try {
             File(path).canonicalPath
         } catch (_: IOException) {
-            path
+            null
         } catch (_: SecurityException) {
-            path
+            null
         }
     }
+
+    override val supportsChildCounts: Boolean get() = true
+
+    override val canonicalPathIsCheap: Boolean get() = true
 
     override suspend fun countChildren(path: String): Pair<Int, Int>? = withContext(ioDispatcher) {
         val dir = File(path)

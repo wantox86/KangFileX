@@ -13,6 +13,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
@@ -33,9 +34,12 @@ class DualPaneViewModelChildCountsTest {
 
     private class CountingProvider(
         private val tree: Map<String, List<VfsFile>>,
-        private val gate: CompletableDeferred<Unit>?
+        private val gate: CompletableDeferred<Unit>?,
+        private val countAll: Boolean = false,
+        private val supports: Boolean = true
     ) : VfsProvider {
         val countCalls = mutableListOf<String>()
+        override val supportsChildCounts: Boolean get() = supports
         override val providerId = "local"
         override suspend fun connect() = Result.success(Unit)
         override suspend fun disconnect() = Unit
@@ -50,7 +54,7 @@ class DualPaneViewModelChildCountsTest {
         override suspend fun countChildren(path: String): Pair<Int, Int>? {
             countCalls += path
             gate?.await()
-            return if (path.endsWith("/A")) 2 to 3 else null
+            return if (countAll || path.endsWith("/A")) 2 to 3 else null
         }
     }
 
@@ -95,6 +99,85 @@ class DualPaneViewModelChildCountsTest {
             assertNull("provider mengembalikan null -> tetap placeholder", after.getValue("B").file.childDirCount)
             assertTrue("symlink tidak pernah dihitung", p.countCalls.none { it.endsWith("/L") })
             assertEquals(PaneId.LEFT, vm.uiState.value.activePane)
+        } finally {
+            vm.viewModelScope.coroutineContext[Job]?.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun throttleLimitsSyncCountVersusAlwaysSyncingClock() = runTest {
+        suspend fun emissions(clock: () -> Long): Int {
+            val d = StandardTestDispatcher(testScheduler)
+            val dirs = (0 until 200).map { dir("d%03d".format(it)) }
+            val gate = CompletableDeferred<Unit>()
+            val p = CountingProvider(mapOf(root to dirs), gate, countAll = true)
+            val vm = TestEnv(backgroundScope, d, p)
+            try {
+                vm.childCountClockMs = clock
+                vm.onPermissionChanged(true)
+                advanceUntilIdle() // listing tampil, hitungan tertahan di gate
+                var n = 0
+                val c = backgroundScope.launch(kotlinx.coroutines.test.UnconfinedTestDispatcher(testScheduler)) {
+                    vm.uiState.collect { n++ }
+                }
+                val base = n
+                gate.complete(Unit)
+                advanceUntilIdle()
+                c.cancel()
+                assertTrue(vm.uiState.value.leftPane.nodes.filter { it.depth == 1 }.all { it.file.childDirCount == 2 })
+                return n - base
+            } finally {
+                vm.viewModelScope.coroutineContext[Job]?.cancelAndJoin()
+            }
+        }
+        var tick = 0L
+        val throttled = emissions { 0L }
+        val unthrottled = emissions { tick += 1_000L; tick }
+        assertTrue("throttle: $throttled emisi vs tanpa throttle: $unthrottled", throttled * 2 < unthrottled)
+    }
+
+    @Test
+    fun providerWithoutChildCountSupportSchedulesNoCountingAtAll() = runTest {
+        val d = StandardTestDispatcher(testScheduler)
+        val p = CountingProvider(mapOf(root to listOf(dir("A"), dir("B"))), gate = null, countAll = true, supports = false)
+        val vm = TestEnv(backgroundScope, d, p)
+        try {
+            vm.onPermissionChanged(true)
+            advanceUntilIdle()
+            assertTrue("tak ada panggilan countChildren sama sekali", p.countCalls.isEmpty())
+            assertEquals(2, vm.uiState.value.leftPane.nodes.count { it.depth == 1 })
+        } finally {
+            vm.viewModelScope.coroutineContext[Job]?.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun countsInterruptedByCollapseAreResumedOnReExpandWithoutReload() = runTest {
+        val d = StandardTestDispatcher(testScheduler)
+        val dirs = (0 until 70).map { dir("d%02d".format(it)) } // 3 batch
+        val gate = CompletableDeferred<Unit>()
+        val p = CountingProvider(mapOf(root to dirs), gate, countAll = true)
+        val vm = TestEnv(backgroundScope, d, p)
+        try {
+            vm.onPermissionChanged(true)
+            advanceUntilIdle()
+            val rootNode = vm.uiState.value.leftPane.nodes.first { it.depth == 0 }
+            vm.onNodeClick(PaneId.LEFT, rootNode) // collapse (fokus ke root)
+            // pindahkan fokus ke tempat lain: root = collapsed + tidak fokus -> job hitungan berhenti di batch berikut
+            vm.onBreadcrumbClick(PaneId.LEFT, com.wantox86.kangfilex.presentation.model.BreadcrumbSegment("x", "$root/d00"))
+            advanceUntilIdle()
+            gate.complete(Unit)
+            advanceUntilIdle()
+            val callsBefore = p.countCalls.size
+
+            // expand ulang dari cache (tanpa reload): sisa hitungan harus dilanjutkan, bukan placeholder selamanya
+            val rootAgain = vm.uiState.value.leftPane.nodes.first { it.depth == 0 }
+            vm.onNodeClick(PaneId.LEFT, rootAgain)
+            advanceUntilIdle()
+            assertTrue("expand ulang melanjutkan hitungan", p.countCalls.size > callsBefore)
+            val after = vm.uiState.value.leftPane.nodes.filter { it.depth == 1 && it.file.name.startsWith("d") }
+            assertEquals(70, after.size)
+            assertTrue("semua terhitung setelah expand ulang", after.all { it.file.childDirCount == 2 })
         } finally {
             vm.viewModelScope.coroutineContext[Job]?.cancelAndJoin()
         }

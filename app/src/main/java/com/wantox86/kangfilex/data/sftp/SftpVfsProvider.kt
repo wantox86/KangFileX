@@ -163,7 +163,12 @@ class SftpVfsProvider(
                 ?: throw FileNotFoundException("File atau folder tidak ditemukan: $normalized")
             when {
                 entry.isSymlink || !entry.isDirectory -> ch.deleteFile(normalized)
-                recursive -> deleteRecursively(ch, normalized, depth = 0)
+                recursive -> {
+                    RecursionLimits.verifyDepth(normalized) { d ->
+                        SftpPaths.safeEntries(ch.list(d)).filter { !it.isSymlink && it.isDirectory }.map { joinPath(d, it.name) }
+                    }
+                    deleteRecursively(ch, normalized, depth = 0)
+                }
                 else -> {
                     if (ch.list(normalized).any { it.name != "." && it.name != ".." }) throw IOException("Folder tidak kosong: $normalized")
                     ch.removeDir(normalized)
@@ -178,6 +183,22 @@ class SftpVfsProvider(
         val newNorm = normalizePath(newPath)
         if (oldNorm == "/" || newNorm == "/") throw IllegalArgumentException("Path tidak valid")
         withControl { ch -> ch.rename(oldNorm, newNorm) }
+    }
+
+    /**
+     * Path kanonis via `realpath` server. `null` bila gagal/tak didukung (mis. server non-OpenSSH): pemanggil
+     * (TransferEngine) lalu memakai pengaman symlink-di-jalur-tujuan, bukan menganggap path sudah kanonis.
+     */
+    override suspend fun canonicalPathOrNull(path: String): String? {
+        if (closed.get()) return null
+        return try {
+            val normalized = normalizePath(path)
+            withControl { ch -> ch.realpath(normalized) }?.let { SftpPaths.normalize(it) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     override suspend fun exists(path: String): Boolean {

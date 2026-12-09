@@ -75,6 +75,8 @@ class LocalVfsProviderSymlinkTest {
     @Test
     fun recursiveDeleteHasDepthGuard() = runTest {
         val root = tmp.newFolder("deep")
+        File(root, "keep.txt").writeText("k")
+        File(root, "side").apply { mkdirs() }.let { File(it, "s.txt").writeText("s") }
         var cur = root
         repeat(RecursionLimits.MAX_DEPTH + 6) { cur = File(cur, "d").apply { mkdirs() } }
 
@@ -82,6 +84,8 @@ class LocalVfsProviderSymlinkTest {
 
         assertTrue(r.exceptionOrNull() is RecursionDepthExceededException)
         assertTrue("tak menghapus apa pun di atas batas", root.exists())
+        // pre-check kedalaman: gagal SEBELUM ada yang terhapus (bukan state parsial)
+        assertTrue(File(root, "keep.txt").exists() && File(root, "side/s.txt").exists())
     }
 
     @Test

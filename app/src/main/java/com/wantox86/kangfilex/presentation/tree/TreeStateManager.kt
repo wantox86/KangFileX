@@ -144,6 +144,9 @@ class TreeStateManager(
 
     fun hasLoadedChildren(nodeId: String): Boolean = childrenByNodeId.containsKey(nodeId)
 
+    /** Anak yang sedang di-cache untuk [nodeId] (bisa dipakai ulang saat expand tanpa reload), atau `null`. */
+    fun cachedChildren(nodeId: String): List<VfsFile>? = childrenByNodeId[nodeId]
+
     fun getExpandedPaths(): List<String> {
         val prefix = "$providerId:"
         return expandedIds.mapNotNull { id ->

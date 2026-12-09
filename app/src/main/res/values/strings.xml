@@ -1,3 +1,5 @@
 <resources>
     <string name="app_name">KangFileX</string>
+    <!-- Label subtitle untuk entri symlink/junction (satu-satunya sumber bacaan TalkBack; ikon badge tanpa deskripsi). -->
+    <string name="symlink_label">Tautan simbolis</string>
 </resources>

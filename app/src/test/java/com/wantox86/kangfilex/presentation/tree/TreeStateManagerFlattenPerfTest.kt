@@ -6,12 +6,14 @@ import com.wantox86.kangfilex.domain.model.StorageVolumeInfo
 import com.wantox86.kangfilex.domain.model.VfsFile
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 /**
- * Benchmark JVM sederhana untuk `flatten()` pada folder 1.000+ node. Sengaja TIDAK memakai angka rapuh:
- * (1) kebenaran/urutan/kunci unik, (2) batas waktu sangat longgar, (3) skala mendekati linear (rasio 10x data
- * tidak boleh > 40x waktu, mendeteksi kompleksitas kuadratik / alokasi per-node yang mahal).
+ * Uji `flatten()` pada folder 1.000+ node. Tes yang DETERMINISTIK (selalu jalan di CI): kebenaran/urutan/kunci unik
+ * dan pengaman regresi berbasis ALOKASI (byte teralokasi per node via ThreadMXBean, tak bergantung beban mesin).
+ * Tes berbasis WAKTU (batas waktu, skala linear, rasio server/lokal) rapuh pada mesin sibuk, jadi hanya jalan bila
+ * `KF_PERF_TESTS=1` (env) atau `-DKF_PERF_TESTS=1`; selain itu dilewati lewat `Assume` (bukan dihapus).
  */
 class TreeStateManagerFlattenPerfTest {
 
@@ -45,6 +47,47 @@ class TreeStateManagerFlattenPerfTest {
         return m
     }
 
+    private fun perfTestsEnabled(): Boolean =
+        System.getenv("KF_PERF_TESTS") == "1" || System.getProperty("KF_PERF_TESTS") == "1"
+
+    private fun requirePerfTests() =
+        assumeTrue("Tes berbasis waktu dilewati; set KF_PERF_TESTS=1 untuk menjalankan", perfTestsEnabled())
+
+    /**
+     * Byte yang dialokasikan thread ini selama [reps] flatten(), per panggilan; `null` bila JVM tak mendukung.
+     * Lewat refleksi: classpath unit test Android (android.jar) tak memuat `java.lang.management`, tapi JVM host punya.
+     */
+    private fun allocatedBytesPerFlatten(m: TreeStateManager, reps: Int): Long? {
+        val read: (Long) -> Long
+        try {
+            val bean = Class.forName("java.lang.management.ManagementFactory").getMethod("getThreadMXBean").invoke(null)
+            val beanClass = Class.forName("com.sun.management.ThreadMXBean")
+            if (!beanClass.isInstance(bean)) return null
+            if (beanClass.getMethod("isThreadAllocatedMemorySupported").invoke(bean) != true) return null
+            val getBytes = beanClass.getMethod("getThreadAllocatedBytes", Long::class.javaPrimitiveType)
+            read = { id -> getBytes.invoke(bean, id) as Long }
+        } catch (_: Throwable) {
+            return null
+        }
+        repeat(50) { m.flatten() } // warm-up: kelas termuat, jalur lazy terinisialisasi
+        val id = Thread.currentThread().id
+        val before = read(id)
+        repeat(reps) { m.flatten() }
+        return (read(id) - before) / reps
+    }
+
+    @Test
+    fun flattenAllocationPerNodeIsBoundedAndServerMatchesLocal() {
+        val server = allocatedBytesPerFlatten(managerWith(5_000, server = true), reps = 20)
+        val local = allocatedBytesPerFlatten(managerWith(5_000, server = false), reps = 20)
+        assumeTrue("ThreadMXBean alokasi tak didukung JVM ini", server != null && local != null)
+        println("ALLOC flatten(5000): server=${server!! / 5_000} B/node local=${local!! / 5_000} B/node")
+        // Regresi yang dulu dilindungi: Regex+trim dibuat per node di tiap flatten() (jalur server) -> alokasi
+        // berkali lipat jalur lokal. Setelah jalur cepat keduanya sebanding; batas longgar tapi deterministik.
+        assertTrue("server ${server / 5_000} B/node vs lokal ${local / 5_000} B/node", server < local * 3)
+        assertTrue("alokasi per node terlalu besar: ${server / 5_000} B", server / 5_000 < ALLOC_BYTES_PER_NODE_LIMIT)
+    }
+
     private fun timeFlatten(m: TreeStateManager, reps: Int): Long {
         // warm-up JIT berbasis waktu (supaya hasil tak bergantung urutan tes / seberapa cepat JIT matang)
         val warmUntil = System.nanoTime() + 700_000_000L
@@ -62,6 +105,7 @@ class TreeStateManagerFlattenPerfTest {
         assertEquals(5_002, nodes.size)
         assertEquals("keys harus unik & stabil", nodes.size, nodes.map { it.id }.toSet().size)
         assertEquals(1, nodes.count { it.isFocusedTarget })
+        requirePerfTests()
         val perCall = timeFlatten(m, reps = 20)
         println("PERF flatten(5000 server nodes) = ${perCall / 1_000} us/call")
         assertTrue("flatten 5000 node terlalu lambat: ${perCall / 1_000_000} ms", perCall < 200_000_000L)
@@ -74,6 +118,7 @@ class TreeStateManagerFlattenPerfTest {
         assertEquals(5_002, nodes.size)
         assertEquals(nodes.size, nodes.map { it.id }.toSet().size)
         assertEquals(1, nodes.count { it.isFocusedTarget })
+        requirePerfTests()
         val perCall = timeFlatten(m, reps = 20)
         println("PERF flatten(5000 local nodes) = ${perCall / 1_000} us/call")
         assertTrue(perCall < 200_000_000L)
@@ -81,6 +126,7 @@ class TreeStateManagerFlattenPerfTest {
 
     @Test
     fun flattenScalesRoughlyLinearly() {
+        requirePerfTests()
         val small = managerWith(1_000, server = true)
         val large = managerWith(10_000, server = true)
         val tSmall = timeFlatten(small, reps = 30).coerceAtLeast(1L)
@@ -95,6 +141,7 @@ class TreeStateManagerFlattenPerfTest {
      */
     @Test
     fun serverPathsAreNotDisproportionatelySlowerThanLocal() {
+        requirePerfTests()
         val server = managerWith(5_000, server = true)
         val local = managerWith(5_000, server = false)
         val tServer = timeFlatten(server, reps = 30).coerceAtLeast(1L)
@@ -132,5 +179,10 @@ class TreeStateManagerFlattenPerfTest {
         m.collapse(rootId)
         m.invalidateCollapsedChildren()
         assertEquals(false, m.applyChildCounts(rootId, mapOf(target.path to (1 to 1))))
+    }
+
+    private companion object {
+        /** Terukur ~110-150 B/node (log ALLOC); batas ~10x agar tak flaky antar versi JVM tapi menangkap regresi Regex per node. */
+        const val ALLOC_BYTES_PER_NODE_LIMIT = 1_500L
     }
 }

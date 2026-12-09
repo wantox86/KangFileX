@@ -1,0 +1,153 @@
+package com.wantox86.kangfilex.data.smb
+
+import com.wantox86.kangfilex.domain.model.AuthType
+import com.wantox86.kangfilex.domain.model.ProtocolType
+import com.wantox86.kangfilex.domain.model.ServerConfig
+import com.wantox86.kangfilex.domain.vfs.RecursionDepthExceededException
+import com.wantox86.kangfilex.domain.vfs.RecursionLimits
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.FileNotFoundException
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+
+/**
+ * M1/m1/m3: hapus SMB tidak boleh menelusuri junction/symlink (pada server Windows smbj mengikuti reparse point
+ * tanpa FILE_OPEN_REPARSE_POINT, sehingga yang terhapus adalah ISI TARGET). Server palsu mensimulasikan itu:
+ * `delete(non-rekursif)` pada entri link ikut menghapus target (perilaku berbahaya yang harus dihindari).
+ */
+class SmbDeleteSymlinkTest {
+
+    /** Filesystem in-memory: path -> node. Link menyimpan target; operasi primitif `delete` MENGIKUTI link. */
+    private class FakeFs : SmbShareSession {
+        class Node(val dir: Boolean, val target: String? = null, var data: Int = 0)
+
+        val nodes = linkedMapOf<String, Node>("" to Node(true))
+        val log = mutableListOf<String>()
+        override val isConnected = true
+
+        fun dir(p: String) { nodes[p] = Node(true) }
+        fun file(p: String) { nodes[p] = Node(false, data = 1) }
+        fun linkDir(p: String, target: String) { nodes[p] = Node(true, target) }
+        fun linkFile(p: String, target: String) { nodes[p] = Node(false, target) }
+
+        override fun list(path: String): List<SmbEntry> {
+            log += "list $path"
+            // Listing folder link = isi target (server menyelesaikan link).
+            val real = nodes[path]?.target ?: path
+            if (nodes[real]?.dir != true) throw FileNotFoundException(path)
+            val prefix = if (real.isEmpty()) "" else "$real/"
+            return nodes.entries.filter { it.key.isNotEmpty() && it.key.startsWith(prefix) && !it.key.removePrefix(prefix).contains('/') }
+                .map { (k, n) -> SmbEntry(k.removePrefix(prefix), n.dir, 0L, 0L, isSymlink = n.target != null) }
+        }
+
+        override fun delete(path: String, recursive: Boolean) {
+            log += "delete $path"
+            val n = nodes[path] ?: throw FileNotFoundException(path)
+            // Primitif mengikuti reparse point: yang dihapus target-nya (data di dalamnya ikut hilang).
+            val victim = n.target ?: path
+            val prefix = "$victim/"
+            if (n.dir && n.target != null) nodes.keys.filter { it.startsWith(prefix) }.forEach { nodes.remove(it) }
+            nodes.remove(victim)
+            nodes.remove(path)
+        }
+
+        override fun deleteLink(path: String) {
+            log += "deleteLink $path"
+            val n = nodes[path] ?: throw FileNotFoundException(path)
+            require(n.target != null && !n.dir) { "deleteLink hanya untuk link file" }
+            nodes.remove(path)
+        }
+
+        override fun openRead(path: String): InputStream = throw UnsupportedOperationException()
+        override fun openWrite(path: String, overwrite: Boolean): OutputStream = throw UnsupportedOperationException()
+        override fun mkdir(path: String) { nodes[path] = Node(true) }
+        override fun rename(oldPath: String, newPath: String) = throw UnsupportedOperationException()
+        override fun exists(path: String) = path in nodes
+        override fun isDirectory(path: String) = nodes[path]?.dir == true
+        override fun close() = Unit
+    }
+
+    private fun TestScope.provider(fs: FakeFs): SmbVfsProvider {
+        val config = ServerConfig(
+            id = "smb1", label = "NAS", protocol = ProtocolType.SMB, host = "10.0.0.1", port = 445,
+            rootPath = "/", username = "u", authType = AuthType.PASSWORD, shareName = "S"
+        )
+        return SmbVfsProvider(config, "pw", { _, _ -> fs }, StandardTestDispatcher(testScheduler))
+    }
+
+    @Test
+    fun deletingSelectedJunctionFolderIsRefusedAndTargetContentsUntouched() = runTest {
+        val fs = FakeFs().apply { dir("real"); file("real/a"); file("real/b"); linkDir("J", "real") }
+        val r = provider(fs).delete("/J", recursive = true)
+        val e = r.exceptionOrNull()
+        assertTrue("harus galat jelas: $e", e is IOException && e.message!!.contains("symlink/junction"))
+        assertTrue(fs.nodes.keys.containsAll(listOf("real", "real/a", "real/b", "J")))
+        assertTrue("tak ada hapus sama sekali", fs.log.none { it.startsWith("delete") })
+    }
+
+    @Test
+    fun deletingSelectedJunctionNonRecursiveIsAlsoRefused() = runTest {
+        val fs = FakeFs().apply { dir("real"); file("real/a"); linkDir("J", "real") }
+        assertTrue(provider(fs).delete("/J", recursive = false).isFailure)
+        assertTrue(fs.nodes.containsKey("real/a"))
+    }
+
+    @Test
+    fun deletingSelectedFileLinkRemovesOnlyTheLinkViaNoFollowDelete() = runTest {
+        val fs = FakeFs().apply { file("t.txt"); linkFile("L", "t.txt") }
+        assertTrue(provider(fs).delete("/L", recursive = false).isSuccess)
+        assertFalse(fs.nodes.containsKey("L"))
+        assertTrue("target file utuh", fs.nodes.containsKey("t.txt"))
+        assertTrue(fs.log.contains("deleteLink L"))
+    }
+
+    @Test
+    fun childJunctionIsDetectedBeforeAnythingIsDeleted() = runTest {
+        val fs = FakeFs().apply {
+            dir("d"); file("d/a"); dir("d/sub"); file("d/sub/b"); dir("outside"); file("outside/keep"); linkDir("d/sub/J", "outside")
+        }
+        val r = provider(fs).delete("/d", recursive = true)
+        assertTrue(r.exceptionOrNull()!!.message!!.contains("J"))
+        // pre-scan: tidak ada state parsial
+        assertTrue(fs.nodes.keys.containsAll(listOf("d/a", "d/sub/b", "d/sub/J", "outside/keep")))
+        assertTrue(fs.log.none { it.startsWith("delete") })
+    }
+
+    @Test
+    fun childFileLinkIsRemovedAsLinkWhileTargetSurvives() = runTest {
+        val fs = FakeFs().apply { dir("d"); file("d/a"); file("other.txt"); linkFile("d/L", "other.txt") }
+        assertTrue(provider(fs).delete("/d", recursive = true).isSuccess)
+        assertFalse(fs.nodes.keys.any { it.startsWith("d") })
+        assertTrue(fs.nodes.containsKey("other.txt"))
+    }
+
+    @Test
+    fun sanityRegularRecursiveDeleteAndMissingEntry() = runTest {
+        val fs = FakeFs().apply { dir("d"); file("d/a"); dir("d/s"); file("d/s/b") }
+        assertTrue(provider(fs).delete("/d", recursive = true).isSuccess)
+        assertEquals(setOf(""), fs.nodes.keys)
+        assertTrue(provider(fs).delete("/nope", recursive = true).exceptionOrNull() is FileNotFoundException)
+    }
+
+    @Test
+    fun tooDeepTreeFailsBeforeAnythingIsDeleted() = runTest {
+        val fs = FakeFs()
+        var path = ""
+        repeat(RecursionLimits.MAX_DEPTH + 3) { i -> path = if (path.isEmpty()) "d" else "$path/d"; fs.dir(path); if (i == 0) fs.file("d/f") }
+        val r = provider(fs).delete("/d", recursive = true)
+        assertTrue(r.exceptionOrNull() is RecursionDepthExceededException)
+        assertTrue("tak ada state parsial", fs.nodes.containsKey("d/f") && fs.log.none { it.startsWith("delete") })
+    }
+
+    @Test
+    fun linkReparseTagsIncludeWslSymlink() {
+        assertTrue(isLinkReparseTag(0xA000001DL))
+    }
+}

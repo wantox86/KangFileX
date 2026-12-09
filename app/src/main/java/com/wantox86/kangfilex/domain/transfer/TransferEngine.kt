@@ -17,6 +17,18 @@ import java.nio.file.NoSuchFileException
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.coroutines.coroutineContext
 
+/**
+ * Mesin salin/pindah. Kebijakan symlink (KF-30):
+ * - Symlink (file maupun folder) di SUMBER tidak pernah ditelusuri, disalin, atau dihapus; dilaporkan terpisah.
+ * - TUJUAN yang berupa symlink diikuti seperti `cp`/`mv` (m6): menyalin ke `L/` menulis ke target `L`. Karena itu
+ *   guard "folder ke dirinya sendiri" memakai path kanonis, dan MOVE folder ditolak bila kanonis tak diketahui
+ *   (FTP/SMB/SFTP tanpa realpath) sementara jalur tujuan melewati symlink.
+ * - Keterbatasan TOCTOU (m7): pemeriksaan (listing/kanonis) dan operasi tidak atomik. Dengan `java.io`/SFTP/FTP/SMB
+ *   tak ada pembukaan `O_NOFOLLOW` per komponen; symlink yang dibuat pihak lain SELAMA transfer bisa lolos
+ *   pemeriksaan awal. Invarian terakhir sebelum menghapus folder sumber (tujuan di dalam subtree sumber -> sumber
+ *   dipertahankan) menahan kasus terburuk (kehilangan data), tetapi bukan jaminan penuh.
+ * - Deteksi reparse SMB hanya pada server Windows (lihat `SmbDeletePlanner`).
+ */
 class TransferEngine(
     private val sourceProvider: VfsProvider,
     private val destProvider: VfsProvider = sourceProvider,
@@ -56,20 +68,34 @@ class TransferEngine(
         // Guard self-copy / subfolder BEFORE any write I/O. Dibandingkan pada bentuk path biasa DAN kanonis
         // (symlink diselesaikan), supaya tujuan yang lewat symlink ke dalam folder sumber juga tertolak.
         if (sameProvider) {
-            val canonicalDest = canonicalOrNormalized(destProvider, destDir)
+            val ci = destProvider.caseInsensitive
+            val canonicalDestKnown = canonicalOrNull(destProvider, destDir)
+            val canonicalDest = canonicalDestKnown ?: destDir
+            var canonicalKnownForAll = canonicalDestKnown != null
+            var movesDirectory = false
             for (source in request.sources) {
                 // Symlink tidak pernah ditelusuri (dilewati), jadi tidak relevan untuk guard ini.
                 if (source.isDirectory && !source.isSymlink) {
+                    movesDirectory = true
                     val normalizedSource = ConflictResolver.normalizePath(source.path)
-                    val canonicalSource = canonicalOrNormalized(sourceProvider, source.path)
-                    val isInside = isSelfOrInside(destDir, normalizedSource) ||
-                        isSelfOrInside(canonicalDest, canonicalSource)
+                    val canonicalSourceKnown = canonicalOrNull(sourceProvider, source.path)
+                    if (canonicalSourceKnown == null) canonicalKnownForAll = false
+                    val canonicalSource = canonicalSourceKnown ?: normalizedSource
+                    val isInside = isSelfOrInside(destDir, normalizedSource, ci) ||
+                        isSelfOrInside(canonicalDest, canonicalSource, ci)
                     if (isInside) {
                         throw TransferException(
                             "Tidak bisa menyalin/memindahkan folder '${safeDisplayName(source.name)}' ke dirinya sendiri atau subfoldernya"
                         )
                     }
                 }
+            }
+            // Provider yang tak bisa memberi path kanonis (FTP/SMB, atau realpath SFTP gagal): tujuan yang dicapai
+            // lewat symlink bisa ternyata berada di dalam folder sumber (L -> S, pindahkan S ke L). MOVE lalu
+            // menyalin ke S/S dan menghapus S beserta salinannya = data hilang. Tak bisa dibuktikan aman -> tolak.
+            if (request.operation == TransferOperation.MOVE && movesDirectory && !canonicalKnownForAll) {
+                val risk = destPathRisk(destProvider, destDir)
+                if (risk != null) throw TransferException(risk)
             }
         }
 
@@ -119,20 +145,55 @@ class TransferEngine(
         )
     }
 
-    private fun isSelfOrInside(candidate: String, ancestor: String): Boolean {
-        if (candidate == ancestor) return true
-        return if (ancestor == "/") candidate.startsWith("/") && candidate != "/" else candidate.startsWith("$ancestor/")
+    private fun isSelfOrInside(candidate: String, ancestor: String, ignoreCase: Boolean = false): Boolean {
+        val c = if (ignoreCase) candidate.lowercase() else candidate
+        val a = if (ignoreCase) ancestor.lowercase() else ancestor
+        if (c == a) return true
+        return if (a == "/") c.startsWith("/") && c != "/" else c.startsWith("$a/")
     }
 
-    private suspend fun canonicalOrNormalized(provider: VfsProvider, path: String): String {
-        val normalized = ConflictResolver.normalizePath(path)
-        return try {
-            ConflictResolver.normalizePath(provider.canonicalPath(path)).ifEmpty { normalized }
+    /** Path kanonis dari provider, atau `null` bila tak diketahui (lihat [VfsProvider.canonicalPathOrNull]). */
+    private suspend fun canonicalOrNull(provider: VfsProvider, path: String): String? =
+        try {
+            provider.canonicalPathOrNull(path)?.let { ConflictResolver.normalizePath(it) }?.takeIf { it.isNotEmpty() }
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: Throwable) {
-            normalized
+            null
         }
+
+    private suspend fun canonicalOrNormalized(provider: VfsProvider, path: String): String =
+        canonicalOrNull(provider, path) ?: ConflictResolver.normalizePath(path)
+
+    /**
+     * Pengaman MOVE folder untuk provider tanpa path kanonis: telusuri tiap komponen path tujuan lewat listing
+     * induknya. Mengembalikan pesan galat bila ada komponen berupa symlink atau jalur tak bisa diverifikasi;
+     * `null` bila aman (atau komponen belum ada, jadi akan dibuat sebagai folder biasa).
+     */
+    private suspend fun destPathRisk(provider: VfsProvider, destDir: String): String? {
+        val norm = ConflictResolver.normalizePath(destDir)
+        if (norm.isEmpty() || norm == "/") return null
+        val ci = provider.caseInsensitive
+        var current = if (norm.startsWith("/")) "/" else ""
+        for (segment in norm.trim('/').split('/').filter { it.isNotEmpty() }) {
+            coroutineContext.ensureActive()
+            val listing = try {
+                provider.listFiles(current).getOrNull()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            } ?: return "Jalur tujuan tidak bisa diverifikasi (bukan symlink ke folder sumber?); " +
+                "memindahkan folder dihentikan demi keamanan, coba Salin atau pilih tujuan lain"
+            val entry = listing.firstOrNull { it.name.equals(segment, ignoreCase = ci) } ?: return null
+            if (entry.isSymlink) {
+                return "Tujuan dicapai lewat symlink '${safeDisplayName(entry.name)}'; memindahkan folder ke sini " +
+                    "ditolak karena server ini tak bisa memastikan tujuannya di luar folder yang dipindah " +
+                    "(bisa menghapus data). Buka path aslinya, atau pakai Salin"
+            }
+            current = ConflictResolver.joinPath(current, entry.name)
+        }
+        return null
     }
 
     private suspend fun planEntry(
@@ -159,7 +220,13 @@ class TransferEngine(
                     "transfer dibatalkan sebelum ada yang ditulis"
             )
         }
-        val canonical = canonicalOrNormalized(sourceProvider, file.path)
+        // Kanonis per folder hanya bila murah (lokal); SFTP realpath = 1 round-trip per folder, tak sepadan
+        // (symlink dilewati, jadi loop hanya mungkin lewat bind-mount/hardlink dir yang dibatasi MAX_DEPTH).
+        val canonical = if (sourceProvider.canonicalPathIsCheap) {
+            canonicalOrNormalized(sourceProvider, file.path)
+        } else {
+            ConflictResolver.normalizePath(file.path)
+        }
         if (!visitedCanonicalPaths.add(canonical)) {
             throw TransferException(
                 "Terdeteksi loop folder pada '${safeDisplayName(file.name)}' (folder yang sama muncul lagi di dalam dirinya); " +
@@ -414,7 +481,7 @@ class TransferEngine(
             }
 
             return if (source.isDirectory) {
-                processDirectory(entry, finalDestPath, isMergeDir)
+                processDirectory(entry, finalDestPath, isMergeDir, topLevel = allowFastPathMove, rootDestDir = targetDirPath)
             } else {
                 processFile(source, finalDestPath, overwrite)
             }
@@ -423,7 +490,9 @@ class TransferEngine(
         private suspend fun processDirectory(
             entry: PlannedEntry,
             destDirPath: String,
-            isMergeDir: Boolean
+            isMergeDir: Boolean,
+            topLevel: Boolean,
+            rootDestDir: String
         ): Boolean {
             val source = entry.file
             if (!isMergeDir) {
@@ -449,6 +518,16 @@ class TransferEngine(
             }
 
             if (request.operation == TransferOperation.MOVE && allChildrenSucceeded) {
+                // Invarian terakhir sebelum menghapus folder sumber: tujuan TIDAK boleh berada di dalam subtree
+                // sumber (mis. lolos guard awal lewat symlink), karena hapus rekursif ikut membuang salinannya.
+                // Cukup dicek pada entri tingkat atas: subfolder selalu berada di dalam subtree induknya.
+                if (topLevel && destinationInsideSource(source.path, destDirPath, rootDestDir)) {
+                    errors.add(
+                        "Folder sumber '${safeDisplayName(source.name)}' sengaja dipertahankan: tujuan berada " +
+                            "di dalam folder sumber, menghapusnya akan ikut membuang salinannya"
+                    )
+                    return false
+                }
                 val deleteResult = sourceProvider.delete(source.path, recursive = true)
                 if (deleteResult.isFailure) {
                     errors.add("Gagal menghapus folder sumber '${safeDisplayName(source.name)}'")
@@ -457,6 +536,19 @@ class TransferEngine(
             }
 
             return allChildrenSucceeded
+        }
+
+        private suspend fun destinationInsideSource(sourcePath: String, vararg destPaths: String): Boolean {
+            if (!sameProvider) return false
+            val ci = destProvider.caseInsensitive
+            val srcNorm = ConflictResolver.normalizePath(sourcePath)
+            val srcCanon = canonicalOrNull(sourceProvider, sourcePath)
+            for (d in destPaths) {
+                if (isSelfOrInside(ConflictResolver.normalizePath(d), srcNorm, ci)) return true
+                val dCanon = canonicalOrNull(destProvider, d)
+                if (srcCanon != null && dCanon != null && isSelfOrInside(dCanon, srcCanon, ci)) return true
+            }
+            return false
         }
 
         /**

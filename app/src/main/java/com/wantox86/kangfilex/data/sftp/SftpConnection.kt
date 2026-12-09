@@ -39,6 +39,12 @@ interface SftpChannel : Closeable {
     /** Direktori home pengguna di server (realpath "."), atau `null` bila tidak diketahui. */
     fun home(): String?
 
+    /**
+     * Path kanonis (symlink diselesaikan di server, SSH_FXP_REALPATH) atau `null` bila server tak mendukung/gagal.
+     * Default `null` = tak diketahui.
+     */
+    fun realpath(path: String): String? = null
+
     override fun close()
 }
 

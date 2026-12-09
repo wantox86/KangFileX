@@ -9,6 +9,16 @@ import java.io.IOException
  */
 object RecursionLimits {
     const val MAX_DEPTH: Int = 64
+
+    /**
+     * Pass perencanaan TANPA menghapus apa pun: telusuri subfolder (bukan symlink) dan lempar
+     * [RecursionDepthExceededException] bila kedalaman melewati [MAX_DEPTH]. Dipanggil sebelum hapus rekursif supaya
+     * struktur terlalu dalam gagal di awal, bukan setelah sebagian isi terhapus (state parsial).
+     */
+    fun <T> verifyDepth(node: T, depth: Int = 0, subdirs: (T) -> List<T>) {
+        if (depth >= MAX_DEPTH) throw RecursionDepthExceededException()
+        for (child in subdirs(node)) verifyDepth(child, depth + 1, subdirs)
+    }
 }
 
 class RecursionDepthExceededException(

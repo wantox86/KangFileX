@@ -252,7 +252,9 @@ internal class JschSftpChannel(private val ch: ChannelSftp) : SftpChannel {
                 // `ls` memberi lstat (isLink akurat). Target di-stat HANYA untuk symlink, dengan anggaran per
                 // listing: folder berisi ribuan symlink tidak boleh jadi ribuan round-trip. Di luar anggaran,
                 // target dianggap tak diketahui (tampil sebagai file-link; tetap ber-badge, tak pernah ditelusuri).
-                // Symlink rusak/dangling/loop (`a -> a`) -> stat gagal -> target null, aman.
+                // Symlink rusak/dangling/loop (`a -> a`) -> stat gagal -> target null, aman. Target tak diketahui
+                // (di luar anggaran, atau gagal) dilaporkan size = -1 dan isDirectory = false: UI menampilkan
+                // "\u2014" (bukan "0 B"); jenis target (file/folder) memang tidak diketahui, tapi link tak pernah ditelusuri.
                 val target = if (statBudget > 0) {
                     statBudget--
                     try {
@@ -267,7 +269,7 @@ internal class JschSftpChannel(private val ch: ChannelSftp) : SftpChannel {
                     name = e.filename,
                     isDirectory = target?.isDir == true,
                     isSymlink = true,
-                    size = target?.size ?: 0L,
+                    size = target?.size ?: -1L,
                     lastModified = epochMillis((target ?: a).mTime)
                 )
             } else {
@@ -310,6 +312,16 @@ internal class JschSftpChannel(private val ch: ChannelSftp) : SftpChannel {
 
     override fun size(path: String): Long =
         stat(path)?.size ?: throw FileNotFoundException("File tidak ditemukan: $path")
+
+    // ChannelSftp.realpath (jsch 2.28.9) TIDAK meng-unquote glob (diverifikasi dari bytecode: hanya
+    // remoteAbsolutePath + SSH_FXP_REALPATH), jadi path dikirim apa adanya, JANGAN di-quote (sama seperti mkdir).
+    override fun realpath(path: String): String? = try {
+        ch.realpath(path)
+    } catch (_: SftpException) {
+        null
+    } catch (_: JSchException) {
+        null
+    }
 
     override fun home(): String? = try {
         ch.getHome()

@@ -90,5 +90,7 @@ class SftpSymlinkLoopTest {
         val r = provider(c).delete("/d", recursive = true)
         assertTrue(r.exceptionOrNull() is RecursionDepthExceededException)
         assertTrue(c.fs.nodes.containsKey("/d"))
+        // pre-check kedalaman: tidak ada rm/rmdir sama sekali (bukan state parsial)
+        assertTrue(c.fs.ops.none { it.startsWith("rm ") || it.startsWith("rmdir ") })
     }
 }
