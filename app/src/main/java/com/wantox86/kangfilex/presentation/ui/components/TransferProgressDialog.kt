@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import com.wantox86.kangfilex.data.transfer.TransferJobUi
 import com.wantox86.kangfilex.data.transfer.TransferUiState
 import com.wantox86.kangfilex.domain.transfer.ConflictDecision
+import com.wantox86.kangfilex.domain.transfer.ProgressMath
 import com.wantox86.kangfilex.domain.transfer.TransferOperation
 import com.wantox86.kangfilex.presentation.model.DisplayNames
 import com.wantox86.kangfilex.presentation.ui.theme.KangColors
@@ -78,8 +79,7 @@ fun TransferProgressDialog(
     val fraction: Float? = when {
         progress == null -> null
         progress.totalBytes > 0L -> {
-            val clamped = progress.bytesTransferred.coerceIn(0L, progress.totalBytes)
-            (clamped.toDouble() / progress.totalBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+            ProgressMath.fraction(progress.bytesTransferred, progress.totalBytes).toFloat()
         }
         progress.totalFiles > 0 -> {
             val clamped = progress.filesCompleted.coerceIn(0, progress.totalFiles)

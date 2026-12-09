@@ -27,6 +27,7 @@ import com.wantox86.kangfilex.domain.vfs.HostKeyDecision
 import com.wantox86.kangfilex.domain.vfs.ServerConnectionTester
 import com.wantox86.kangfilex.domain.vfs.ServerTestResult
 import com.wantox86.kangfilex.domain.vfs.VfsConnectionException
+import com.wantox86.kangfilex.domain.model.VfsFile
 import com.wantox86.kangfilex.domain.vfs.VfsProvider
 import com.wantox86.kangfilex.domain.vfs.VfsProviderFactory
 import com.wantox86.kangfilex.domain.vfs.VfsProviderRegistry
@@ -50,6 +51,12 @@ import com.wantox86.kangfilex.presentation.tree.TreeStateManager
 import com.wantox86.kangfilex.util.Formatters
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -1127,6 +1134,7 @@ class DualPaneViewModel(
                 tree.setChildren(nodeId, files)
                 updatePane(paneId) { it.copy(errorMessage = null) }
                 syncPane(paneId)
+                startChildCounts(paneId, nodeId, provider, files)
             },
             onFailure = { error ->
                 tree.setLoading(nodeId, false)
@@ -1142,6 +1150,51 @@ class DualPaneViewModel(
                 }
             }
         )
+    }
+
+    private val childCountJobs = HashMap<String, Job>()
+
+    /**
+     * Hitungan anak subfolder dimuat menyusul (lazy) setelah listing tampil: batch kecil, konkurensi terbatas,
+     * dibatalkan saat folder dimuat ulang/ditutup/berganti (cache anak dibuang). Provider tanpa dukungan
+     * ([VfsProvider.countChildren] == null) tak mengubah apa pun; UI menampilkan placeholder "Folder".
+     */
+    private fun startChildCounts(paneId: PaneId, nodeId: String, provider: VfsProvider, files: List<VfsFile>) {
+        val key = "$paneId|$nodeId"
+        childCountJobs.remove(key)?.cancel()
+        val targets = files
+            .filter { it.isDirectory && !it.isSymlink && it.childDirCount == null }
+            .map { it.path }
+        if (targets.isEmpty()) return
+        val tree = treeFor(paneId)
+        childCountJobs[key] = viewModelScope.launch(mainDispatcher) {
+            val gate = Semaphore(CHILD_COUNT_CONCURRENCY)
+            try {
+                for (chunk in targets.chunked(CHILD_COUNT_BATCH)) {
+                    val results = coroutineScope {
+                        chunk.map { path ->
+                            async {
+                                gate.withPermit {
+                                    val counts = try {
+                                        withContext(ioDispatcher) { provider.countChildren(path) }
+                                    } catch (ce: CancellationException) {
+                                        throw ce
+                                    } catch (_: Throwable) {
+                                        null
+                                    }
+                                    if (counts != null) path to counts else null
+                                }
+                            }
+                        }.awaitAll()
+                    }
+                    val found = results.filterNotNull().toMap()
+                    if (!tree.applyChildCounts(nodeId, found)) return@launch
+                    if (found.isNotEmpty()) syncPane(paneId)
+                }
+            } finally {
+                if (childCountJobs[key] === coroutineContext[Job]) childCountJobs.remove(key)
+            }
+        }
     }
 
     private suspend fun dropServerSession(serverId: String) {
@@ -1238,6 +1291,8 @@ class DualPaneViewModel(
 
     companion object {
         const val MAX_STORED_REPORTS = 20
+        private const val CHILD_COUNT_CONCURRENCY = 4
+        private const val CHILD_COUNT_BATCH = 32
         private const val DEFAULT_TEST_TIMEOUT_MILLIS = 25_000L
         // 90 s jendela konfirmasi TOFU + 30 s koneksi/auth + margin.
         // Harus > TofuHostKeyRepository.PROMPT_TIMEOUT_MILLIS (90 s) + connect + listing.
