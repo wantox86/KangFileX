@@ -256,7 +256,7 @@ private fun buildBaseSubtitle(node: TreeNodeUiState): String {
         }
     }
     // Symlink dengan target tak diketahui (size < 0): tampilkan "\u2014", jangan "0 B" yang menyesatkan.
-    val size = if (node.file.isSymlink && node.file.size < 0L) "\u2014" else Formatters.formatFileSize(node.file.size)
+    val size = Formatters.formatEntrySize(node.file)
     val time = Formatters.formatTimestamp(node.file.lastModified)
     return if (time.isNotEmpty()) "$size • $time" else size
 }

@@ -27,7 +27,9 @@ sealed interface FileOpDialogState {
 
     data class DeleteConfirm(
         val items: List<VfsFile>,
-        val hasDirectories: Boolean
+        val hasDirectories: Boolean,
+        /** Hapus rekursif folder di server SMB: Samba bisa menyelesaikan symlink di sisi server (peringatan ekstra). */
+        val smbRecursiveWarning: Boolean = false
     ) : FileOpDialogState
 }
 

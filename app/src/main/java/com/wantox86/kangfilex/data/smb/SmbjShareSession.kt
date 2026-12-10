@@ -375,7 +375,8 @@ class SmbjShareSession(
                 isDirectory = isDir,
                 size = if (isDir) 0L else info.endOfFile,
                 lastModified = lastModified,
-                isSymlink = isLink
+                isSymlink = isLink,
+                fileId = info.fileId
             )
         }
     }
@@ -467,6 +468,22 @@ class SmbjShareSession(
                 share.fileExists(smbPath) -> share.rm(smbPath)
                 else -> throw FileNotFoundException("File atau folder tidak ditemukan: /$path")
             }
+        } catch (e: SMBApiException) {
+            throw mapSmbFileException(e, path)
+        }
+    }
+
+    override fun deleteFile(path: String) {
+        try {
+            share.rm(toSmbPath(path))
+        } catch (e: SMBApiException) {
+            throw mapSmbFileException(e, path)
+        }
+    }
+
+    override fun deleteDir(path: String) {
+        try {
+            share.rmdir(toSmbPath(path), false)
         } catch (e: SMBApiException) {
             throw mapSmbFileException(e, path)
         }

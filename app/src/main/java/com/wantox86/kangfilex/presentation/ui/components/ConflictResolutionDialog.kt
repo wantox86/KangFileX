@@ -297,7 +297,7 @@ private fun FileComparisonCard(
     val sizeText = when {
         file == null -> "tidak diketahui"
         file.isDirectory -> "Folder"
-        else -> Formatters.formatFileSize(file.size)
+        else -> Formatters.formatEntrySize(file)
     }
     val modifiedText = when {
         file == null -> "tidak diketahui"

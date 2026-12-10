@@ -11,7 +11,9 @@ data class SmbEntry(
     val size: Long,
     val lastModified: Long,
     /** Reparse point bertag SYMLINK/MOUNT_POINT (junction). Default `false`. */
-    val isSymlink: Boolean = false
+    val isSymlink: Boolean = false,
+    /** FileId server (0 = tidak diketahui); dipakai mendeteksi folder yang sama muncul dua kali dalam satu pohon. */
+    val fileId: Long = 0L
 )
 
 /**
@@ -31,6 +33,12 @@ interface SmbShareSession : Closeable {
      * [SmbDeletePlanner] (dipanggil oleh `SmbVfsProvider.delete`) yang memeriksa entri root dan menolak junction.
      */
     fun delete(path: String, recursive: Boolean)
+
+    /** Hapus FILE biasa (jenis entri sudah diketahui dari listing, jadi cukup 1 round-trip). Default: [delete]. */
+    fun deleteFile(path: String) = delete(path, recursive = false)
+
+    /** Hapus folder KOSONG (jenis sudah diketahui dari listing). Default: [delete]. */
+    fun deleteDir(path: String) = delete(path, recursive = false)
 
     /** Hapus link bertipe FILE itu sendiri (tanpa mengikuti target). Default: tidak didukung. */
     fun deleteLink(path: String) {

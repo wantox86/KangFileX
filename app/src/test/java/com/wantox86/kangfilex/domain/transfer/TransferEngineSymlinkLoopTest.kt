@@ -40,7 +40,7 @@ class TransferEngineSymlinkLoopTest {
     }
 
     private suspend fun vfs(p: LocalVfsProvider, f: File): VfsFile =
-        p.listFiles(f.parentFile.absolutePath).getOrThrow().first { it.name == f.name }
+        p.listFiles(f.parentFile!!.absolutePath).getOrThrow().first { it.name == f.name }
 
     /** src/tree berisi: real.txt, sub/inner.txt, up -> .., self -> ., dangling -> /nonexistent, f -> ../secret.txt, d -> ../outside */
     private fun buildLoopyTree(): Triple<File, File, File> {

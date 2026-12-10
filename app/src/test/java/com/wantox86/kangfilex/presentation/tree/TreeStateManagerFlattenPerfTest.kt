@@ -80,7 +80,16 @@ class TreeStateManagerFlattenPerfTest {
     fun flattenAllocationPerNodeIsBoundedAndServerMatchesLocal() {
         val server = allocatedBytesPerFlatten(managerWith(5_000, server = true), reps = 20)
         val local = allocatedBytesPerFlatten(managerWith(5_000, server = false), reps = 20)
-        assumeTrue("ThreadMXBean alokasi tak didukung JVM ini", server != null && local != null)
+        if (server == null || local == null) {
+            // Jangan dilewati diam-diam: JVM tanpa com.sun.management.ThreadMXBean (mis. bukan HotSpot/OpenJDK)
+            // atau isThreadAllocatedMemorySupported=false -> pengaman alokasi ini TIDAK berjalan di lingkungan ini.
+            System.err.println("[SKIP] flattenAllocation: ThreadMXBean.getThreadAllocatedBytes tidak didukung JVM ini; pengaman alokasi tidak diuji")
+        }
+        assumeTrue(
+            "SKIP: ThreadMXBean.getThreadAllocatedBytes tak didukung JVM ini (java.vm.name=${System.getProperty("java.vm.name")}); " +
+                "pengaman alokasi tidak diuji di lingkungan ini",
+            server != null && local != null
+        )
         println("ALLOC flatten(5000): server=${server!! / 5_000} B/node local=${local!! / 5_000} B/node")
         // Regresi yang dulu dilindungi: Regex+trim dibuat per node di tiap flatten() (jalur server) -> alokasi
         // berkali lipat jalur lokal. Setelah jalur cepat keduanya sebanding; batas longgar tapi deterministik.

@@ -201,7 +201,7 @@ class DualPaneViewModel(
                 tree.setFocusedTarget(parent, node.file.providerId)
                 syncPane(paneId)
             }
-            val sizeText = if (node.file.isSymlink && node.file.size < 0L) "\u2014" else Formatters.formatFileSize(node.file.size)
+            val sizeText = Formatters.formatEntrySize(node.file)
             _events.tryEmit(UiEvent.ShowSnackbar("${node.file.name} ($sizeText)"))
             return
         }
@@ -503,7 +503,11 @@ class DualPaneViewModel(
             it.copy(
                 fileOpDialog = FileOpDialogState.DeleteConfirm(
                     items = selectedFiles,
-                    hasDirectories = selectedFiles.any { file -> file.isDirectory }
+                    hasDirectories = selectedFiles.any { file -> file.isDirectory },
+                    smbRecursiveWarning = selectedFiles.any { file ->
+                        file.isDirectory &&
+                            providerRegistry?.findProvider(file.providerId) is com.wantox86.kangfilex.data.smb.SmbVfsProvider
+                    }
                 )
             )
         }

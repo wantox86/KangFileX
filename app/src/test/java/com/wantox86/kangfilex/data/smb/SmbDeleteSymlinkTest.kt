@@ -26,15 +26,18 @@ class SmbDeleteSymlinkTest {
 
     /** Filesystem in-memory: path -> node. Link menyimpan target; operasi primitif `delete` MENGIKUTI link. */
     private class FakeFs : SmbShareSession {
-        class Node(val dir: Boolean, val target: String? = null, var data: Int = 0)
+        class Node(val dir: Boolean, val target: String? = null, var data: Int = 0, val silent: Boolean = false)
 
         val nodes = linkedMapOf<String, Node>("" to Node(true))
         val log = mutableListOf<String>()
+        val ids = HashMap<String, Long>()
         override val isConnected = true
 
         fun dir(p: String) { nodes[p] = Node(true) }
         fun file(p: String) { nodes[p] = Node(false, data = 1) }
         fun linkDir(p: String, target: String) { nodes[p] = Node(true, target) }
+        /** Meniru Samba: alias folder yang listing-nya TIDAK menandai symlink (stat mengikuti link). */
+        fun silentAlias(p: String, target: String) { nodes[p] = Node(true, target, silent = true) }
         fun linkFile(p: String, target: String) { nodes[p] = Node(false, target) }
 
         override fun list(path: String): List<SmbEntry> {
@@ -44,7 +47,7 @@ class SmbDeleteSymlinkTest {
             if (nodes[real]?.dir != true) throw FileNotFoundException(path)
             val prefix = if (real.isEmpty()) "" else "$real/"
             return nodes.entries.filter { it.key.isNotEmpty() && it.key.startsWith(prefix) && !it.key.removePrefix(prefix).contains('/') }
-                .map { (k, n) -> SmbEntry(k.removePrefix(prefix), n.dir, 0L, 0L, isSymlink = n.target != null) }
+                .map { (k, n) -> SmbEntry(k.removePrefix(prefix), n.dir, 0L, 0L, isSymlink = n.target != null && !n.silent, fileId = ids[k] ?: 0L) }
         }
 
         override fun delete(path: String, recursive: Boolean) {
@@ -57,6 +60,9 @@ class SmbDeleteSymlinkTest {
             nodes.remove(victim)
             nodes.remove(path)
         }
+
+        override fun deleteFile(path: String) { log += "deleteFile $path"; delete(path, recursive = false) }
+        override fun deleteDir(path: String) { log += "deleteDir $path"; delete(path, recursive = false) }
 
         override fun deleteLink(path: String) {
             log += "deleteLink $path"
@@ -149,5 +155,51 @@ class SmbDeleteSymlinkTest {
     @Test
     fun linkReparseTagsIncludeWslSymlink() {
         assertTrue(isLinkReparseTag(0xA000001DL))
+    }
+
+    @Test
+    fun recursiveDeleteUsesDirectPrimitivesWithoutExistenceProbing() = runTest {
+        val fs = FakeFs().apply { dir("d"); file("d/a"); dir("d/s"); file("d/s/b") }
+        assertTrue(provider(fs).delete("/d", recursive = true).isSuccess)
+        assertEquals(setOf(""), fs.nodes.keys)
+        assertEquals(listOf("deleteFile d/a", "deleteFile d/s/b", "deleteDir d/s", "deleteDir d").sorted(),
+            fs.log.filter { it.startsWith("deleteFile") || it.startsWith("deleteDir") }.sorted())
+    }
+
+    @Test
+    fun sameFolderIdAppearingTwiceInTreeIsRefusedBeforeDeletingAnything() = runTest {
+        // Samba-like: d/y adalah symlink ke d/x yang tampil sebagai folder biasa; FileId sama -> fail-safe
+        val fs = FakeFs().apply {
+            dir("d"); dir("d/x"); file("d/x/keep"); silentAlias("d/y", "d/x")
+            ids["d"] = 1; ids["d/x"] = 5; ids["d/y"] = 5
+        }
+        val r = provider(fs).delete("/d", recursive = true)
+        assertTrue(r.exceptionOrNull()!!.message!!.contains("tampak sama"))
+        assertTrue(fs.nodes.containsKey("d/x/keep"))
+        assertTrue(fs.log.none { it.startsWith("delete") })
+    }
+
+    @Test
+    fun distinctFolderIdsOrUnknownIdsDoNotBlockDelete() = runTest {
+        val fs = FakeFs().apply {
+            dir("d"); dir("d/x"); dir("d/y"); file("d/y/f")
+            ids["d/x"] = 5; ids["d/y"] = 6
+        }
+        assertTrue(provider(fs).delete("/d", recursive = true).isSuccess)
+        val fs0 = FakeFs().apply { dir("d"); dir("d/x"); dir("d/y") } // fileId 0 = tak diketahui
+        assertTrue(provider(fs0).delete("/d", recursive = true).isSuccess)
+    }
+
+    @Test
+    fun symlinkToSiblingFolderOutsideTreeIsDetectedViaParentListingFileIds() = runTest {
+        // Samba-like: d/lnk -> ../outside tampil sebagai folder biasa dengan FileId target (folder saudara d)
+        val fs = FakeFs().apply {
+            dir("d"); file("d/a"); dir("outside"); file("outside/precious"); silentAlias("d/lnk", "outside")
+            ids["d"] = 1; ids["outside"] = 7; ids["d/lnk"] = 7
+        }
+        val r = provider(fs).delete("/d", recursive = true)
+        assertTrue(r.exceptionOrNull()!!.message!!.contains("tampak sama"))
+        assertTrue(fs.nodes.containsKey("outside/precious"))
+        assertTrue(fs.log.none { it.startsWith("delete") })
     }
 }

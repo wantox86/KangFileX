@@ -25,8 +25,10 @@ import kotlin.coroutines.coroutineContext
  *   (FTP/SMB/SFTP tanpa realpath) sementara jalur tujuan melewati symlink.
  * - Keterbatasan TOCTOU (m7): pemeriksaan (listing/kanonis) dan operasi tidak atomik. Dengan `java.io`/SFTP/FTP/SMB
  *   tak ada pembukaan `O_NOFOLLOW` per komponen; symlink yang dibuat pihak lain SELAMA transfer bisa lolos
- *   pemeriksaan awal. Invarian terakhir sebelum menghapus folder sumber (tujuan di dalam subtree sumber -> sumber
- *   dipertahankan) menahan kasus terburuk (kehilangan data), tetapi bukan jaminan penuh.
+ *   pemeriksaan awal. Sebelum menghapus SETIAP folder sumber pada MOVE ada dua penjaga (tujuan di dalam subtree
+ *   sumber, dan verifikasi ulang listing: entri di luar rencana -> sumber dipertahankan, hasil parsial). Ini menahan
+ *   kasus terburuk (kehilangan data), termasuk server yang menyelesaikan symlink di sisi server tanpa memberi tahu
+ *   klien (Samba/SMB, FTP), tetapi bukan jaminan penuh (jendela waktu antara verifikasi dan hapus tetap ada).
  * - Deteksi reparse SMB hanya pada server Windows (lihat `SmbDeletePlanner`).
  */
 class TransferEngine(
@@ -185,7 +187,23 @@ class TransferEngine(
                 null
             } ?: return "Jalur tujuan tidak bisa diverifikasi (bukan symlink ke folder sumber?); " +
                 "memindahkan folder dihentikan demi keamanan, coba Salin atau pilih tujuan lain"
-            val entry = listing.firstOrNull { it.name.equals(segment, ignoreCase = ci) } ?: return null
+            val entry = listing.firstOrNull { it.name.equals(segment, ignoreCase = ci) }
+            if (entry == null) {
+                // Tak muncul di listing: bisa memang belum ada (aman), atau symlink yang disembunyikan parser
+                // (mis. MLSD `OS.unix=slink`). Bila ternyata ada -> tak terverifikasi, bukan aman.
+                val probe = ConflictResolver.joinPath(current, segment)
+                val present = try {
+                    provider.exists(probe)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    true
+                }
+                if (!present) return null
+                return "Jalur tujuan '${safeDisplayName(segment)}' ada di server tetapi tidak tampil di listing " +
+                    "(kemungkinan symlink tersembunyi); memindahkan folder dihentikan demi keamanan, " +
+                    "coba Salin atau pilih tujuan lain"
+            }
             if (entry.isSymlink) {
                 return "Tujuan dicapai lewat symlink '${safeDisplayName(entry.name)}'; memindahkan folder ke sini " +
                     "ditolak karena server ini tak bisa memastikan tujuannya di luar folder yang dipindah " +
@@ -502,6 +520,22 @@ class TransferEngine(
                     errors.add("Gagal membuat folder '${safeDisplayName(source.name)}': $reason")
                     return false
                 }
+                // Deteksi dini (provider-agnostik) untuk MOVE di provider yang sama: bila membuat folder tujuan ternyata
+                // memunculkan entri baru DI DALAM folder sumber, tujuan berada di dalam sumber lewat symlink yang
+                // diselesaikan server (Samba/FTP). Hentikan SEBELUM ada file yang disalin/dihapus; folder kosong
+                // yang baru dibuat tadi dibuang lagi.
+                if (request.operation == TransferOperation.MOVE && sameProvider) {
+                    val extra = newEntriesInSource(entry)
+                    if (extra == null || extra.isNotEmpty()) {
+                        runCatching { destProvider.delete(destDirPath, recursive = false) }
+                        errors.add(
+                            "Folder '${safeDisplayName(source.name)}' tidak dipindah: tujuan ternyata berada di dalam " +
+                                "folder sumber (symlink yang diselesaikan server) atau sumber tak bisa diverifikasi. " +
+                                "Tidak ada data yang diubah; pilih tujuan lain atau pakai Salin"
+                        )
+                        return false
+                    }
+                }
             }
 
             var allChildrenSucceeded = true
@@ -518,14 +552,13 @@ class TransferEngine(
             }
 
             if (request.operation == TransferOperation.MOVE && allChildrenSucceeded) {
-                // Invarian terakhir sebelum menghapus folder sumber: tujuan TIDAK boleh berada di dalam subtree
-                // sumber (mis. lolos guard awal lewat symlink), karena hapus rekursif ikut membuang salinannya.
-                // Cukup dicek pada entri tingkat atas: subfolder selalu berada di dalam subtree induknya.
-                if (topLevel && destinationInsideSource(source.path, destDirPath, rootDestDir)) {
-                    errors.add(
-                        "Folder sumber '${safeDisplayName(source.name)}' sengaja dipertahankan: tujuan berada " +
-                            "di dalam folder sumber, menghapusnya akan ikut membuang salinannya"
-                    )
+                // Penjaga sebelum menghapus SETIAP folder sumber (bukan hanya tingkat atas): tujuan tak boleh di dalam
+                // subtree folder ini, dan isi folder saat ini tak boleh memuat entri yang tidak ada di rencana
+                // (mis. salinan tujuan muncul di dalam sumber lewat symlink yang disembunyikan server, atau file
+                // baru dari pihak lain). Bila curiga: folder dipertahankan, hasil dihitung parsial.
+                val keepReason = sourceKeepReason(entry, destDirPath, rootDestDir, topLevel)
+                if (keepReason != null) {
+                    errors.add(keepReason)
                     return false
                 }
                 val deleteResult = sourceProvider.delete(source.path, recursive = true)
@@ -538,13 +571,65 @@ class TransferEngine(
             return allChildrenSucceeded
         }
 
-        private suspend fun destinationInsideSource(sourcePath: String, vararg destPaths: String): Boolean {
+        /** Entri di listing sumber SEKARANG yang tidak ada di rencana; `null` bila listing gagal (tak terverifikasi). */
+        private suspend fun newEntriesInSource(entry: PlannedEntry): List<VfsFile>? {
+            val ci = sourceProvider.caseInsensitive
+            val planned = entry.children.mapTo(HashSet()) { if (ci) it.file.name.lowercase() else it.file.name }
+            val now = try {
+                sourceProvider.listFiles(entry.file.path).getOrNull()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            } ?: return null
+            return now.filter { (if (ci) it.name.lowercase() else it.name) !in planned }
+        }
+
+        /**
+         * Alasan folder sumber HARUS dipertahankan (pesan galat) atau `null` bila aman dihapus.
+         * 1) invarian jalur: tujuan di dalam subtree sumber (versi kanonis hanya untuk tingkat atas; string untuk
+         *    semua tingkat); 2) verifikasi ulang: listing sumber SEKARANG tak boleh punya entri di luar rencana.
+         *    Ini provider-agnostik dan menutup kasus server yang menyelesaikan symlink di sisi server tanpa
+         *    memberi tahu klien (Samba lewat SMB, symlink yang dibuang parser MLSD FTP): salinan `S/S` akan muncul
+         *    sebagai entri baru di `S`.
+         */
+        private suspend fun sourceKeepReason(
+            entry: PlannedEntry,
+            destDirPath: String,
+            rootDestDir: String,
+            topLevel: Boolean
+        ): String? {
+            val source = entry.file
+            val shown = safeDisplayName(source.name)
+            if (destinationInsideSource(source.path, destDirPath, rootDestDir, canonical = topLevel)) {
+                return "Folder sumber '$shown' sengaja dipertahankan: tujuan berada " +
+                    "di dalam folder sumber, menghapusnya akan ikut membuang salinannya"
+            }
+            val extra = newEntriesInSource(entry)
+                ?: return "Folder sumber '$shown' dipertahankan: isinya tidak bisa diverifikasi ulang sebelum " +
+                    "dihapus. Salinan sudah ada di tujuan, periksa manual lalu hapus sumbernya sendiri bila perlu"
+            if (extra.isNotEmpty()) {
+                val names = extra.take(3).joinToString(", ") { "'${safeDisplayName(it.name)}'" }
+                return "Folder sumber '$shown' dipertahankan: ada entri baru di dalamnya ($names" +
+                    "${if (extra.size > 3) ", ..." else ""}) yang tidak ada saat transfer direncanakan " +
+                    "(bisa salinan tujuan lewat symlink di server, atau file baru dari pihak lain). " +
+                    "Salinan sudah di tujuan, periksa manual"
+            }
+            return null
+        }
+
+        private suspend fun destinationInsideSource(
+            sourcePath: String,
+            vararg destPaths: String,
+            canonical: Boolean = true
+        ): Boolean {
             if (!sameProvider) return false
             val ci = destProvider.caseInsensitive
             val srcNorm = ConflictResolver.normalizePath(sourcePath)
-            val srcCanon = canonicalOrNull(sourceProvider, sourcePath)
+            val srcCanon = if (canonical) canonicalOrNull(sourceProvider, sourcePath) else null
             for (d in destPaths) {
                 if (isSelfOrInside(ConflictResolver.normalizePath(d), srcNorm, ci)) return true
+                if (!canonical) continue
                 val dCanon = canonicalOrNull(destProvider, d)
                 if (srcCanon != null && dCanon != null && isSelfOrInside(dCanon, srcCanon, ci)) return true
             }

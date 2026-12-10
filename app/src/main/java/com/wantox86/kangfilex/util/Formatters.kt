@@ -10,6 +10,10 @@ object Formatters {
         SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault())
     }
 
+    /** Ukuran tampilan entri: symlink dengan target tak diketahui (size < 0) tampil "\u2014", bukan "0 B". */
+    fun formatEntrySize(file: com.wantox86.kangfilex.domain.model.VfsFile): String =
+        if (file.isSymlink && file.size < 0L) "\u2014" else formatFileSize(file.size)
+
     private val SIZE_UNITS = arrayOf("KB", "MB", "GB", "TB", "PB", "EB")
 
     /**

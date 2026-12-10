@@ -282,6 +282,15 @@ fun DeleteConfirmDialog(
                             color = KangColors.ErrorRed
                         )
                     }
+                    if (state.smbRecursiveWarning) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "Server SMB/Samba dapat menyelesaikan symlink di sisi server; hapus folder berisi " +
+                                "symlink dapat menghapus isi target. Pastikan tidak ada symlink di dalam folder ini.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = KangColors.ErrorRed
+                        )
+                    }
                 } else {
                     Text(
                         text = "Tindakan ini tidak dapat dibatalkan.",
