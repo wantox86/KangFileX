@@ -206,6 +206,13 @@ class FtpVfsProvider(
         }
     }
 
+    override suspend fun existsStrict(path: String): Boolean {
+        if (closed.get()) throw java.io.IOException("Koneksi FTP sudah ditutup")
+        val normalized = normalizePath(path)
+        if (normalized == "/") return true
+        return withControl { conn -> conn.exists(normalized) }
+    }
+
     override fun toString(): String =
         "FtpVfsProvider(providerId=$providerId, uri=${config.displayUri()})"
 

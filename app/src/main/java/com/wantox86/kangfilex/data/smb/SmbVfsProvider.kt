@@ -84,7 +84,8 @@ class SmbVfsProvider(
                     providerId = providerId,
                     isSymlink = entry.isSymlink,
                     childDirCount = null,
-                    childFileCount = null
+                    childFileCount = null,
+                    fileId = entry.fileId
                 )
             }
         }
@@ -162,6 +163,13 @@ class SmbVfsProvider(
         } catch (_: Throwable) {
             false
         }
+    }
+
+    override suspend fun existsStrict(path: String): Boolean {
+        if (closed.get()) throw java.io.IOException("Koneksi SMB sudah ditutup")
+        val relPath = toRelativePath(path)
+        if (relPath.isEmpty()) return true
+        return withSession { session -> session.exists(relPath) }
     }
 
     override fun toString(): String =

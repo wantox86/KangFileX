@@ -24,7 +24,9 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import com.wantox86.kangfilex.R
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.res.stringResource
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -285,8 +287,7 @@ fun DeleteConfirmDialog(
                     if (state.smbRecursiveWarning) {
                         Spacer(modifier = Modifier.height(8.dp))
                         Text(
-                            text = "Server SMB/Samba dapat menyelesaikan symlink di sisi server; hapus folder berisi " +
-                                "symlink dapat menghapus isi target. Pastikan tidak ada symlink di dalam folder ini.",
+                            text = stringResource(R.string.smb_delete_recursive_warning),
                             style = MaterialTheme.typography.bodySmall,
                             color = KangColors.ErrorRed
                         )

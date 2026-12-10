@@ -10,5 +10,13 @@ data class VfsFile(
     val providerId: String,
     val isSymlink: Boolean = false,
     val childDirCount: Int? = null,
-    val childFileCount: Int? = null
-)
+    val childFileCount: Int? = null,
+    /**
+     * Identitas folder/file dari server bila tersedia (SMB FileId); `0` = tidak diketahui. `-1` (0xFFFF...) juga
+     * dianggap "tidak diketahui" oleh [hasKnownFileId]. Catatan: server dengan inode tak unik antar-volume bisa
+     * memberi ID sama untuk entri berbeda; dipakai hanya sebagai penjaga fail-safe (false positive = menolak).
+     */
+    val fileId: Long = 0L
+) {
+    val hasKnownFileId: Boolean get() = fileId != 0L && fileId != -1L
+}

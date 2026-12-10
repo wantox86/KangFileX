@@ -520,6 +520,7 @@ class DualPaneViewModel(
         viewModelScope.launch(mainDispatcher) {
             var deletedCount = 0
             var failedCount = 0
+            var firstFailureReason: String? = null
             for (item in dialog.items) {
                 val provider = providerFor(item.providerId)
                 if (provider == null) {
@@ -533,6 +534,13 @@ class DualPaneViewModel(
                     deletedCount++
                 } else {
                     failedCount++
+                    if (firstFailureReason == null) {
+                        // Alasan singkat dari galat provider/planner (mis. alias folder SMB ditolak), tersanitasi.
+                        firstFailureReason = result.exceptionOrNull()?.message
+                            ?.let { com.wantox86.kangfilex.domain.transfer.TransferFailureMessages.sanitize(it) }
+                            ?.let { com.wantox86.kangfilex.domain.transfer.TransferFailureMessages.truncate(it, 220) }
+                            ?.takeIf { it.isNotBlank() }
+                    }
                 }
             }
             _uiState.update { it.copy(fileOpDialog = null) }
@@ -541,7 +549,7 @@ class DualPaneViewModel(
             val message = if (failedCount == 0) {
                 "$deletedCount item dihapus"
             } else {
-                "$deletedCount dihapus, $failedCount gagal"
+                "$deletedCount dihapus, $failedCount gagal" + (firstFailureReason?.let { ": $it" } ?: "")
             }
             _events.tryEmit(UiEvent.ShowSnackbar(message))
         }

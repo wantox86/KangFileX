@@ -18,7 +18,10 @@ import java.io.IOException
  * Keterbatasan (SMB/Samba symlink): deteksi reparse hanya efektif pada server Windows. Samba/Linux menyelesaikan
  * symlink di sisi server (listing melaporkan target, bukan link), jadi symlink-ke-folder tampil sebagai folder
  * biasa dan penelusuran menghapus isi TARGET. Mitigasi yang murah: [scan] menolak bila satu folder (FileId sama)
- * muncul dua kali dalam pohon (symlink ke folder di dalam pohon yang sama / loop). FileId folder saudara (induk yang sama) ikut dibandingkan, jadi `tree/lnk -> ../saudara` terdeteksi. Symlink ke
+ * muncul dua kali dalam pohon (symlink ke folder di dalam pohon yang sama / loop). FileId folder saudara (induk yang sama) ikut dibandingkan, jadi `tree/lnk -> ../saudara` terdeteksi,
+ * begitu juga root yang dipilih yang ITU SENDIRI alias saudara (`L -> S`, hapus `L`: ditolak). Konsekuensi: menghapus
+ * folder asli `S` ketika ada link saudara `L -> S` juga ditolak (tak bisa dibedakan dari klien). FileId tak unik pada
+ * server tertentu (inode antar-volume) bisa memicu penolakan palsu (fail-safe). Symlink ke
  * folder di tempat LAIN (bukan saudara) tidak bisa dideteksi andal dari klien (identitas target tak terlihat); UI memberi peringatan
  * eksplisit untuk hapus folder di server SMB.
  */
@@ -43,8 +46,19 @@ internal object SmbDeletePlanner {
                 // folder saudara (kasus umum `tree/lnk -> ../outside`) tampil di Samba sebagai folder biasa dengan
                 // FileId target, jadi terdeteksi sebagai duplikat tanpa biaya listing tambahan.
                 val ids = HashMap<Long, String>()
-                for (sib in siblings) if (sib.isDirectory && sib.fileId != 0L && sib !== entry) ids[sib.fileId] = childPathOf(path, sib.name)
-                if (entry.fileId != 0L) ids[entry.fileId] = path
+                for (sib in siblings) {
+                    if (!sib.isDirectory || !knownId(sib.fileId) || sib === entry) continue
+                    // Root yang dipilih ITU SENDIRI bisa alias folder saudara (Samba `L -> S`: L tampil sebagai folder
+                    // biasa ber-FileId S). Tanpa pemeriksaan ini, scan(L) lolos dan deleteTree(L) menghapus isi S.
+                    if (knownId(entry.fileId) && sib.fileId == entry.fileId) throw IOException(
+                        "Folder '${shown(entry.name)}' tampak sama dengan folder saudara '${shown(sib.name)}' " +
+                            "(kemungkinan salah satunya symlink yang diselesaikan server, atau server memberi ID tak unik); " +
+                            "tidak ada yang dihapus demi keamanan. Hapus link-nya langsung di server, atau hapus isi folder " +
+                            "per subfolder"
+                    )
+                    ids[sib.fileId] = childPathOf(path, sib.name)
+                }
+                if (knownId(entry.fileId)) ids[entry.fileId] = path
                 scan(session, path, depth = 0, seenIds = ids)
                 deleteTree(session, path)
             }
@@ -69,6 +83,9 @@ internal object SmbDeletePlanner {
         return if (idx < 0) siblingName else path.substring(0, idx + 1) + siblingName
     }
 
+    /** FileId `0` dan `-1` (0xFFFF...) = "tak diketahui" (bukan identitas): jangan dipakai membandingkan. */
+    private fun knownId(id: Long): Boolean = id != 0L && id != -1L
+
     private fun childPath(path: String, name: String) = if (path.isEmpty()) name else "$path/$name"
 
     private fun shown(name: String): String =
@@ -85,12 +102,13 @@ internal object SmbDeletePlanner {
                 child.isDirectory -> {
                     // Dua path dengan FileId folder yang sama = symlink/hardlink-dir yang diselesaikan server
                     // (Samba): fail-safe, jangan telusuri (bisa menghapus isi target dua kali / di luar maksud).
-                    if (child.fileId != 0L) {
+                    if (knownId(child.fileId)) {
                         val earlier = seenIds.put(child.fileId, childPath(path, child.name))
                         if (earlier != null) throw IOException(
                             "Folder '${shown(child.name)}' tampak sama dengan folder lain di dalam pohon ini " +
                                 "(kemungkinan symlink yang diselesaikan server; bisa juga menunjuk ke folder saudara di luar pohon); " +
-                                "tidak ada yang dihapus demi keamanan"
+                                "tidak ada yang dihapus demi keamanan. Bila server ini memberi ID tak unik (bukan symlink), " +
+                                "hapus per subfolder atau lewat server"
                         )
                     }
                     scan(session, childPath(path, child.name), depth + 1, seenIds)

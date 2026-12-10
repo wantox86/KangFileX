@@ -2,4 +2,6 @@
     <string name="app_name">KangFileX</string>
     <!-- Label subtitle untuk entri symlink/junction (satu-satunya sumber bacaan TalkBack; ikon badge tanpa deskripsi). -->
     <string name="symlink_label">Tautan simbolis</string>
+    <!-- Peringatan dialog hapus folder rekursif di server SMB/Samba (symlink diselesaikan di sisi server). -->
+    <string name="smb_delete_recursive_warning">Server SMB/Samba dapat menyelesaikan symlink di sisi server; hapus folder berisi symlink dapat menghapus isi target. Pastikan tidak ada symlink di dalam folder ini. Folder yang tampak sama dengan folder lain akan ditolak demi keamanan.</string>
 </resources>

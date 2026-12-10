@@ -202,4 +202,72 @@ class SmbDeleteSymlinkTest {
         assertTrue(fs.nodes.containsKey("outside/precious"))
         assertTrue(fs.log.none { it.startsWith("delete") })
     }
+
+    // ---- Ronde 4 (MAJOR-1): root yang dipilih ITU SENDIRI alias folder saudara (Samba `L -> S`) ----
+
+    @Test
+    fun selectedRootThatIsSilentAliasOfSiblingFolderIsRefusedAndTargetUntouched() = runTest {
+        val fs = FakeFs().apply {
+            dir("p"); dir("p/S"); file("p/S/precious"); dir("p/S/sub"); file("p/S/sub/x"); silentAlias("p/L", "p/S")
+            ids["p"] = 1; ids["p/S"] = 9; ids["p/L"] = 9
+        }
+        val r = provider(fs).delete("/p/L", recursive = true)
+        val msg = r.exceptionOrNull()!!.message!!
+        assertTrue(msg, msg.contains("saudara") && msg.contains("tidak ada yang dihapus"))
+        assertTrue(fs.nodes.keys.containsAll(listOf("p/S/precious", "p/S/sub/x", "p/L")))
+        assertTrue("tak ada hapus sama sekali: ${fs.log}", fs.log.none { it.startsWith("delete") })
+    }
+
+    @Test
+    fun rootWithUniqueFileIdAmongSiblingsStillDeletes() = runTest {
+        val fs = FakeFs().apply {
+            dir("p"); dir("p/S"); file("p/S/keep"); dir("p/T"); file("p/T/f")
+            ids["p"] = 1; ids["p/S"] = 9; ids["p/T"] = 10
+        }
+        assertTrue(provider(fs).delete("/p/T", recursive = true).isSuccess)
+        assertFalse(fs.nodes.keys.any { it.startsWith("p/T") })
+        assertTrue(fs.nodes.containsKey("p/S/keep"))
+    }
+
+    @Test
+    fun fileIdZeroAndMinusOneAreTreatedAsUnknownNotAsIdentity() = runTest {
+        // server tanpa inode unik: semua saudara ber-FileId -1 atau 0 -> bukan bukti alias, hapus tetap jalan
+        for (unknown in listOf(0L, -1L)) {
+            val fs = FakeFs().apply {
+                dir("p"); dir("p/A"); file("p/A/f"); dir("p/B"); file("p/B/g"); dir("p/A/s1"); dir("p/A/s2")
+                ids["p/A"] = unknown; ids["p/B"] = unknown; ids["p/A/s1"] = unknown; ids["p/A/s2"] = unknown
+            }
+            assertTrue("id=$unknown", provider(fs).delete("/p/A", recursive = true).isSuccess)
+            assertTrue(fs.nodes.containsKey("p/B/g"))
+        }
+    }
+
+    @Test
+    fun aliasInsideTreeWithFileIdMinusOneIsNotFalselyFlagged() = runTest {
+        val fs = FakeFs().apply {
+            dir("d"); dir("d/x"); dir("d/y"); ids["d/x"] = -1L; ids["d/y"] = -1L
+        }
+        assertTrue(provider(fs).delete("/d", recursive = true).isSuccess)
+    }
+
+    @Test
+    fun existsStrictThrowsOnNetworkErrorWhileExistsStaysFalse() = runTest {
+        val fs = FakeFs().apply { dir("d") }
+        val broken = object : SmbShareSession by fs {
+            override fun exists(path: String): Boolean = throw IOException("jaringan putus")
+        }
+        val p = provider(fs).let {
+            SmbVfsProvider(
+                ServerConfig(
+                    id = "smb2", label = "NAS", protocol = ProtocolType.SMB, host = "10.0.0.1", port = 445,
+                    rootPath = "/", username = "u", authType = AuthType.PASSWORD, shareName = "S"
+                ),
+                "pw", { _, _ -> broken }, StandardTestDispatcher(testScheduler)
+            )
+        }
+        assertFalse("exists lama: fail-open", p.exists("/d"))
+        var thrown: Throwable? = null
+        try { p.existsStrict("/d") } catch (e: IOException) { thrown = e }
+        assertTrue("existsStrict harus melempar", thrown != null)
+    }
 }

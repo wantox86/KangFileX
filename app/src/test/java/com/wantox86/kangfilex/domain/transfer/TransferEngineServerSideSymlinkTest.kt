@@ -191,6 +191,7 @@ class TransferEngineServerSideSymlinkTest {
             override suspend fun listFiles(path: String): Result<List<VfsFile>> =
                 p.listFiles(path).map { l -> l.filter { it.name != "hidden" } }
             override suspend fun exists(path: String) = path == "/hidden" || p.exists(path)
+            override suspend fun existsStrict(path: String) = path == "/hidden" || p.exists(path)
             override suspend fun canonicalPathOrNull(path: String): String? = null
         }
         try {

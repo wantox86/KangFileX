@@ -18,6 +18,12 @@ interface VfsProvider {
     suspend fun exists(path: String): Boolean
 
     /**
+     * Seperti [exists] tetapi galat jaringan/IO DILEMPAR (bukan diam-diam `false`). Dipakai penjaga keamanan agar
+     * galat jaringan terbaca "tak terverifikasi" (fail-closed), bukan "tidak ada". Default: [exists].
+     */
+    suspend fun existsStrict(path: String): Boolean = exists(path)
+
+    /**
      * Bentuk kanonis [path] (symlink diselesaikan) untuk deteksi loop/self-copy, atau `null` bila provider TIDAK
      * bisa memastikannya (default; mis. FTP/SMB, atau `realpath` SFTP gagal). `null` BUKAN berarti "path sudah
      * kanonis": pemanggil yang membutuhkan kepastian harus memakai pengaman lain (lihat TransferEngine: tolak MOVE

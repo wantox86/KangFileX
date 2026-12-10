@@ -14,6 +14,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import java.io.FileNotFoundException
 import java.nio.file.NoSuchFileException
+import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.coroutines.coroutineContext
 
@@ -30,6 +31,18 @@ import kotlin.coroutines.coroutineContext
  *   kasus terburuk (kehilangan data), termasuk server yang menyelesaikan symlink di sisi server tanpa memberi tahu
  *   klien (Samba/SMB, FTP), tetapi bukan jaminan penuh (jendela waktu antara verifikasi dan hapus tetap ada).
  * - Deteksi reparse SMB hanya pada server Windows (lihat `SmbDeletePlanner`).
+ * - Server yang menyelesaikan symlink di sisi server tanpa path kanonis (Samba/SMB, FTP), ronde 4:
+ *   (a) MOVE folder dengan FileId (SMB): SEBELUM menulis apa pun, FileId tiap komponen path tujuan (dari listing induk
+ *   yang sudah dibaca penjaga jalur) dicocokkan dengan FileId semua folder di pohon rencana sumber; cocok = tujuan
+ *   ada di dalam sumber (alias) -> ditolak tanpa menulis apa pun. Biaya listing tambahan: 0. Tanpa FileId (FTP):
+ *   setelah folder tujuan dibuat, pohon sumber dipindai ulang level demi level (early exit) mencari entri baru.
+ *   (b) Konflik OVERWRITE/merge pada tujuan yang ternyata sumber itu sendiri (alias induk, mis. `L -> P`, pindah
+ *   `P/S` ke `L`): identitas sumber vs tujuan dibandingkan (path kanonis, FileId, atau heuristik nama+ukuran+mtime
+ *   anak langsung) dan ditolak bila sama atau tak bisa dipastikan berbeda (fail-safe: bisa menolak salinan identik
+ *   yang sah di server tanpa kanonis/FileId). Pemeriksaan identitas hanya pada tingkat atas (anak merge dianggap
+ *   berbeda bila induknya terbukti berbeda).
+ *   Keterbatasan: server dengan FileId tak unik bisa memicu penolakan palsu; COPY `S -> L` (`L -> S`) menghasilkan `S/S`
+ *   satu tingkat (tak tak-berujung karena rencana dibuat sebelum menulis).
  */
 class TransferEngine(
     private val sourceProvider: VfsProvider,
@@ -66,6 +79,9 @@ class TransferEngine(
         }
 
         val sameProvider = sourceProvider.providerId == destProvider.providerId
+        // FileId komponen path tujuan yang sudah ada (null = penjaga ini tak dijalankan / tak ada FileId).
+        var destWalkIds: List<Long>? = null
+        var canonicalSafe = false
 
         // Guard self-copy / subfolder BEFORE any write I/O. Dibandingkan pada bentuk path biasa DAN kanonis
         // (symlink diselesaikan), supaya tujuan yang lewat symlink ke dalam folder sumber juga tertolak.
@@ -74,6 +90,7 @@ class TransferEngine(
             val canonicalDestKnown = canonicalOrNull(destProvider, destDir)
             val canonicalDest = canonicalDestKnown ?: destDir
             var canonicalKnownForAll = canonicalDestKnown != null
+            canonicalSafe = false
             var movesDirectory = false
             for (source in request.sources) {
                 // Symlink tidak pernah ditelusuri (dilewati), jadi tidak relevan untuk guard ini.
@@ -92,13 +109,42 @@ class TransferEngine(
                     }
                 }
             }
+            canonicalSafe = canonicalKnownForAll
             // Provider yang tak bisa memberi path kanonis (FTP/SMB, atau realpath SFTP gagal): tujuan yang dicapai
             // lewat symlink bisa ternyata berada di dalam folder sumber (L -> S, pindahkan S ke L). MOVE lalu
             // menyalin ke S/S dan menghapus S beserta salinannya = data hilang. Tak bisa dibuktikan aman -> tolak.
             if (request.operation == TransferOperation.MOVE && movesDirectory && !canonicalKnownForAll) {
-                val risk = destPathRisk(destProvider, destDir)
-                if (risk != null) throw TransferException(risk)
+                val walk = destPathWalk(destProvider, destDir)
+                if (walk.risk != null) throw TransferException(walk.risk)
+                destWalkIds = walk.dirIds
             }
+        }
+
+        // Phase 1: Preparation - recursively expand directories and count total files & bytes
+        // visitedCanonicalPaths = himpunan path kanonis folder pada jalur rekursi saat ini (deteksi siklus).
+        // (Dijalankan sebelum membuat folder tujuan: galat/penolakan di sini tidak meninggalkan apa pun di tujuan.)
+        val visitedCanonicalPaths = HashSet<String>()
+        val plannedSources = request.sources.map { planEntry(it, depth = 0, visitedCanonicalPaths) }
+
+        // Pemeriksaan MENYELURUH berbasis FileId sebelum menulis apa pun (B-1): tak ada komponen path tujuan (yang
+        // sudah ada) boleh beridentitas sama dengan folder mana pun di pohon sumber (alias ke S, S/sub, S/C, ...).
+        var destIdsVerified = false
+        if (destWalkIds != null) {
+            val treeIds = HashSet<Long>()
+            var treeKnown = true
+            fun collect(p: PlannedEntry) {
+                if (!p.file.isDirectory || p.file.isSymlink) return
+                if (p.file.hasKnownFileId) treeIds.add(p.file.fileId) else treeKnown = false
+                p.children.forEach(::collect)
+            }
+            plannedSources.forEach(::collect)
+            if (destWalkIds.any { it in treeIds }) {
+                throw TransferException(
+                    "Tujuan berada di dalam folder yang dipindah (symlink/alias yang diselesaikan server); " +
+                        "dihentikan SEBELUM ada yang ditulis, tidak ada data yang diubah. Pilih tujuan lain atau pakai Salin"
+                )
+            }
+            destIdsVerified = treeKnown && destWalkIds.isNotEmpty()
         }
 
         if (!destProvider.exists(destDir)) {
@@ -106,17 +152,16 @@ class TransferEngine(
                 throw TransferException("Gagal membuat direktori tujuan", cause)
             }
         }
-
-        // Phase 1: Preparation - recursively expand directories and count total files & bytes
-        // visitedCanonicalPaths = himpunan path kanonis folder pada jalur rekursi saat ini (deteksi siklus).
-        val visitedCanonicalPaths = HashSet<String>()
-        val plannedSources = request.sources.map { planEntry(it, depth = 0, visitedCanonicalPaths) }
         val totalFiles = plannedSources.sumOf { it.totalFileCount }
         val totalBytes = plannedSources.sumOf { it.totalByteSize }
 
         val session = ExecutionSession(
             request = request,
             sameProvider = sameProvider,
+            // Pindai ulang pohon sumber setelah folder tujuan dibuat: hanya bila jalur kanonis tak diketahui DAN
+            // pemeriksaan FileId tak bisa dipakai (FTP/SMB tanpa FileId).
+            scanSourceAfterCreate = request.operation == TransferOperation.MOVE && sameProvider &&
+                !destIdsVerified && !canonicalSafe,
             totalFiles = totalFiles,
             totalBytes = totalBytes,
             startTimeMs = nowMillis(),
@@ -167,16 +212,24 @@ class TransferEngine(
     private suspend fun canonicalOrNormalized(provider: VfsProvider, path: String): String =
         canonicalOrNull(provider, path) ?: ConflictResolver.normalizePath(path)
 
+    private enum class Identity { SAME, DIFFERENT, UNKNOWN }
+
+    private class DestWalk(val risk: String?, val dirIds: List<Long>?)
+
     /**
      * Pengaman MOVE folder untuk provider tanpa path kanonis: telusuri tiap komponen path tujuan lewat listing
-     * induknya. Mengembalikan pesan galat bila ada komponen berupa symlink atau jalur tak bisa diverifikasi;
-     * `null` bila aman (atau komponen belum ada, jadi akan dibuat sebagai folder biasa).
+     * induknya. `risk` berisi pesan galat bila ada komponen berupa symlink atau jalur tak bisa diverifikasi (termasuk
+     * galat jaringan pada `existsStrict`: fail-closed); `null` bila aman (atau komponen belum ada, jadi akan dibuat
+     * sebagai folder biasa). `dirIds` = FileId semua komponen folder yang sudah ada BILA semuanya diketahui
+     * (selain itu `null`), dipakai pemeriksaan alias berbasis identitas tanpa listing tambahan.
      */
-    private suspend fun destPathRisk(provider: VfsProvider, destDir: String): String? {
+    private suspend fun destPathWalk(provider: VfsProvider, destDir: String): DestWalk {
         val norm = ConflictResolver.normalizePath(destDir)
-        if (norm.isEmpty() || norm == "/") return null
+        if (norm.isEmpty() || norm == "/") return DestWalk(null, null)
         val ci = provider.caseInsensitive
         var current = if (norm.startsWith("/")) "/" else ""
+        val ids = ArrayList<Long>()
+        var idsKnown = true
         for (segment in norm.trim('/').split('/').filter { it.isNotEmpty() }) {
             coroutineContext.ensureActive()
             val listing = try {
@@ -185,33 +238,50 @@ class TransferEngine(
                 throw ce
             } catch (_: Throwable) {
                 null
-            } ?: return "Jalur tujuan tidak bisa diverifikasi (bukan symlink ke folder sumber?); " +
-                "memindahkan folder dihentikan demi keamanan, coba Salin atau pilih tujuan lain"
+            } ?: return DestWalk(
+                "Jalur tujuan tidak bisa diverifikasi (bukan symlink ke folder sumber?); " +
+                    "memindahkan folder dihentikan demi keamanan, coba Salin atau pilih tujuan lain",
+                null
+            )
             val entry = listing.firstOrNull { it.name.equals(segment, ignoreCase = ci) }
             if (entry == null) {
                 // Tak muncul di listing: bisa memang belum ada (aman), atau symlink yang disembunyikan parser
                 // (mis. MLSD `OS.unix=slink`). Bila ternyata ada -> tak terverifikasi, bukan aman.
                 val probe = ConflictResolver.joinPath(current, segment)
                 val present = try {
-                    provider.exists(probe)
+                    provider.existsStrict(probe)
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (_: Throwable) {
-                    true
+                    // Galat jaringan: TAK terverifikasi (fail-closed), bukan "tidak ada".
+                    return DestWalk(
+                        "Jalur tujuan '${safeDisplayName(segment)}' tidak bisa diverifikasi (galat jaringan saat memeriksa); " +
+                            "memindahkan folder dihentikan demi keamanan, coba lagi atau pakai Salin",
+                        null
+                    )
                 }
-                if (!present) return null
-                return "Jalur tujuan '${safeDisplayName(segment)}' ada di server tetapi tidak tampil di listing " +
-                    "(kemungkinan symlink tersembunyi); memindahkan folder dihentikan demi keamanan, " +
-                    "coba Salin atau pilih tujuan lain"
+                if (!present) return DestWalk(null, if (idsKnown) ids else null)
+                return DestWalk(
+                    "Jalur tujuan '${safeDisplayName(segment)}' ada di server tetapi tidak tampil di listing " +
+                        "(kemungkinan symlink tersembunyi); memindahkan folder dihentikan demi keamanan, " +
+                        "coba Salin atau pilih tujuan lain",
+                    null
+                )
             }
             if (entry.isSymlink) {
-                return "Tujuan dicapai lewat symlink '${safeDisplayName(entry.name)}'; memindahkan folder ke sini " +
-                    "ditolak karena server ini tak bisa memastikan tujuannya di luar folder yang dipindah " +
-                    "(bisa menghapus data). Buka path aslinya, atau pakai Salin"
+                return DestWalk(
+                    "Tujuan dicapai lewat symlink '${safeDisplayName(entry.name)}'; memindahkan folder ke sini " +
+                        "ditolak karena server ini tak bisa memastikan tujuannya di luar folder yang dipindah " +
+                        "(bisa menghapus data). Buka path aslinya, atau pakai Salin",
+                    null
+                )
+            }
+            if (entry.isDirectory) {
+                if (entry.hasKnownFileId) ids.add(entry.fileId) else idsKnown = false
             }
             current = ConflictResolver.joinPath(current, entry.name)
         }
-        return null
+        return DestWalk(null, if (idsKnown) ids else null)
     }
 
     private suspend fun planEntry(
@@ -357,6 +427,7 @@ class TransferEngine(
     private inner class ExecutionSession(
         private val request: TransferRequest,
         private val sameProvider: Boolean,
+        private val scanSourceAfterCreate: Boolean,
         private val totalFiles: Int,
         private val totalBytes: Long,
         private val startTimeMs: Long,
@@ -457,6 +528,23 @@ class TransferEngine(
                             emitProgress(currentFileName = source.name, force = true)
                             return false
                         }
+                        // Hanya tingkat atas: anak merge dianggap berbeda bila induknya terbukti berbeda.
+                        if (sameProvider && allowFastPathMove &&
+                            ConflictResolver.normalizePath(initialDestPath) != ConflictResolver.normalizePath(source.path)
+                        ) {
+                            val identity = identityOf(source, existing, initialDestPath)
+                            if (identity != Identity.DIFFERENT) {
+                                errors.add(
+                                    "Tidak bisa menimpa '${safeDisplayName(source.name)}': tujuan ternyata folder/file yang sama " +
+                                        "dengan sumber (alias/symlink di server) atau tak bisa dipastikan berbeda; " +
+                                        "menimpanya bisa menghapus isi sumber. Tidak ada yang ditulis, pilih tujuan lain"
+                                )
+                                filesCompleted += entry.totalFileCount
+                                progressBytes += entry.totalByteSize
+                                emitProgress(currentFileName = source.name, force = true)
+                                return false
+                            }
+                        }
                         finalDestPath = initialDestPath
                         overwrite = true
                         isMergeDir = source.isDirectory
@@ -520,18 +608,31 @@ class TransferEngine(
                     errors.add("Gagal membuat folder '${safeDisplayName(source.name)}': $reason")
                     return false
                 }
-                // Deteksi dini (provider-agnostik) untuk MOVE di provider yang sama: bila membuat folder tujuan ternyata
-                // memunculkan entri baru DI DALAM folder sumber, tujuan berada di dalam sumber lewat symlink yang
-                // diselesaikan server (Samba/FTP). Hentikan SEBELUM ada file yang disalin/dihapus; folder kosong
-                // yang baru dibuat tadi dibuang lagi.
-                if (request.operation == TransferOperation.MOVE && sameProvider) {
-                    val extra = newEntriesInSource(entry)
+                // Pemindaian ulang pohon sumber (hanya tingkat atas, hanya bila FileId/kanonis tak bisa dipakai): bila
+                // membuat folder tujuan ternyata memunculkan entri baru DI MANA PUN di pohon sumber, tujuan berada di
+                // dalam sumber lewat symlink yang diselesaikan server (Samba/FTP). Hentikan SEBELUM ada file yang
+                // disalin/dihapus; folder kosong yang baru dibuat tadi dibuang lagi (non-rekursif).
+                if (scanSourceAfterCreate && topLevel) {
+                    val extra = newEntriesInSourceTree(entry)
                     if (extra == null || extra.isNotEmpty()) {
-                        runCatching { destProvider.delete(destDirPath, recursive = false) }
+                        val removed = try {
+                            destProvider.delete(destDirPath, recursive = false).isSuccess
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            false
+                        }
+                        val progressNote = if (filesTransferred > 0) {
+                            "${filesTransferred} file dari item lain sudah dipindah/disalin sebelum ini ke ${safeDisplayName(rootDestDir)}"
+                        } else {
+                            "belum ada file yang ditulis oleh transfer ini"
+                        }
+                        val leftover = if (removed) "" else
+                            "; folder kosong '${safeDisplayName(destDirPath)}' tersisa di tujuan, hapus manual"
                         errors.add(
                             "Folder '${safeDisplayName(source.name)}' tidak dipindah: tujuan ternyata berada di dalam " +
                                 "folder sumber (symlink yang diselesaikan server) atau sumber tak bisa diverifikasi. " +
-                                "Tidak ada data yang diubah; pilih tujuan lain atau pakai Salin"
+                                "Isi folder ini tidak disentuh ($progressNote$leftover); pilih tujuan lain atau pakai Salin"
                         )
                         return false
                     }
@@ -574,7 +675,7 @@ class TransferEngine(
         /** Entri di listing sumber SEKARANG yang tidak ada di rencana; `null` bila listing gagal (tak terverifikasi). */
         private suspend fun newEntriesInSource(entry: PlannedEntry): List<VfsFile>? {
             val ci = sourceProvider.caseInsensitive
-            val planned = entry.children.mapTo(HashSet()) { if (ci) it.file.name.lowercase() else it.file.name }
+            val planned = entry.children.mapTo(HashSet()) { if (ci) it.file.name.lowercase(Locale.ROOT) else it.file.name }
             val now = try {
                 sourceProvider.listFiles(entry.file.path).getOrNull()
             } catch (ce: CancellationException) {
@@ -582,7 +683,63 @@ class TransferEngine(
             } catch (_: Throwable) {
                 null
             } ?: return null
-            return now.filter { (if (ci) it.name.lowercase() else it.name) !in planned }
+            return now.filter { (if (ci) it.name.lowercase(Locale.ROOT) else it.name) !in planned }
+        }
+
+        /**
+         * Pindai ulang SELURUH pohon sumber (hanya folder yang ada di rencana, tanpa mengikuti symlink terdeteksi,
+         * kedalaman dibatasi rencana/[MAX_RECURSION_DEPTH]) mencari entri yang tidak ada di rencana; early exit pada
+         * temuan pertama. `null` bila listing gagal (tak terverifikasi). Biaya: 1 listing per folder sumber.
+         */
+        private suspend fun newEntriesInSourceTree(entry: PlannedEntry, depth: Int = 0): List<VfsFile>? {
+            coroutineContext.ensureActive()
+            if (depth >= MAX_RECURSION_DEPTH) return null
+            val extra = newEntriesInSource(entry) ?: return null
+            if (extra.isNotEmpty()) return extra
+            for (child in entry.children) {
+                if (!child.file.isDirectory || child.file.isSymlink) continue
+                val deeper = newEntriesInSourceTree(child, depth + 1) ?: return null
+                if (deeper.isNotEmpty()) return deeper
+            }
+            return emptyList()
+        }
+
+        private suspend fun listOrNull(provider: VfsProvider, path: String): List<VfsFile>? =
+            try {
+                provider.listFiles(path).getOrNull()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                null
+            }
+
+        /**
+         * Apakah tujuan [existing] (di [destPath]) ITU SENDIRI sumber [source] lewat alias server? Berurutan:
+         * path kanonis (keduanya diketahui), FileId (keduanya diketahui), lalu heuristik fail-safe tanpa
+         * FileId/kanonis: file = nama+ukuran+mtime sama; folder = himpunan anak langsung (nama, jenis, ukuran,
+         * mtime) sama. Tak bisa ditentukan -> [Identity.UNKNOWN] (dianggap tidak aman oleh pemanggil).
+         */
+        private suspend fun identityOf(source: VfsFile, existing: VfsFile?, destPath: String): Identity {
+            val srcCanon = canonicalOrNull(sourceProvider, source.path)
+            val dstCanon = canonicalOrNull(destProvider, destPath)
+            if (srcCanon != null && dstCanon != null) {
+                val ci = destProvider.caseInsensitive
+                return if (srcCanon == dstCanon || (ci && srcCanon.equals(dstCanon, ignoreCase = true))) Identity.SAME
+                else Identity.DIFFERENT
+            }
+            if (existing == null) return Identity.UNKNOWN
+            if (source.hasKnownFileId && existing.hasKnownFileId) {
+                return if (source.fileId == existing.fileId) Identity.SAME else Identity.DIFFERENT
+            }
+            if (!source.isDirectory) {
+                return if (source.size == existing.size && source.lastModified == existing.lastModified) Identity.SAME
+                else Identity.DIFFERENT
+            }
+            val a = listOrNull(sourceProvider, source.path) ?: return Identity.UNKNOWN
+            if (a.isEmpty()) return Identity.DIFFERENT // tak ada yang bisa hilang/tertimpa
+            val b = listOrNull(destProvider, existing.path) ?: return Identity.UNKNOWN
+            fun key(f: VfsFile) = "${f.name}|${f.isDirectory}|${f.size}|${f.lastModified}"
+            return if (a.map(::key).sorted() == b.map(::key).sorted()) Identity.SAME else Identity.DIFFERENT
         }
 
         /**
