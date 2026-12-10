@@ -303,4 +303,110 @@ class TransferEngineSambaAliasRound4Test {
         assertTrue(msg, msg.contains("tersisa di tujuan"))
         assertTrue(base.nodes.containsKey("/p/S/a.txt"))
     }
+
+    // ------------------------------------------------------------------ Ronde 5
+
+    /** M-1: `D/S` adalah alias Samba ke SUBFOLDER sumber (`P/S/sub`); MOVE `P/S` ke `D` + OVERWRITE harus ditolak. */
+    private fun mOneSeed() = Samba(mapOf("/D/S" to "/P/S/sub"), withIds = true).apply {
+        dir("/P"); dir("/P/S"); file("/P/S/a.txt", "AAA"); dir("/P/S/sub"); file("/P/S/sub/a.txt", "SUB-A"); dir("/D")
+    }
+
+    @Test
+    fun overwriteMoveOntoAliasOfSourceSubfolderIsRefusedWithoutWriting() = runTest {
+        for (op in listOf(TransferOperation.MOVE, TransferOperation.COPY)) {
+            val p = mOneSeed()
+            val before = p.layout()
+            val result = engine(p).execute(TransferRequest("j", op, listOf(entry(p, "/P/S")), "/D")) {
+                ConflictDecision(ConflictAction.OVERWRITE)
+            }
+            assertEquals("$op: tak ada yang berubah (a.txt tak tertimpa, S tak terhapus)", before, p.layout())
+            assertTrue("$op: tak ada penulisan: ${p.writes}", p.writes.isEmpty())
+            assertEquals(0, result.filesTransferred)
+            val msg = result.errors.single()
+            assertTrue(msg, msg.contains("Tidak bisa menimpa") && msg.contains("alias"))
+            assertTrue("pesan cukup singkat: ${msg.length}", msg.length <= 200)
+        }
+    }
+
+    @Test
+    fun nonUniqueFileIdsAreRejectedWithClearMessageNotSilentlyMerged() = runTest {
+        val base = Samba(emptyMap(), withIds = true).apply {
+            dir("/P"); dir("/P/S"); file("/P/S/a.txt", "AAA")
+            dir("/D"); dir("/D/S"); file("/D/S/a.txt", "old")
+        }
+        // Server dengan FileId konstan (tak unik): semua folder tampak berIdentitas sama.
+        val constant = object : VfsProvider by base {
+            override suspend fun listFiles(path: String): Result<List<VfsFile>> =
+                base.listFiles(path).map { l -> l.map { if (it.isDirectory) it.copy(fileId = 7L) else it } }
+        }
+        val src = constant.listFiles("/P").getOrThrow().first { it.name == "S" }
+        val result = engine(constant).execute(TransferRequest("j", TransferOperation.COPY, listOf(src), "/D")) {
+            ConflictDecision(ConflictAction.OVERWRITE)
+        }
+        assertEquals("old", String(base.nodes["/D/S/a.txt"]!!))
+        assertTrue(base.writes.isEmpty())
+        assertTrue(result.errors.toString(), result.errors.single().contains("FileId tak unik"))
+    }
+
+    @Test
+    fun legitimateOverwriteStillWorksWhenDestFolderIdIsOutsideSourceTree() = runTest {
+        val p = Samba(mapOf("/D/X" to "/Q/real"), withIds = true).apply {
+            dir("/P"); dir("/P/S"); file("/P/S/a.txt", "NEW"); dir("/Q"); dir("/Q/real"); file("/Q/real/a.txt", "old"); dir("/D")
+            dir("/P/X"); file("/P/X/a.txt", "NEW-X")
+        }
+        // /D/X adalah alias ke folder di LUAR pohon sumber: merge sah.
+        val result = engine(p).execute(TransferRequest("j", TransferOperation.MOVE, listOf(entry(p, "/P/X")), "/D")) {
+            ConflictDecision(ConflictAction.OVERWRITE)
+        }
+        assertTrue(result.errors.toString(), result.errors.isEmpty())
+        assertEquals("NEW-X", String(p.nodes["/Q/real/a.txt"]!!))
+    }
+
+    @Test
+    fun networkErrorCheckingTopLevelDestinationFailsClosedWithoutWriting() = runTest {
+        val base = Samba(emptyMap(), withIds = false).apply {
+            dir("/P"); file("/P/f.txt", "FRESH"); dir("/D"); file("/D/f.txt", "stale")
+        }
+        val flaky = object : VfsProvider by base {
+            override suspend fun existsStrict(path: String): Boolean {
+                if (path == "/D/f.txt") throw IOException("timeout")
+                return base.exists(path)
+            }
+        }
+        val before = base.layout()
+        val result = engine(flaky).execute(TransferRequest("j", TransferOperation.COPY, listOf(entry(base, "/P/f.txt")), "/D")) {
+            ConflictDecision(ConflictAction.OVERWRITE)
+        }
+        assertEquals(before, base.layout())
+        assertTrue(base.writes.isEmpty())
+        assertEquals(0, result.filesTransferred)
+        assertTrue(result.errors.toString(), result.errors.single().contains("galat jaringan"))
+    }
+
+    @Test
+    fun rescanRejectionAlsoRemovesRootDestFolderCreatedByEngine() = runTest {
+        // Tujuan akar baru di dalam sumber lewat alias (/p/L/sub/newroot = /p/S/sub/newroot), tanpa FileId.
+        val p = bOneSeed(withIds = false)
+        val before = p.layout()
+        val result = engine(p).execute(
+            TransferRequest("j", TransferOperation.MOVE, listOf(entry(p, "/p/S")), "/p/L/sub/newroot")
+        ) { ConflictDecision(ConflictAction.OVERWRITE) }
+        assertEquals("folder akar baru juga dibuang", before, p.layout())
+        assertEquals(0, result.filesTransferred)
+        assertTrue(result.errors.toString(), result.errors.none { it.contains("tersisa") })
+    }
+
+    @Test
+    fun rescanRejectionReportsLeftoverRootFolderWhenItCannotBeRemoved() = runTest {
+        val base = bOneSeed(withIds = false)
+        val noDelete = object : VfsProvider by base {
+            override suspend fun delete(path: String, recursive: Boolean): Result<Unit> =
+                if (!recursive && path.endsWith("/newroot")) Result.failure(IOException("EBUSY")) else base.delete(path, recursive)
+        }
+        val result = engine(noDelete).execute(
+            TransferRequest("j", TransferOperation.MOVE, listOf(entry(base, "/p/S")), "/p/L/sub/newroot")
+        ) { ConflictDecision(ConflictAction.OVERWRITE) }
+        assertTrue(result.errors.toString(), result.errors.any { it.contains("newroot") && it.contains("tersisa") })
+        assertTrue(base.nodes.containsKey("/p/S/a.txt"))
+    }
 }

@@ -538,7 +538,7 @@ class DualPaneViewModel(
                         // Alasan singkat dari galat provider/planner (mis. alias folder SMB ditolak), tersanitasi.
                         firstFailureReason = result.exceptionOrNull()?.message
                             ?.let { com.wantox86.kangfilex.domain.transfer.TransferFailureMessages.sanitize(it) }
-                            ?.let { com.wantox86.kangfilex.domain.transfer.TransferFailureMessages.truncate(it, 220) }
+                            ?.let { com.wantox86.kangfilex.domain.transfer.TransferFailureMessages.truncate(it, MAX_DELETE_REASON_CHARS) }
                             ?.takeIf { it.isNotBlank() }
                     }
                 }
@@ -1328,6 +1328,7 @@ class DualPaneViewModel(
 
     companion object {
         const val MAX_STORED_REPORTS = 20
+        internal const val MAX_DELETE_REASON_CHARS = 150
         private const val CHILD_COUNT_CONCURRENCY = 4
         private const val CHILD_COUNT_BATCH = 32
         internal const val CHILD_COUNT_SYNC_MIN_INTERVAL_MS = 200L

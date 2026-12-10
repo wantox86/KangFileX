@@ -51,10 +51,8 @@ internal object SmbDeletePlanner {
                     // Root yang dipilih ITU SENDIRI bisa alias folder saudara (Samba `L -> S`: L tampil sebagai folder
                     // biasa ber-FileId S). Tanpa pemeriksaan ini, scan(L) lolos dan deleteTree(L) menghapus isi S.
                     if (knownId(entry.fileId) && sib.fileId == entry.fileId) throw IOException(
-                        "Folder '${shown(entry.name)}' tampak sama dengan folder saudara '${shown(sib.name)}' " +
-                            "(kemungkinan salah satunya symlink yang diselesaikan server, atau server memberi ID tak unik); " +
-                            "tidak ada yang dihapus demi keamanan. Hapus link-nya langsung di server, atau hapus isi folder " +
-                            "per subfolder"
+                        "Ditolak: '${shown(entry.name)}' tampak sama dengan folder saudara '${shown(sib.name)}' (alias di server " +
+                            "atau ID tak unik); tidak ada yang dihapus, hapus langsung di server"
                     )
                     ids[sib.fileId] = childPathOf(path, sib.name)
                 }
@@ -96,8 +94,7 @@ internal object SmbDeletePlanner {
         for (child in session.list(path)) {
             when {
                 child.isSymlink && child.isDirectory -> throw IOException(
-                    "Folder berisi symlink/junction '${shown(child.name)}' yang tidak dihapus demi keamanan; " +
-                        "hapus link itu di server dulu. Tidak ada yang dihapus"
+                    "Ditolak: berisi symlink/junction '${shown(child.name)}'. Tak ada yang dihapus; hapus link itu di server dulu"
                 )
                 child.isDirectory -> {
                     // Dua path dengan FileId folder yang sama = symlink/hardlink-dir yang diselesaikan server
@@ -105,10 +102,8 @@ internal object SmbDeletePlanner {
                     if (knownId(child.fileId)) {
                         val earlier = seenIds.put(child.fileId, childPath(path, child.name))
                         if (earlier != null) throw IOException(
-                            "Folder '${shown(child.name)}' tampak sama dengan folder lain di dalam pohon ini " +
-                                "(kemungkinan symlink yang diselesaikan server; bisa juga menunjuk ke folder saudara di luar pohon); " +
-                                "tidak ada yang dihapus demi keamanan. Bila server ini memberi ID tak unik (bukan symlink), " +
-                                "hapus per subfolder atau lewat server"
+                            "Ditolak: '${shown(child.name)}' tampak sama dengan folder lain di pohon ini (alias/symlink " +
+                                "di server atau ID tak unik). Tak ada yang dihapus; hapus langsung di server"
                         )
                     }
                     scan(session, childPath(path, child.name), depth + 1, seenIds)

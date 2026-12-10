@@ -59,6 +59,7 @@ class DualPaneViewModelTest {
         val createdDirectories = mutableListOf<String>()
         val renamedPaths = mutableListOf<Pair<String, String>>()
         val deletedPaths = mutableListOf<Pair<String, Boolean>>()
+        var deleteError: Throwable? = null
         val openedOutputs = mutableListOf<String>()
         val existingPaths = mutableSetOf<String>().apply {
             addAll(tree.keys)
@@ -92,6 +93,7 @@ class DualPaneViewModelTest {
         }
         override suspend fun delete(path: String, recursive: Boolean): Result<Unit> {
             deletedPaths.add(path to recursive)
+            deleteError?.let { return Result.failure(it) }
             existingPaths.remove(path)
             return Result.success(Unit)
         }
@@ -423,6 +425,56 @@ class DualPaneViewModelTest {
         } finally {
             env.close()
         }
+    }
+
+    /** m-6: snackbar alasan galat hapus (sanitasi, pemotongan, jalur tanpa pesan). */
+    private suspend fun kotlinx.coroutines.test.TestScope.deleteNotesAndCaptureSnackbar(
+        error: Throwable
+    ): String {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val env = createTestEnv(backgroundScope, dispatcher)
+        val vm = env.viewModel
+        try {
+            env.provider.deleteError = error
+            vm.onPermissionChanged(true)
+            advanceUntilIdle()
+            val notes = vm.uiState.value.leftPane.nodes.first { it.file.name == "notes.txt" }
+            vm.onNodeCheckboxToggle(PaneId.LEFT, notes.id)
+            vm.onDeleteClick()
+            var event: UiEvent? = null
+            val job = launch(dispatcher) { event = vm.events.first() }
+            advanceUntilIdle()
+            vm.onDeleteConfirm()
+            advanceUntilIdle()
+            job.join()
+            return (event as UiEvent.ShowSnackbar).message
+        } finally {
+            env.close()
+        }
+    }
+
+    @Test
+    fun deleteFailureSnackbarShowsSanitizedReason() = runTest {
+        val msg = deleteNotesAndCaptureSnackbar(
+            java.io.IOException("Ditolak:\r\n\u0007 server password=hunter2 menolak")
+        )
+        assertTrue(msg, msg.startsWith("0 dihapus, 1 gagal: Ditolak:"))
+        assertFalse(msg, msg.contains("hunter2"))
+        assertFalse(msg, msg.any { it.isISOControl() })
+    }
+
+    @Test
+    fun deleteFailureSnackbarReasonIsTruncated() = runTest {
+        val msg = deleteNotesAndCaptureSnackbar(java.io.IOException("x".repeat(600)))
+        val reason = msg.removePrefix("0 dihapus, 1 gagal: ")
+        assertTrue(msg, reason.length <= DualPaneViewModel.MAX_DELETE_REASON_CHARS)
+        assertTrue(msg, reason.endsWith("\u2026"))
+    }
+
+    @Test
+    fun deleteFailureSnackbarWithoutMessageHasNoReasonSuffix() = runTest {
+        val msg = deleteNotesAndCaptureSnackbar(java.io.IOException())
+        assertEquals("0 dihapus, 1 gagal", msg)
     }
 
     @Test

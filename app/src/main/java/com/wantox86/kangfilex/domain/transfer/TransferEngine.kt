@@ -128,16 +128,19 @@ class TransferEngine(
 
         // Pemeriksaan MENYELURUH berbasis FileId sebelum menulis apa pun (B-1): tak ada komponen path tujuan (yang
         // sudah ada) boleh beridentitas sama dengan folder mana pun di pohon sumber (alias ke S, S/sub, S/C, ...).
-        var destIdsVerified = false
-        if (destWalkIds != null) {
-            val treeIds = HashSet<Long>()
-            var treeKnown = true
+        // treeIds = FileId semua folder di pohon rencana sumber; juga dipakai cek merge/OVERWRITE (M-1).
+        val treeIds = HashSet<Long>()
+        var treeKnown = true
+        if (sameProvider) {
             fun collect(p: PlannedEntry) {
                 if (!p.file.isDirectory || p.file.isSymlink) return
                 if (p.file.hasKnownFileId) treeIds.add(p.file.fileId) else treeKnown = false
                 p.children.forEach(::collect)
             }
             plannedSources.forEach(::collect)
+        }
+        var destIdsVerified = false
+        if (destWalkIds != null) {
             if (destWalkIds.any { it in treeIds }) {
                 throw TransferException(
                     "Tujuan berada di dalam folder yang dipindah (symlink/alias yang diselesaikan server); " +
@@ -147,10 +150,12 @@ class TransferEngine(
             destIdsVerified = treeKnown && destWalkIds.isNotEmpty()
         }
 
+        var rootCreatedByEngine = false
         if (!destProvider.exists(destDir)) {
             destProvider.createDirectory(destDir).getOrElse { cause ->
                 throw TransferException("Gagal membuat direktori tujuan", cause)
             }
+            rootCreatedByEngine = true
         }
         val totalFiles = plannedSources.sumOf { it.totalFileCount }
         val totalBytes = plannedSources.sumOf { it.totalByteSize }
@@ -162,6 +167,7 @@ class TransferEngine(
             // pemeriksaan FileId tak bisa dipakai (FTP/SMB tanpa FileId).
             scanSourceAfterCreate = request.operation == TransferOperation.MOVE && sameProvider &&
                 !destIdsVerified && !canonicalSafe,
+            sourceTreeIds = treeIds,
             totalFiles = totalFiles,
             totalBytes = totalBytes,
             startTimeMs = nowMillis(),
@@ -176,6 +182,23 @@ class TransferEngine(
                 targetDirPath = destDir,
                 allowFastPathMove = true
             )
+        }
+
+        // Rescan menolak dan folder akar tujuan baru dibuat engine ini: buang (non-rekursif; gagal bila tak kosong).
+        if (rootCreatedByEngine && session.rescanRejected && session.filesTransferred == 0 && session.filesSkipped == 0) {
+            val removed = try {
+                destProvider.delete(destDir, recursive = false).isSuccess
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                false
+            }
+            if (!removed) {
+                session.errors.add(
+                    "Folder tujuan '${safeDisplayName(ConflictResolver.fileName(destDir))}' yang baru dibuat tersisa " +
+                        "(kosong), hapus manual"
+                )
+            }
         }
 
         if (!session.hasEmittedProgress) {
@@ -428,6 +451,7 @@ class TransferEngine(
         private val request: TransferRequest,
         private val sameProvider: Boolean,
         private val scanSourceAfterCreate: Boolean,
+        private val sourceTreeIds: Set<Long>,
         private val totalFiles: Int,
         private val totalBytes: Long,
         private val startTimeMs: Long,
@@ -444,6 +468,9 @@ class TransferEngine(
             private set
         val errors: MutableList<String> = mutableListOf()
         var symlinksSkipped: Int = 0
+            private set
+        /** Pemindaian ulang pohon sumber menolak MOVE (tujuan ternyata di dalam sumber). */
+        var rescanRejected: Boolean = false
             private set
         val skippedSymlinkNames: MutableList<String> = mutableListOf()
 
@@ -494,7 +521,22 @@ class TransferEngine(
             val overwrite: Boolean
             val isMergeDir: Boolean
 
-            if (destProvider.exists(initialDestPath)) {
+            // Fail-closed: galat jaringan (FTP/SMB menelan exception di exists) = tak terverifikasi, jangan menulis.
+            val destExists = try {
+                destProvider.existsStrict(initialDestPath)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                errors.add(
+                    "Tujuan '${safeDisplayName(source.name)}' tidak bisa diperiksa (galat jaringan); " +
+                        "dilewati demi keamanan, tidak ada yang ditulis. Coba lagi"
+                )
+                filesCompleted += entry.totalFileCount
+                progressBytes += entry.totalByteSize
+                emitProgress(currentFileName = source.name, force = true)
+                return false
+            }
+            if (destExists) {
                 val action = resolveConflictAction(source, initialDestPath)
                 when (action) {
                     ConflictAction.SKIP -> {
@@ -528,16 +570,32 @@ class TransferEngine(
                             emitProgress(currentFileName = source.name, force = true)
                             return false
                         }
-                        // Hanya tingkat atas: anak merge dianggap berbeda bila induknya terbukti berbeda.
+                        // M-1: folder tujuan yang sudah ada tak boleh beridentitas sama dengan folder mana pun di pohon
+                        // sumber (alias ke S/sub, dst). Berlaku di semua tingkat (listing induk sudah dibaca di atas).
+                        if (sameProvider && source.isDirectory && existing != null && existing.isDirectory &&
+                            existing.hasKnownFileId && existing.fileId in sourceTreeIds &&
+                            ConflictResolver.normalizePath(initialDestPath) != ConflictResolver.normalizePath(source.path)
+                        ) {
+                            errors.add(
+                                "Tidak bisa menimpa '${safeDisplayName(source.name)}': folder tujuan sama dengan/di dalam folder sumber " +
+                                    "(alias server atau FileId tak unik). Tidak ada yang ditulis; pilih tujuan lain"
+                            )
+                            filesCompleted += entry.totalFileCount
+                            progressBytes += entry.totalByteSize
+                            emitProgress(currentFileName = source.name, force = true)
+                            return false
+                        }
+                        // Hanya tingkat atas: anak merge dianggap berbeda bila induknya terbukti berbeda
+                        // (tidak berlaku bila induk alias ke dalam sumber: ditangkap cek treeIds di atas).
                         if (sameProvider && allowFastPathMove &&
                             ConflictResolver.normalizePath(initialDestPath) != ConflictResolver.normalizePath(source.path)
                         ) {
                             val identity = identityOf(source, existing, initialDestPath)
                             if (identity != Identity.DIFFERENT) {
                                 errors.add(
-                                    "Tidak bisa menimpa '${safeDisplayName(source.name)}': tujuan ternyata folder/file yang sama " +
-                                        "dengan sumber (alias/symlink di server) atau tak bisa dipastikan berbeda; " +
-                                        "menimpanya bisa menghapus isi sumber. Tidak ada yang ditulis, pilih tujuan lain"
+                                    "Tidak bisa menimpa '${safeDisplayName(source.name)}': tujuan mungkin sama dengan sumber " +
+                                        "(alias di server) atau tak bisa dipastikan berbeda. Tidak ada yang ditulis; " +
+                                        "bila memang file/folder yang sama persis, pilih Lewati"
                                 )
                                 filesCompleted += entry.totalFileCount
                                 progressBytes += entry.totalByteSize
@@ -615,6 +673,7 @@ class TransferEngine(
                 if (scanSourceAfterCreate && topLevel) {
                     val extra = newEntriesInSourceTree(entry)
                     if (extra == null || extra.isNotEmpty()) {
+                        rescanRejected = true
                         val removed = try {
                             destProvider.delete(destDirPath, recursive = false).isSuccess
                         } catch (ce: CancellationException) {
