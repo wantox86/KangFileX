@@ -8,6 +8,7 @@ import com.hierynomus.mssmb2.SMB2CreateOptions
 import com.hierynomus.mssmb2.SMB2ShareAccess
 import com.hierynomus.mssmb2.SMBApiException
 import com.hierynomus.protocol.commons.EnumWithValue
+import com.hierynomus.protocol.transport.TransportException
 import com.hierynomus.smbj.SMBClient
 import com.hierynomus.smbj.SmbConfig
 import com.hierynomus.smbj.auth.AuthenticationContext
@@ -278,7 +279,7 @@ private fun isRetryableAuthFailure(error: Throwable): Boolean {
     if (causes.any {
             isTimeoutCause(it) ||
                 isUnreachableCause(it) ||
-                it.javaClass.simpleName == "TransportException"
+                it is TransportException
         }
     ) {
         return false
@@ -304,9 +305,8 @@ private fun collectCauses(root: Throwable): List<Throwable> {
 
 private fun isTimeoutCause(t: Throwable): Boolean {
     if (t is SocketTimeoutException || t is TimeoutException) return true
-    val simpleName = t.javaClass.simpleName
-    if (simpleName.contains("Timeout", ignoreCase = true)) return true
-    if (simpleName == "TransportException") {
+    // Jangan membandingkan nama kelas: R8 me-rename kelas pustaka (smbj) di build release.
+    if (t is TransportException) {
         val msg = t.message.orEmpty()
         if (msg.contains("timeout", ignoreCase = true) || msg.contains("timed out", ignoreCase = true)) {
             return true

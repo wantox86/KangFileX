@@ -7,6 +7,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.apache.commons.net.ftp.FTPConnectionClosedException
 import java.io.EOFException
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -87,11 +88,21 @@ class TransferFailureMessagesTest {
         )
     }
 
-    @Test
-    fun describeConnectionClosedBySimpleNameReturnsServerDisconnected() {
-        class FakeConnectionClosedException : IOException("Connection closed without indication")
+    private class RenamedByR8(message: String) : FTPConnectionClosedException(message)
 
-        val wrapped = IOException("Wrapper", FakeConnectionClosedException())
+    @Test
+    fun describeRenamedFtpConnectionClosedSubclassReturnsServerDisconnected() {
+        // Simulasi R8 me-rename kelas pustaka: nama kelas tidak boleh menentukan hasil.
+        assertEquals(
+            "Server terputus; transfer dibatalkan",
+            TransferFailureMessages.describe(IOException("Wrapper", RenamedByR8("closed")))
+        )
+    }
+
+    @Test
+    fun describeRealFtpConnectionClosedExceptionReturnsServerDisconnected() {
+        // Harus lewat `is` pada kelas commons-net asli, bukan nama kelas (R8 me-rename di release).
+        val wrapped = IOException("Wrapper", FTPConnectionClosedException("Connection closed without indication"))
         assertEquals(
             "Server terputus; transfer dibatalkan",
             TransferFailureMessages.describe(wrapped)

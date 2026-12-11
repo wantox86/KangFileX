@@ -28,8 +28,10 @@ android {
         minSdk = 29
         targetSdk = 35
         // Satu tempat untuk bump versi: gradle.properties (KANGFILEX_VERSION_CODE / KANGFILEX_VERSION_NAME).
-        versionCode = (project.findProperty("KANGFILEX_VERSION_CODE") as String).toInt()
-        versionName = project.findProperty("KANGFILEX_VERSION_NAME") as String
+        versionCode = (project.findProperty("KANGFILEX_VERSION_CODE") as String?)?.trim()?.toIntOrNull()
+            ?: error("KANGFILEX_VERSION_CODE belum diset (atau bukan angka) di gradle.properties")
+        versionName = (project.findProperty("KANGFILEX_VERSION_NAME") as String?)?.takeIf { it.isNotBlank() }
+            ?: error("KANGFILEX_VERSION_NAME belum diset di gradle.properties")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

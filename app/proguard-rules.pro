@@ -4,7 +4,9 @@
 # Hasil ditegaskan lewat smoke test di emulator (lihat RELEASE.md), bukan hanya lolos build.
 
 # --- Atribut yang dibaca runtime lewat refleksi/anotasi -------------------------------------
--keepattributes Signature,InnerClasses,EnclosingMethod,RuntimeVisibleAnnotations,RuntimeVisibleParameterAnnotations,AnnotationDefault
+-keepattributes Signature,InnerClasses,EnclosingMethod,RuntimeVisibleAnnotations,RuntimeVisibleParameterAnnotations,AnnotationDefault,SourceFile,LineNumberTable
+# Nomor baris tetap ada untuk retrace; nama file asli disamarkan.
+-renamesourcefileattribute SourceFile
 
 # --- JSch (com.github.mwiede:jsch 2.28.9) ----------------------------------------------------
 # Sumber: JSch memuat SELURUH algoritma (kex, cipher, mac, hostkey, signature, kompresi,

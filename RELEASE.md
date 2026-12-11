@@ -95,6 +95,14 @@ Cek `adb logcat` bebas `FATAL EXCEPTION` kangfilex, `ClassNotFoundException`, `N
 - [ ] Room: simpan server → force-stop → buka lagi → server masih ada; `known_hosts` (TOFU) tetap ada tanpa prompt ulang.
 - [ ] Vault (Tink/Android Keystore): kredensial tersimpan terenkripsi; connect tanpa mengetik ulang setelah restart.
 - [ ] Foreground service transfer + notifikasi progres/hasil tampil; notifikasi hasil memakai teks publik aman.
+- [ ] **Jalur kegagalan (bandingkan debug vs release, pesan harus SAMA dan spesifik)**. R8 me-rename kelas pustaka, jadi kode yang
+      mengklasifikasi error lewat NAMA kelas hanya rusak di release. Wajib dicoba (Edit server -> Test Connection, dan salin berkas besar):
+  - SMB: password salah (`Login gagal, cek username dan password`), port tertutup (`Server tidak terjangkau...`), server di-`docker pause`
+    (`Koneksi timeout, server tidak merespons`), server dimatikan di tengah transfer (`Server terputus; transfer dibatalkan`).
+  - FTP plain: password salah, port tertutup, batas koneksi per IP/421 (`Server menolak koneksi tambahan...`),
+    server diputus di tengah transfer (matikan proses vsftpd sesi; `Server terputus; transfer dibatalkan`).
+  - SFTP: password salah (`Autentikasi gagal, cek username dan password`), key asing (`Autentikasi gagal, key ditolak server atau username salah`), port tertutup.
+  - Aturan kode: JANGAN membandingkan `javaClass.simpleName`/`name` kelas pustaka (smbj, commons-net, jsch); pakai `is` terhadap kelas terimpor.
 
 ## 5. Simpan mapping untuk de-obfuscate crash
 
@@ -142,6 +150,11 @@ $ANDROID_HOME/cmdline-tools/latest/bin/retrace mapping-1.0.0-<sha7>.txt stacktra
 - FTPES/FTPS (TLS Conscrypt), SMB signing/encryption, key RSA/ECDSA, dan host key RSA/ECDSA: di rilis ini smoke minified baru
   menguji SFTP (host key ed25519, password, key ed25519+passphrase), SMB (NTLM dengan Samba default), FTP plain; sisanya aman
   secara aturan (jsch dikeep penuh, TLS pakai JSSE/Conscrypt Android) tetapi belum dijalankan end-to-end pada build minified.
+- Hasil QA-S (rilis minified, ronde review): FTPES/FTPS, SFTP RSA/ECDSA, SMB signing, dan persistensi lulus; pesan TLS identik dengan debug.
+  Belum diuji: SMB encrypt-required (AES-CCM/GCM via BouncyCastle belum terverifikasi di build minified), migrasi Room 1->2 dari data lama,
+  API selain 34, skenario "chain terlalu banyak".
+- Temuan terpisah (bukan R8, tiket lanjutan): transfer FTP yang stall karena server mati tanpa RST (mis. `docker stop` di Docker Desktop) menggantung
+  tanpa batas dan tombol Cancel tidak menghentikannya (tidak ada data-channel read timeout). Pesan FTPS ditolak menyesatkan dan mismatch tipe key SFTP: KF-35.
 - Tes unit tidak menjalankan R8 (hanya `testDebugUnitTest`); regresi R8 hanya tertangkap lewat smoke manual di atas.
 
 ## 8. Rollback
@@ -168,5 +181,6 @@ Status: `OK` / `GAGAL` / `-` (belum diuji). Baris di bawah = kondisi verifikasi 
 | Room (server + known_hosts) setelah restart | OK | - | |
 | Vault (kredensial + blob private key) setelah restart | OK | - | |
 | Foreground service transfer + notifikasi | OK | - | notifikasi hasil terkonfirmasi lewat dumpsys |
+| Jalur kegagalan SMB/FTP/SFTP (pesan debug = release) | OK | - | lihat bagian 4; ronde fix 2 (KF-32) |
 | Android < 13 (Ed25519 tanpa dukungan JCA) | - | - | belum diuji |
 | Android 15/16 | - | - | belum diuji |

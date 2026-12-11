@@ -3,6 +3,7 @@ package com.wantox86.kangfilex.data.smb
 import com.hierynomus.mserref.NtStatus
 import com.hierynomus.mssmb2.SMB2MessageCommandCode
 import com.hierynomus.mssmb2.SMBApiException
+import com.hierynomus.protocol.transport.TransportException
 import com.hierynomus.smbj.auth.AuthenticationContext
 import com.wantox86.kangfilex.domain.model.AuthType
 import com.wantox86.kangfilex.domain.model.ProtocolType
@@ -161,6 +162,75 @@ class SmbAuthModeTest {
 
         assertSame(transportError, caught)
         assertEquals(1, calls)
+    }
+
+    @Test
+    fun authenticateWithFallbackDoesNotRetryOnWrappedRealTransportException() {
+        // Klasifikasi harus lewat `is` terhadap kelas smbj asli (R8 me-rename nama kelas di release).
+        val attempts = listOf(AuthenticationContext.guest(), AuthenticationContext.anonymous())
+        var calls = 0
+        val wrapped = IOException("wrapper", TransportException(SocketException("Connection reset")))
+
+        var caught: Throwable? = null
+        try {
+            authenticateWithFallback(attempts) {
+                calls++
+                throw wrapped
+            }
+        } catch (t: Throwable) {
+            caught = t
+        }
+
+        assertSame(wrapped, caught)
+        assertEquals(1, calls)
+    }
+
+    // Simulasi R8 me-rename kelas pustaka: subclass dengan nama lain tetap harus terklasifikasi lewat `is`.
+    private class RenamedByR8(message: String) : TransportException(message)
+
+    @Test
+    fun authenticateWithFallbackDoesNotRetryOnRenamedTransportExceptionSubclass() {
+        val attempts = listOf(AuthenticationContext.guest(), AuthenticationContext.anonymous())
+        var calls = 0
+        val err = RenamedByR8("koneksi terputus")
+        try {
+            authenticateWithFallback(attempts) {
+                calls++
+                throw err
+            }
+        } catch (_: Throwable) {
+        }
+        assertEquals(1, calls)
+    }
+
+    @Test
+    fun mapSmbConnectFailureRenamedTransportSubclassWithTimeoutTextIsTimeout() {
+        val mapped = mapSmbConnectFailure(
+            RenamedByR8("Timed out waiting for response"),
+            SmbConnectStage.CONNECT,
+            anonymousMode = false
+        )
+        assertEquals(ConnectionErrorKind.TIMEOUT, mapped.kind)
+    }
+
+    @Test
+    fun mapSmbConnectFailureTransportExceptionWithoutTimeoutTextIsNotTimeout() {
+        val mapped = mapSmbConnectFailure(
+            TransportException("Connection reset by peer"),
+            SmbConnectStage.CONNECT,
+            anonymousMode = false
+        )
+        assertFalse(mapped.kind == ConnectionErrorKind.TIMEOUT)
+    }
+
+    @Test
+    fun mapSmbConnectFailureRealTransportExceptionWithTimeoutTextIsTimeout() {
+        val mapped = mapSmbConnectFailure(
+            TransportException("Timed out waiting for response"),
+            SmbConnectStage.CONNECT,
+            anonymousMode = false
+        )
+        assertEquals(ConnectionErrorKind.TIMEOUT, mapped.kind)
     }
 
     @Test
@@ -366,6 +436,4 @@ class SmbAuthModeTest {
             assertSame(source, mapped.cause)
         }
     }
-
-    private class TransportException(message: String) : IOException(message)
 }

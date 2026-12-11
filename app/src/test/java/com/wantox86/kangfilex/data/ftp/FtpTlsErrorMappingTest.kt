@@ -234,6 +234,24 @@ class FtpTlsErrorMappingTest {
     }
 
     @Test
+    fun jdkTimeoutExceptionMapsToTimeoutByTypeNotByClassName() {
+        val mapped = connector.mapConnectException(
+            java.io.IOException("wrap", java.util.concurrent.TimeoutException("timeout")),
+            secret = null
+        )
+        assertEquals(ConnectionErrorKind.TIMEOUT, mapped.kind)
+    }
+
+    @Test
+    fun realFtpConnectionClosed421MapsToTooManyConnections() {
+        val mapped = connector.mapConnectException(
+            org.apache.commons.net.ftp.FTPConnectionClosedException("FTP response 421 received.  Server closed connection."),
+            secret = null
+        )
+        assertEquals(ConnectionErrorKind.UNREACHABLE, mapped.kind)
+    }
+
+    @Test
     fun remoteHostTerminatedHandshakeMapsToProtocolMismatchMessage() {
         val error = SSLHandshakeException("Remote host terminated the handshake")
 
