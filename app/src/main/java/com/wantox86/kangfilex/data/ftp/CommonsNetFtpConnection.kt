@@ -390,8 +390,8 @@ class CommonsNetFtpConnector internal constructor(
     }
 
     private fun isTimeoutCause(t: Throwable): Boolean {
-        if (t is SocketTimeoutException) return true
-        return t.javaClass.simpleName.contains("Timeout", ignoreCase = true)
+        // Hanya kelas JDK; nama kelas pustaka tidak boleh dipakai (R8 me-rename di build release).
+        return t is SocketTimeoutException || t is java.util.concurrent.TimeoutException
     }
 
     private fun isUnreachableCause(t: Throwable): Boolean {

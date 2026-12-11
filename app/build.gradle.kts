@@ -5,6 +5,20 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
+// Properti/env penandatanganan dibaca dari LUAR repo (~/.gradle/gradle.properties atau env). Lihat RELEASE.md.
+fun signingProp(name: String): String? =
+    (project.findProperty(name) as String?)?.takeIf { it.isNotBlank() }
+        ?: System.getenv(name)?.takeIf { it.isNotBlank() }
+
+val releaseKeystorePath = signingProp("KANGFILEX_KEYSTORE_PATH")
+val releaseKeystorePassword = signingProp("KANGFILEX_KEYSTORE_PASSWORD")
+val releaseKeyAlias = signingProp("KANGFILEX_KEY_ALIAS")
+val releaseKeyPassword = signingProp("KANGFILEX_KEY_PASSWORD")
+val hasReleaseSigning = releaseKeystorePath != null && releaseKeystorePassword != null &&
+    releaseKeyAlias != null && releaseKeyPassword != null
+// HANYA verifikasi lokal: menandatangani build release dengan debug keystore. Jangan didistribusikan.
+val debugSignRelease = project.findProperty("debugSignRelease") == "true"
+
 android {
     namespace = "com.wantox86.kangfilex"
     compileSdk = 35
@@ -13,15 +27,35 @@ android {
         applicationId = "com.wantox86.kangfilex"
         minSdk = 29
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0-phase1"
+        // Satu tempat untuk bump versi: gradle.properties (KANGFILEX_VERSION_CODE / KANGFILEX_VERSION_NAME).
+        versionCode = (project.findProperty("KANGFILEX_VERSION_CODE") as String?)?.trim()?.toIntOrNull()
+            ?: error("KANGFILEX_VERSION_CODE belum diset (atau bukan angka) di gradle.properties")
+        versionName = (project.findProperty("KANGFILEX_VERSION_NAME") as String?)?.takeIf { it.isNotBlank() }
+            ?: error("KANGFILEX_VERSION_NAME belum diset di gradle.properties")
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseKeystorePath!!)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = when {
+                debugSignRelease -> signingConfigs.getByName("debug")
+                hasReleaseSigning -> signingConfigs.getByName("release")
+                else -> null // UNSIGNED: APK tidak bisa di-install sampai ditandatangani
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

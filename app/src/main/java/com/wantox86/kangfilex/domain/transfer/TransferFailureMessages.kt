@@ -7,6 +7,7 @@ import java.io.EOFException
 import java.io.FileNotFoundException
 import java.net.SocketException
 import java.net.SocketTimeoutException
+import org.apache.commons.net.ftp.FTPConnectionClosedException
 
 object TransferFailureMessages {
 
@@ -303,7 +304,7 @@ object TransferFailureMessages {
         if (error is SocketException || error is SocketTimeoutException || error is EOFException) {
             return true
         }
-        val simpleName = error.javaClass.simpleName.orEmpty()
-        return simpleName.contains("ConnectionClosed")
+        // `is` terhadap kelas terimpor, bukan nama kelas: R8 me-rename kelas pustaka di build release.
+        return error is FTPConnectionClosedException
     }
 }
