@@ -47,8 +47,16 @@ data class TransferResult(
     val filesTransferred: Int,
     val filesSkipped: Int,
     val bytesTransferred: Long,
-    val errors: List<String>
-)
+    val errors: List<String>,
+    /** Jumlah symlink yang dilewati (tidak ditelusuri/disalin/dihapus); TIDAK ikut [filesSkipped] maupun [errors]. */
+    val symlinksSkipped: Int = 0,
+    /** Contoh nama symlink yang dilewati (tersanitasi, dibatasi [MAX_SKIPPED_SYMLINK_NAMES]). */
+    val skippedSymlinkNames: List<String> = emptyList()
+) {
+    companion object {
+        const val MAX_SKIPPED_SYMLINK_NAMES = 20
+    }
+}
 
 class TransferException(
     message: String,

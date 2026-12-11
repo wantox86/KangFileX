@@ -282,6 +282,21 @@ class FtpVfsProviderTest {
     }
 
     @Test
+    fun recursiveDeleteTooDeepFailsBeforeDeletingAnything() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val state = FakeFtpServerState()
+        var path = ""
+        repeat(com.wantox86.kangfilex.domain.vfs.RecursionLimits.MAX_DEPTH + 3) { path += "/d"; state.directories.add(path) }
+        state.files["/d/keep.txt"] = "x".toByteArray()
+        val provider = FtpVfsProvider(testConfig(), "pw-uji", FakeFtpConnector(state), ioDispatcher = dispatcher)
+
+        val r = provider.delete("/d", recursive = true)
+
+        assertTrue(r.exceptionOrNull() is com.wantox86.kangfilex.domain.vfs.RecursionDepthExceededException)
+        assertTrue("tak ada state parsial", "/d/keep.txt" in state.files && "/d" in state.directories)
+    }
+
+    @Test
     fun autoReconnectWhenControlNotAlive() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         val state = FakeFtpServerState().apply {

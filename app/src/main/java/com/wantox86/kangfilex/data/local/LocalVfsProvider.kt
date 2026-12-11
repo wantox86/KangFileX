@@ -1,6 +1,8 @@
 package com.wantox86.kangfilex.data.local
 
 import com.wantox86.kangfilex.domain.model.VfsFile
+import com.wantox86.kangfilex.domain.vfs.RecursionDepthExceededException
+import com.wantox86.kangfilex.domain.vfs.RecursionLimits
 import com.wantox86.kangfilex.domain.vfs.VfsProvider
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -53,12 +55,10 @@ class LocalVfsProvider(
 
             children.map { child ->
                 val isSymlink = isSymbolicLinkSafe(child)
+                // isDirectory mengikuti symlink (symlink->folder tampil sebagai folder); symlink rusak/loop
+                // (`a -> a`) -> false. Hitungan anak TIDAK dihitung di sini (lihat countChildren): listing awal
+                // tak boleh menunggu listFiles() sinkron per subfolder.
                 val isDir = child.isDirectory
-                val counts = if (isDir && !isSymlink) {
-                    countDirectChildrenSafe(child)
-                } else {
-                    null
-                }
                 VfsFile(
                     name = child.name,
                     path = child.absolutePath,
@@ -66,9 +66,7 @@ class LocalVfsProvider(
                     size = if (isDir) 0L else child.length(),
                     lastModified = child.lastModified(),
                     providerId = providerId,
-                    isSymlink = isSymlink,
-                    childDirCount = counts?.first,
-                    childFileCount = counts?.second
+                    isSymlink = isSymlink
                 )
             }.sortedWith(
                 compareByDescending<VfsFile> { it.isDirectory }
@@ -142,7 +140,11 @@ class LocalVfsProvider(
                         throw IOException("Directory is not empty: $path")
                     }
                     val deleted = if (recursive) {
-                        deleteDirectorySafely(target)
+                        // Pre-check kedalaman: gagal SEBELUM ada yang terhapus (bukan state parsial di tengah jalan).
+                        RecursionLimits.verifyDepth(target) { d ->
+                            d.listFiles()?.filter { !isSymbolicLinkSafe(it) && it.isDirectory }.orEmpty()
+                        }
+                        deleteDirectorySafely(target, depth = 0)
                     } else {
                         target.delete()
                     }
@@ -179,6 +181,25 @@ class LocalVfsProvider(
             }
         }
 
+    override suspend fun canonicalPathOrNull(path: String): String? = withContext(ioDispatcher) {
+        try {
+            File(path).canonicalPath
+        } catch (_: IOException) {
+            null
+        } catch (_: SecurityException) {
+            null
+        }
+    }
+
+    override val supportsChildCounts: Boolean get() = true
+
+    override val canonicalPathIsCheap: Boolean get() = true
+
+    override suspend fun countChildren(path: String): Pair<Int, Int>? = withContext(ioDispatcher) {
+        val dir = File(path)
+        if (isSymbolicLinkSafe(dir)) null else countDirectChildrenSafe(dir)
+    }
+
     override suspend fun exists(path: String): Boolean = withContext(ioDispatcher) {
         val target = File(path)
         target.exists() || isSymbolicLinkSafe(target)
@@ -194,14 +215,15 @@ class LocalVfsProvider(
         }
     }
 
-    private fun deleteDirectorySafely(dir: File): Boolean {
+    private fun deleteDirectorySafely(dir: File, depth: Int): Boolean {
+        if (depth >= RecursionLimits.MAX_DEPTH) throw RecursionDepthExceededException()
         val children = dir.listFiles()
         if (children != null) {
             for (child in children) {
                 val ok = if (isSymbolicLinkSafe(child) || !child.isDirectory) {
                     child.delete()
                 } else {
-                    deleteDirectorySafely(child)
+                    deleteDirectorySafely(child, depth + 1)
                 }
                 if (!ok) return false
             }

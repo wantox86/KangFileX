@@ -11,7 +11,7 @@ data class StorageVolumeInfo(
 ) {
     val usedFraction: Float
         get() = if (totalBytes > 0L) {
-            (usedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+            (usedBytes.coerceIn(0L, totalBytes).toDouble() / totalBytes.toDouble()).toFloat()
         } else {
             0f
         }

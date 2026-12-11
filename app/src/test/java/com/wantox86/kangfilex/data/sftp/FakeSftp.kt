@@ -27,7 +27,7 @@ fun sftpConfig(id: String = "srv1", rootPath: String = "/") = ServerConfig(
 
 /** Filesystem in-memory dipakai bersama oleh semua kanal sebuah sesi palsu. */
 class FakeSftpFs {
-    class Node(var isDir: Boolean, var data: ByteArray = ByteArray(0), var symlink: Boolean = false)
+    class Node(var isDir: Boolean, var data: ByteArray = ByteArray(0), var symlink: Boolean = false, var target: String? = null)
 
     val nodes = LinkedHashMap<String, Node>().apply { put("/", Node(true)) }
     val ops = CopyOnWriteArrayList<String>()
@@ -36,7 +36,29 @@ class FakeSftpFs {
 
     fun dir(path: String) { nodes[path] = Node(true) }
     fun file(path: String, content: String = "") { nodes[path] = Node(false, content.toByteArray()) }
-    fun link(path: String, toDir: Boolean) { nodes[path] = Node(toDir, symlink = true) }
+    fun link(path: String, toDir: Boolean, target: String? = null) { nodes[path] = Node(toDir, symlink = true, target = target) }
+
+    /** `false` mensimulasikan server tanpa SSH_FXP_REALPATH (realpath() gagal -> null). */
+    @Volatile var realpathEnabled = true
+
+    /** Selesaikan symlink (hanya yang bertarget) per komponen, seperti realpath server. */
+    fun resolve(path: String): String {
+        var current = "/"
+        var hops = 0
+        val pending = ArrayDeque(path.split('/').filter { it.isNotEmpty() })
+        while (pending.isNotEmpty()) {
+            val seg = pending.removeFirst()
+            val next = if (current == "/") "/$seg" else "$current/$seg"
+            val target = nodes[next]?.target
+            if (target != null && hops++ < 20) {
+                current = "/"
+                pending.addAll(0, target.split('/').filter { it.isNotEmpty() })
+            } else {
+                current = next
+            }
+        }
+        return current
+    }
 }
 
 class FakeSftpChannel(
@@ -113,6 +135,11 @@ class FakeSftpChannel(
         forcedSize?.let { return it }
         val n = fs.nodes[path] ?: throw FileNotFoundException(path)
         return n.data.size.toLong()
+    }
+
+    override fun realpath(path: String): String? {
+        check("realpath $path")
+        return if (fs.realpathEnabled) fs.resolve(path) else null
     }
 
     override fun home(): String? = "/home/user"

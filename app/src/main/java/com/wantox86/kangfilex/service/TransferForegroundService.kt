@@ -24,6 +24,7 @@ import com.wantox86.kangfilex.data.transfer.TransferOutcome
 import com.wantox86.kangfilex.data.transfer.TransferOutcomeTexts
 import com.wantox86.kangfilex.data.transfer.TransferQueueManager
 import com.wantox86.kangfilex.data.transfer.TransferUiState
+import com.wantox86.kangfilex.domain.transfer.ProgressMath
 import com.wantox86.kangfilex.domain.transfer.TransferOperation
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -237,8 +238,7 @@ class TransferForegroundService : Service() {
 
         when {
             progress != null && progress.totalBytes > 0L -> {
-                val percent = ((progress.bytesTransferred.coerceIn(0L, progress.totalBytes) * 100L) /
-                    progress.totalBytes).toInt()
+                val percent = ProgressMath.percent(progress.bytesTransferred, progress.totalBytes)
                 builder.setProgress(100, percent, false)
             }
             progress != null && progress.totalFiles > 0 -> {

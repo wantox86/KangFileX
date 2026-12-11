@@ -27,6 +27,7 @@ import com.wantox86.kangfilex.domain.vfs.HostKeyDecision
 import com.wantox86.kangfilex.domain.vfs.ServerConnectionTester
 import com.wantox86.kangfilex.domain.vfs.ServerTestResult
 import com.wantox86.kangfilex.domain.vfs.VfsConnectionException
+import com.wantox86.kangfilex.domain.model.VfsFile
 import com.wantox86.kangfilex.domain.vfs.VfsProvider
 import com.wantox86.kangfilex.domain.vfs.VfsProviderFactory
 import com.wantox86.kangfilex.domain.vfs.VfsProviderRegistry
@@ -50,6 +51,12 @@ import com.wantox86.kangfilex.presentation.tree.TreeStateManager
 import com.wantox86.kangfilex.util.Formatters
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -194,7 +201,7 @@ class DualPaneViewModel(
                 tree.setFocusedTarget(parent, node.file.providerId)
                 syncPane(paneId)
             }
-            val sizeText = Formatters.formatFileSize(node.file.size)
+            val sizeText = Formatters.formatEntrySize(node.file)
             _events.tryEmit(UiEvent.ShowSnackbar("${node.file.name} ($sizeText)"))
             return
         }
@@ -207,6 +214,8 @@ class DualPaneViewModel(
             tree.setExpanded(node.id, true)
             if (tree.hasLoadedChildren(node.id)) {
                 syncPane(paneId)
+                // Hitungan yang belum selesai saat folder di-collapse (job berhenti) dilanjutkan dari cache.
+                resumeChildCounts(paneId, node.file.providerId, node.id)
             } else {
                 loadChildren(paneId, node.file.providerId, node.file.path)
             }
@@ -494,7 +503,11 @@ class DualPaneViewModel(
             it.copy(
                 fileOpDialog = FileOpDialogState.DeleteConfirm(
                     items = selectedFiles,
-                    hasDirectories = selectedFiles.any { file -> file.isDirectory }
+                    hasDirectories = selectedFiles.any { file -> file.isDirectory },
+                    smbRecursiveWarning = selectedFiles.any { file ->
+                        file.isDirectory &&
+                            providerRegistry?.findProvider(file.providerId) is com.wantox86.kangfilex.data.smb.SmbVfsProvider
+                    }
                 )
             )
         }
@@ -507,6 +520,7 @@ class DualPaneViewModel(
         viewModelScope.launch(mainDispatcher) {
             var deletedCount = 0
             var failedCount = 0
+            var firstFailureReason: String? = null
             for (item in dialog.items) {
                 val provider = providerFor(item.providerId)
                 if (provider == null) {
@@ -520,6 +534,13 @@ class DualPaneViewModel(
                     deletedCount++
                 } else {
                     failedCount++
+                    if (firstFailureReason == null) {
+                        // Alasan singkat dari galat provider/planner (mis. alias folder SMB ditolak), tersanitasi.
+                        firstFailureReason = result.exceptionOrNull()?.message
+                            ?.let { com.wantox86.kangfilex.domain.transfer.TransferFailureMessages.sanitize(it) }
+                            ?.let { com.wantox86.kangfilex.domain.transfer.TransferFailureMessages.truncate(it, MAX_DELETE_REASON_CHARS) }
+                            ?.takeIf { it.isNotBlank() }
+                    }
                 }
             }
             _uiState.update { it.copy(fileOpDialog = null) }
@@ -528,7 +549,7 @@ class DualPaneViewModel(
             val message = if (failedCount == 0) {
                 "$deletedCount item dihapus"
             } else {
-                "$deletedCount dihapus, $failedCount gagal"
+                "$deletedCount dihapus, $failedCount gagal" + (firstFailureReason?.let { ": $it" } ?: "")
             }
             _events.tryEmit(UiEvent.ShowSnackbar(message))
         }
@@ -1127,6 +1148,7 @@ class DualPaneViewModel(
                 tree.setChildren(nodeId, files)
                 updatePane(paneId) { it.copy(errorMessage = null) }
                 syncPane(paneId)
+                startChildCounts(paneId, nodeId, provider, files)
             },
             onFailure = { error ->
                 tree.setLoading(nodeId, false)
@@ -1142,6 +1164,74 @@ class DualPaneViewModel(
                 }
             }
         )
+    }
+
+    private val childCountJobs = HashMap<String, Job>()
+
+    /** Sumber waktu monotonik (ms) untuk throttle sinkronisasi hitungan anak; bisa diganti pada tes. */
+    internal var childCountClockMs: () -> Long = { System.nanoTime() / 1_000_000L }
+
+    private fun resumeChildCounts(paneId: PaneId, providerId: String, nodeId: String) {
+        if (childCountJobs["$paneId|$nodeId"]?.isActive == true) return
+        val provider = providerFor(providerId) ?: return
+        val cached = treeFor(paneId).cachedChildren(nodeId) ?: return
+        startChildCounts(paneId, nodeId, provider, cached)
+    }
+
+    /**
+     * Hitungan anak subfolder dimuat menyusul (lazy) setelah listing tampil: batch kecil, konkurensi terbatas,
+     * dibatalkan saat folder dimuat ulang/ditutup/berganti (cache anak dibuang). Provider tanpa dukungan
+     * ([VfsProvider.countChildren] == null) tak mengubah apa pun; UI menampilkan placeholder "Folder".
+     */
+    private fun startChildCounts(paneId: PaneId, nodeId: String, provider: VfsProvider, files: List<VfsFile>) {
+        val key = "$paneId|$nodeId"
+        childCountJobs.remove(key)?.cancel()
+        // Provider tanpa dukungan hitungan (SFTP/FTP/SMB): jangan jalankan job sia-sia (N listing/permintaan jaringan).
+        if (!provider.supportsChildCounts) return
+        val targets = files
+            .filter { it.isDirectory && !it.isSymlink && it.childDirCount == null }
+            .map { it.path }
+        if (targets.isEmpty()) return
+        val tree = treeFor(paneId)
+        childCountJobs[key] = viewModelScope.launch(mainDispatcher) {
+            val gate = Semaphore(CHILD_COUNT_CONCURRENCY)
+            // syncPane = flatten penuh pohon; pada ribuan subfolder jangan dijalankan tiap batch (32).
+            // Disinkronkan paling cepat tiap CHILD_COUNT_SYNC_MIN_INTERVAL_MS, dan SELALU di-flush di akhir.
+            var dirty = false
+            var lastSyncMs = Long.MIN_VALUE
+            try {
+                for (chunk in targets.chunked(CHILD_COUNT_BATCH)) {
+                    val results = coroutineScope {
+                        chunk.map { path ->
+                            async {
+                                gate.withPermit {
+                                    val counts = try {
+                                        withContext(ioDispatcher) { provider.countChildren(path) }
+                                    } catch (ce: CancellationException) {
+                                        throw ce
+                                    } catch (_: Throwable) {
+                                        null
+                                    }
+                                    if (counts != null) path to counts else null
+                                }
+                            }
+                        }.awaitAll()
+                    }
+                    val found = results.filterNotNull().toMap()
+                    if (!tree.applyChildCounts(nodeId, found)) return@launch
+                    if (found.isNotEmpty()) dirty = true
+                    val now = childCountClockMs()
+                    if (dirty && (lastSyncMs == Long.MIN_VALUE || now - lastSyncMs >= CHILD_COUNT_SYNC_MIN_INTERVAL_MS)) {
+                        syncPane(paneId)
+                        lastSyncMs = now
+                        dirty = false
+                    }
+                }
+                if (dirty) syncPane(paneId)
+            } finally {
+                if (childCountJobs[key] === coroutineContext[Job]) childCountJobs.remove(key)
+            }
+        }
     }
 
     private suspend fun dropServerSession(serverId: String) {
@@ -1238,6 +1328,10 @@ class DualPaneViewModel(
 
     companion object {
         const val MAX_STORED_REPORTS = 20
+        internal const val MAX_DELETE_REASON_CHARS = 150
+        private const val CHILD_COUNT_CONCURRENCY = 4
+        private const val CHILD_COUNT_BATCH = 32
+        internal const val CHILD_COUNT_SYNC_MIN_INTERVAL_MS = 200L
         private const val DEFAULT_TEST_TIMEOUT_MILLIS = 25_000L
         // 90 s jendela konfirmasi TOFU + 30 s koneksi/auth + margin.
         // Harus > TofuHostKeyRepository.PROMPT_TIMEOUT_MILLIS (90 s) + connect + listing.

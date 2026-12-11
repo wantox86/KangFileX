@@ -4,6 +4,8 @@ import com.wantox86.kangfilex.domain.model.ServerConfig
 import com.wantox86.kangfilex.domain.model.VfsFile
 import com.wantox86.kangfilex.domain.model.displayUri
 import com.wantox86.kangfilex.domain.vfs.ConnectionErrorKind
+import com.wantox86.kangfilex.domain.vfs.RecursionDepthExceededException
+import com.wantox86.kangfilex.domain.vfs.RecursionLimits
 import com.wantox86.kangfilex.domain.vfs.VfsConnectionException
 import com.wantox86.kangfilex.domain.vfs.VfsProvider
 import kotlinx.coroutines.CancellationException
@@ -163,7 +165,10 @@ class FtpVfsProvider(
             if (entry.isSymlink || !entry.isDirectory) {
                 conn.deleteFile(normalized)
             } else if (recursive) {
-                deleteDirectoryRecursively(conn, normalized)
+                RecursionLimits.verifyDepth(normalized) { d ->
+                    conn.list(d).filter { !it.isSymlink && it.isDirectory }.map { joinPath(d, it.name) }
+                }
+                deleteDirectoryRecursively(conn, normalized, depth = 0)
             } else {
                 val children = conn.list(normalized)
                 if (children.isNotEmpty()) {
@@ -201,17 +206,25 @@ class FtpVfsProvider(
         }
     }
 
+    override suspend fun existsStrict(path: String): Boolean {
+        if (closed.get()) throw java.io.IOException("Koneksi FTP sudah ditutup")
+        val normalized = normalizePath(path)
+        if (normalized == "/") return true
+        return withControl { conn -> conn.exists(normalized) }
+    }
+
     override fun toString(): String =
         "FtpVfsProvider(providerId=$providerId, uri=${config.displayUri()})"
 
-    private fun deleteDirectoryRecursively(conn: FtpConnection, dirPath: String) {
+    private fun deleteDirectoryRecursively(conn: FtpConnection, dirPath: String, depth: Int) {
+        if (depth >= RecursionLimits.MAX_DEPTH) throw RecursionDepthExceededException()
         val children = conn.list(dirPath)
         for (child in children) {
             val childPath = joinPath(dirPath, child.name)
             if (child.isSymlink || !child.isDirectory) {
                 conn.deleteFile(childPath)
             } else {
-                deleteDirectoryRecursively(conn, childPath)
+                deleteDirectoryRecursively(conn, childPath, depth + 1)
             }
         }
         conn.removeDir(dirPath)

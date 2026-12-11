@@ -363,11 +363,20 @@ class SmbjShareSession(
                 FileAttributes.FILE_ATTRIBUTE_DIRECTORY
             )
             val lastModified = info.lastWriteTime?.toEpochMillis() ?: 0L
+            // Reparse point: untuk entri ini field EaSize berisi reparse tag (MS-FSCC 2.4.17). Hanya tag
+            // SYMLINK/MOUNT_POINT yang dianggap symlink; reparse lain (dedup, cloud files) tetap file biasa.
+            val isReparse = EnumWithValue.EnumUtils.isSet(
+                info.fileAttributes,
+                FileAttributes.FILE_ATTRIBUTE_REPARSE_POINT
+            )
+            val isLink = isReparse && isLinkReparseTag(info.eaSize)
             SmbEntry(
                 name = name,
                 isDirectory = isDir,
                 size = if (isDir) 0L else info.endOfFile,
-                lastModified = lastModified
+                lastModified = lastModified,
+                isSymlink = isLink,
+                fileId = info.fileId
             )
         }
     }
@@ -438,13 +447,68 @@ class SmbjShareSession(
         }
     }
 
+    /**
+     * Primitif hapus: file via `rm`, folder via `rmdir(recursive = false)`. Entri symlink/junction TIDAK ditangani
+     * di sini (lihat [SmbDeletePlanner], dipanggil dari `SmbVfsProvider.delete`). `recursive = true` memakai
+     * perencana yang sama (tak pernah menelusuri link).
+     */
     override fun delete(path: String, recursive: Boolean) {
+        if (recursive) {
+            try {
+                SmbDeletePlanner.delete(this, path, recursive = true)
+            } catch (e: SMBApiException) {
+                throw mapSmbFileException(e, path)
+            }
+            return
+        }
         val smbPath = toSmbPath(path)
         try {
             when {
-                share.folderExists(smbPath) -> share.rmdir(smbPath, recursive)
+                share.folderExists(smbPath) -> share.rmdir(smbPath, false)
                 share.fileExists(smbPath) -> share.rm(smbPath)
                 else -> throw FileNotFoundException("File atau folder tidak ditemukan: /$path")
+            }
+        } catch (e: SMBApiException) {
+            throw mapSmbFileException(e, path)
+        }
+    }
+
+    override fun deleteFile(path: String) {
+        try {
+            share.rm(toSmbPath(path))
+        } catch (e: SMBApiException) {
+            throw mapSmbFileException(e, path)
+        }
+    }
+
+    override fun deleteDir(path: String) {
+        try {
+            share.rmdir(toSmbPath(path), false)
+        } catch (e: SMBApiException) {
+            throw mapSmbFileException(e, path)
+        }
+    }
+
+    /**
+     * Hapus link file tanpa mengikuti target: `DiskShare.rm` smbj 0.13.0 membuka TANPA `FILE_OPEN_REPARSE_POINT`
+     * (mengikuti link), jadi di sini dibuka sendiri dengan `FILE_OPEN_REPARSE_POINT` + `DELETE_ON_CLOSE`
+     * (semantik NTFS: yang dihapus reparse point-nya sendiri). Belum diuji terhadap server Windows asli.
+     */
+    override fun deleteLink(path: String) {
+        val smbPath = toSmbPath(path)
+        try {
+            val entry = share.open(
+                smbPath,
+                EnumSet.of(AccessMask.DELETE, AccessMask.FILE_READ_ATTRIBUTES),
+                EnumSet.of(FileAttributes.FILE_ATTRIBUTE_NORMAL),
+                EnumSet.of(SMB2ShareAccess.FILE_SHARE_DELETE, SMB2ShareAccess.FILE_SHARE_WRITE, SMB2ShareAccess.FILE_SHARE_READ),
+                SMB2CreateDisposition.FILE_OPEN,
+                EnumSet.of(SMB2CreateOptions.FILE_OPEN_REPARSE_POINT)
+            )
+            try {
+                entry.deleteOnClose()
+            } finally {
+                runCatching { entry.close() }
             }
         } catch (e: SMBApiException) {
             throw mapSmbFileException(e, path)
@@ -614,4 +678,18 @@ class SmbjShareSession(
             }
         }
     }
+}
+
+private const val IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003L
+private const val IO_REPARSE_TAG_SYMLINK = 0xA000000CL
+private const val IO_REPARSE_TAG_LX_SYMLINK = 0xA000001DL
+
+/**
+ * `true` bila reparse tag (dari EaSize entri listing) adalah symlink, junction (mount point), atau symlink WSL
+ * (`LX_SYMLINK`). Hanya bermakna pada server Windows; Samba/Linux menyelesaikan symlink di sisi server dan tak
+ * pernah melaporkan reparse tag ke klien.
+ */
+internal fun isLinkReparseTag(tag: Long): Boolean {
+    val t = tag and 0xFFFFFFFFL
+    return t == IO_REPARSE_TAG_SYMLINK || t == IO_REPARSE_TAG_MOUNT_POINT || t == IO_REPARSE_TAG_LX_SYMLINK
 }

@@ -573,9 +573,11 @@ class TransferEngineTest {
         )
 
         assertEquals(0, result.filesTransferred)
-        assertEquals(1, result.filesSkipped)
-        assertEquals(1, result.errors.size)
-        assertTrue(result.errors.first().contains("symlink", ignoreCase = true))
+        // Kebijakan KF-30: symlink dihitung terpisah (bukan file dilewati, bukan galat) -> tak ada hitungan ganda.
+        assertEquals(0, result.filesSkipped)
+        assertTrue(result.errors.isEmpty())
+        assertEquals(1, result.symlinksSkipped)
+        assertEquals(listOf("link_dir"), result.skippedSymlinkNames)
 
         val destEntry = File(dstDir, "link_dir")
         assertFalse(destEntry.exists())
@@ -614,9 +616,9 @@ class TransferEngineTest {
         )
 
         assertEquals(0, result.filesTransferred)
-        assertEquals(1, result.filesSkipped)
-        assertTrue(result.errors.isNotEmpty())
-        assertTrue(result.errors.first().contains("symlink", ignoreCase = true))
+        assertEquals(0, result.filesSkipped)
+        assertTrue(result.errors.isEmpty())
+        assertEquals(1, result.symlinksSkipped)
         assertTrue(Files.isSymbolicLink(symlinkDir.toPath()))
 
         val destEntry = File(dstDir, "link_dir")
@@ -656,9 +658,9 @@ class TransferEngineTest {
         )
 
         assertEquals(1, result.filesTransferred)
-        assertEquals(1, result.filesSkipped)
-        assertEquals(1, result.errors.size)
-        assertTrue(result.errors.first().contains("symlink", ignoreCase = true))
+        assertEquals(0, result.filesSkipped)
+        assertTrue(result.errors.isEmpty())
+        assertEquals(1, result.symlinksSkipped)
         assertEquals("NORMAL_CONTENT", File(dstDir, "outer/normal.txt").readText())
 
         val copiedLink = File(dstDir, "outer/nested_link")

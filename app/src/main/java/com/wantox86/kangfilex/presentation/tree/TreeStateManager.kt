@@ -22,11 +22,19 @@ private fun normalizeServerRoot(config: ServerConfig): String {
     return normalizeServerPathValue(config.rootPath)
 }
 
+private val MULTI_SLASH = Regex("/+")
+
 private fun normalizeServerPathValue(raw: String): String {
+    // Jalur cepat (hampir semua path dari provider): sudah absolut, tanpa '//' dan tanpa '/' penutup/spasi tepi.
+    // flatten() memanggil ini per node; tanpa jalur cepat tiap panggilan membuat trim()+replace() berulang.
+    val n = raw.length
+    if (n > 0 && raw[0] == '/' && (n == 1 || (raw[n - 1] != '/' && !raw[n - 1].isWhitespace() && !raw.contains("//")))) {
+        return raw
+    }
     val trimmed = raw.trim()
     if (trimmed.isEmpty() || trimmed == "/") return "/"
     val withLeading = if (trimmed.startsWith("/")) trimmed else "/$trimmed"
-    val collapsed = withLeading.replace(Regex("/+"), "/")
+    val collapsed = withLeading.replace(MULTI_SLASH, "/")
     return if (collapsed.length > 1) collapsed.trimEnd('/') else "/"
 }
 
@@ -136,6 +144,9 @@ class TreeStateManager(
 
     fun hasLoadedChildren(nodeId: String): Boolean = childrenByNodeId.containsKey(nodeId)
 
+    /** Anak yang sedang di-cache untuk [nodeId] (bisa dipakai ulang saat expand tanpa reload), atau `null`. */
+    fun cachedChildren(nodeId: String): List<VfsFile>? = childrenByNodeId[nodeId]
+
     fun getExpandedPaths(): List<String> {
         val prefix = "$providerId:"
         return expandedIds.mapNotNull { id ->
@@ -196,6 +207,26 @@ class TreeStateManager(
                 )
             }
         }
+    }
+
+    /**
+     * Mengisi hitungan anak (folder, file) yang datang menyusul (lazy) ke anak-anak [parentNodeId] yang sudah di-cache.
+     * Urutan anak tidak berubah (hitungan tidak ikut comparator). Mengembalikan `false` bila node induk sudah tidak
+     * relevan (cache dibuang, atau tidak lagi expanded/fokus) sehingga pemanggil harus berhenti.
+     */
+    fun applyChildCounts(parentNodeId: String, countsByPath: Map<String, Pair<Int, Int>>): Boolean {
+        val current = childrenByNodeId[parentNodeId] ?: return false
+        if (!expandedIds.contains(parentNodeId) && parentNodeId != focusedNodeId()) return false
+        if (countsByPath.isEmpty()) return true
+        childrenByNodeId[parentNodeId] = current.map { child ->
+            val counts = countsByPath[child.path]
+            if (counts != null && child.isDirectory) {
+                child.copy(childDirCount = counts.first, childFileCount = counts.second)
+            } else {
+                child
+            }
+        }
+        return true
     }
 
     fun collapse(nodeId: String) {
@@ -439,12 +470,14 @@ class TreeStateManager(
     }
 
     fun flatten(): List<TreeNodeUiState> {
-        val result = mutableListOf<TreeNodeUiState>()
+        val result = ArrayList<TreeNodeUiState>(rootFiles.size + serverRootFiles.size + 16)
+        // id node fokus dihitung SEKALI (bukan dinormalisasi ulang per node).
+        val focusedId = focusedNodeId()
         for (root in rootFiles) {
-            appendNodeRecursively(file = root, depth = 0, out = result)
+            appendNodeRecursively(file = root, depth = 0, out = result, focusedId = focusedId)
         }
         for (serverRoot in serverRootFiles) {
-            appendNodeRecursively(file = serverRoot, depth = 0, out = result)
+            appendNodeRecursively(file = serverRoot, depth = 0, out = result, focusedId = focusedId)
         }
         return result
     }
@@ -470,16 +503,13 @@ class TreeStateManager(
     private fun appendNodeRecursively(
         file: VfsFile,
         depth: Int,
-        out: MutableList<TreeNodeUiState>
+        out: MutableList<TreeNodeUiState>,
+        focusedId: String?
     ) {
         val id = nodeId(file)
-        val normalizedPath = normalizePathForProvider(file.path, file.providerId)
         val expanded = expandedIds.contains(id)
-        val loading = loadingIds.contains(id)
-        val selected = selectedIds.contains(id)
-        val focused = focusedTargetPath != null &&
-            file.providerId == focusedProviderId &&
-            normalizePathForProvider(focusedTargetPath!!, focusedProviderId) == normalizedPath
+        // Sama persis dengan pembandingan (providerId, path ternormalisasi) lama: id = "providerId:pathTernormalisasi".
+        val focused = focusedId != null && id == focusedId
 
         out.add(
             TreeNodeUiState(
@@ -487,16 +517,16 @@ class TreeStateManager(
                 file = file,
                 depth = depth,
                 isExpanded = expanded,
-                isLoadingChildren = loading,
-                isSelected = selected,
+                isLoadingChildren = loadingIds.contains(id),
+                isSelected = selectedIds.contains(id),
                 isFocusedTarget = focused
             )
         )
 
         if (file.isDirectory && expanded) {
-            val children = childrenByNodeId[id].orEmpty()
+            val children = childrenByNodeId[id] ?: return
             for (child in children) {
-                appendNodeRecursively(file = child, depth = depth + 1, out = out)
+                appendNodeRecursively(file = child, depth = depth + 1, out = out, focusedId = focusedId)
             }
         }
     }
