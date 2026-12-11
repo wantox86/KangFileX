@@ -32,6 +32,12 @@ import org.junit.Test
  * ROOT/mj2f/S/a.txt                    ROOT/mj2f/L -> S                        (MAJOR-2: file tunggal ke alias folder induknya)
  * ROOT/b1/p/S/{a.txt,big.bin,sub/c.bin}  ROOT/b1/p/L -> S                      (B-1: MOVE S ke L/sub, tak ada file pindah)
  * ROOT/mv3/P/S/{a.txt,sub/b.txt}  ROOT/mv3/D/S/{a.txt(lama),z.txt}  ROOT/mv3/P/f.txt  ROOT/mv3/D/f.txt   (sanity sah)
+ * ROOT/m1m|m1c/P/S/{a.txt="AAA",sub/a.txt="SUB-A"}  ROOT/m1m|m1c/D/S -> ../P/S/sub     (KF-34 M-1: alias ke SUBFOLDER sumber; MOVE / COPY)
+ * ROOT/m3root/P/S/{a.txt="ROOT-A",c/a.txt="C-A"}  D/S/z.txt  D/S/c -> ../../P/S           (KF-34: anak merge = alias ke root sumber)
+ * ROOT/m3self/(sama)                                          D/S/c -> ../../P/S/c         (KF-34: anak merge = alias ke anak sumber sendiri)
+ * ROOT/m4/P/S/{a.txt,c/a.txt}  ROOT/m4/D/S/{z.txt,c/{a.txt(lama),keep.txt}}               (KF-34 sanity: merge anak sah)
+ * ROOT/cm/P/S/{Docs/a.txt,Pics/b.txt}  ROOT/cm/D/S/{docs/{a.txt,keep.txt},pics/b.txt}        (KF-34 ronde 2: merge anak beda huruf)
+ * ROOT/cs1/dir/{foo/x.txt,f.txt}                                                         (KF-34: paste beda huruf besar/kecil: dir vs DIR)
  * ```
  * Server uji: `dperson/samba` dengan VOLUME DOCKER BIASA, `vfs objects` kosong, `follow symlinks = yes`, `wide links` default.
  */
@@ -207,5 +213,103 @@ class SmbSymlinkIntegrationManualTest {
         assertEquals("ZZ", p.text("/$root/mv3/D/S/z.txt"))
         assertEquals("FRESH", p.text("/$root/mv3/D/f.txt"))
         assertTrue(!p.exists("/$root/mv3/P/S"))
+    }
+
+    // ------------------------------------------------------------------ KF-34
+
+    private fun fid(f: VfsFile) = "id=${f.fileId}(known=${f.hasKnownFileId}) dir=${f.isDirectory} sym=${f.isSymlink}"
+
+    private suspend fun runEngine(p: SmbVfsProvider, op: TransferOperation, src: VfsFile, dest: String, tag: String): String {
+        val outcome = try {
+            TransferEngine(p).execute(TransferRequest("j", op, listOf(src), dest)) {
+                println("[SMB-IT] $tag konflik: src ${fid(it.sourceFile)} existing=${it.existingDest?.let(::fid)}")
+                ConflictDecision(ConflictAction.OVERWRITE)
+            }.let { "errors=${it.errors} transferred=${it.filesTransferred}" }
+        } catch (e: Exception) { "melempar: ${e.message}" }
+        println("[SMB-IT] $tag hasil $op: $outcome")
+        return outcome
+    }
+
+    /** M-1 NYATA: D/S adalah symlink Samba ke SUBFOLDER sumber (P/S/sub). MOVE/COPY P/S ke D + OVERWRITE harus ditolak. */
+    private fun m1(op: TransferOperation, dir: String) = runBlocking {
+        val p = provider()
+        assertTrue(p.connect().isSuccess)
+        val s = p.entry("/$root/$dir/P/S")
+        val alias = p.entry("/$root/$dir/D/S")
+        val sub = p.entry("/$root/$dir/P/S/sub")
+        println("[SMB-IT] $dir S: ${fid(s)} | D/S(alias): ${fid(alias)} | P/S/sub: ${fid(sub)} | alias.id==sub.id? ${alias.fileId == sub.fileId}")
+        val before = p.layout("/$root/$dir")
+        val outcome = runEngine(p, op, s, "/$root/$dir/D", "$dir")
+        assertEquals("tak ada yang berubah (a.txt tak tertimpa, P/S tak terhapus)", before, p.layout("/$root/$dir"))
+        assertEquals("AAA", p.text("/$root/$dir/P/S/a.txt"))
+        assertEquals("SUB-A", p.text("/$root/$dir/P/S/sub/a.txt"))
+        assertTrue("harus ditolak: $outcome", outcome.contains("Tidak bisa menimpa"))
+    }
+
+    @Test
+    fun kf34M1MoveOverwriteOntoAliasOfSourceSubfolderIsRefused() = m1(TransferOperation.MOVE, "m1m")
+
+    @Test
+    fun kf34M1CopyOverwriteOntoAliasOfSourceSubfolderIsRefused() = m1(TransferOperation.COPY, "m1c")
+
+    /** Anak merge berupa alias TERLIHAT ke root sumber / ke anak sumber sendiri: ditolak (M-1 per tingkat). */
+    private fun childAlias(dir: String, op: TransferOperation) = runBlocking {
+        val p = provider()
+        assertTrue(p.connect().isSuccess)
+        val s = p.entry("/$root/$dir/P/S")
+        val c = p.entry("/$root/$dir/D/S/c")
+        println("[SMB-IT] $dir S: ${fid(s)} | D/S/c(alias): ${fid(c)}")
+        val outcome = runEngine(p, op, s, "/$root/$dir/D", dir)
+        // MOVE: a.txt (anak sah) sudah dipindah ke D/S lebih dulu; COPY: masih di sumber. Isi harus tetap ROOT-A (tak tertimpa C-A).
+        val aPath = if (p.exists("/$root/$dir/P/S/a.txt")) "/$root/$dir/P/S/a.txt" else "/$root/$dir/D/S/a.txt"
+        assertEquals("a.txt tak tertimpa isi c/a.txt", "ROOT-A", p.text(aPath))
+        assertEquals("c/a.txt tak ter-truncate", "C-A", p.text("/$root/$dir/P/S/c/a.txt"))
+        assertTrue("anak c harus ditolak: $outcome", outcome.contains("Tidak bisa menimpa") && outcome.contains("'c'"))
+        assertTrue("sumber tak dihapus", p.exists("/$root/$dir/P/S/c/a.txt"))
+    }
+
+    @Test
+    fun kf34ChildMergeThroughVisibleAliasToSourceRootIsRefused() = childAlias("m3root", TransferOperation.MOVE)
+
+    @Test
+    fun kf34ChildMergeThroughVisibleAliasToOwnChildIsRefused() = childAlias("m3self", TransferOperation.COPY)
+
+    @Test
+    fun kf34LegitimateChildMergeStillWorks() = runBlocking {
+        val p = provider()
+        assertTrue(p.connect().isSuccess)
+        val outcome = runEngine(p, TransferOperation.MOVE, p.entry("/$root/m4/P/S"), "/$root/m4/D", "m4")
+        assertEquals("errors=[] transferred=2", outcome)
+        assertEquals("NEW-A", p.text("/$root/m4/D/S/a.txt"))
+        assertEquals("NEW-CA", p.text("/$root/m4/D/S/c/a.txt"))
+        assertEquals("ZZ", p.text("/$root/m4/D/S/z.txt"))
+        assertEquals("KEEP", p.text("/$root/m4/D/S/c/keep.txt"))
+        assertTrue(!p.exists("/$root/m4/P/S"))
+    }
+
+    /** Samba case-insensitive: paste ke folder yang sama dengan huruf beda ditolak dengan pesan jelas, data utuh. */
+    @Test
+    fun kf34PasteOntoSameFolderDifferingOnlyInCaseIsRefusedClearly() = runBlocking {
+        val p = provider()
+        assertTrue(p.connect().isSuccess)
+        for ((name, op) in listOf("foo" to TransferOperation.COPY, "f.txt" to TransferOperation.MOVE)) {
+            val outcome = runEngine(p, op, p.entry("/$root/cs1/dir/$name"), "/$root/cs1/DIR", "cs1-$name")
+            assertTrue("pesan jelas: $outcome", outcome.contains("beda huruf besar/kecil"))
+        }
+        assertEquals("X", p.text("/$root/cs1/dir/foo/x.txt"))
+        assertEquals("F", p.text("/$root/cs1/dir/f.txt"))
+    }
+
+    /** Ronde fix 2: anak sumber 'Docs'/'Pics' vs tujuan 'docs'/'pics' (Samba case-insensitive) HARUS merge sah, bukan ditolak. */
+    @Test
+    fun kf34MergeChildDifferingOnlyInCaseFromDestChildWorks() = runBlocking {
+        val p = provider()
+        assertTrue(p.connect().isSuccess)
+        val outcome = runEngine(p, TransferOperation.MOVE, p.entry("/$root/cm/P/S"), "/$root/cm/D", "cm")
+        assertTrue(outcome, outcome.startsWith("errors=[]"))
+        assertEquals("NEW-A", p.text("/$root/cm/D/S/docs/a.txt"))
+        assertEquals("KEEP", p.text("/$root/cm/D/S/docs/keep.txt"))
+        assertEquals("NEW-B", p.text("/$root/cm/D/S/pics/b.txt"))
+        assertTrue(!p.exists("/$root/cm/P/S"))
     }
 }

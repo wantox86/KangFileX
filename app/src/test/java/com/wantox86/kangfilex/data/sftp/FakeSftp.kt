@@ -71,6 +71,8 @@ class FakeSftpChannel(
     var forcedSize: Long? = null
     var sizeThrows: Throwable? = null
     var writeThrows: IOException? = null
+    /** `stat` path ini selalu gagal dengan IOException non-koneksi (uji fail-closed `existsStrict`). */
+    val failStatPaths = mutableSetOf<String>()
 
     private fun check(op: String) {
         fs.ops.add(op)
@@ -91,6 +93,7 @@ class FakeSftpChannel(
 
     override fun stat(path: String): SftpEntry? {
         check("stat $path")
+        if (path in failStatPaths) throw IOException("izin ditolak")
         val n = fs.nodes[path] ?: return null
         return SftpEntry(path.substringAfterLast('/'), n.isDir, n.symlink, n.data.size.toLong(), 0L)
     }

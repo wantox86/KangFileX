@@ -43,6 +43,16 @@ import kotlin.coroutines.coroutineContext
  *   berbeda bila induknya terbukti berbeda).
  *   Keterbatasan: server dengan FileId tak unik bisa memicu penolakan palsu; COPY `S -> L` (`L -> S`) menghasilkan `S/S`
  *   satu tingkat (tak tak-berujung karena rencana dibuat sebelum menulis).
+ *   (c) KF-34: anak merge yang ADA di server (`existsStrict`) tetapi tak tampil di listing induk (`existing == null`:
+ *   listing gagal atau symlink disembunyikan parser) tak punya FileId untuk M-1; identitasnya dibuktikan lewat path
+ *   kanonis, bila tak bisa -> ditolak per-item (fail-closed, folder itu tak disentuh). Folder yang sungguh tak ada
+ *   (existsStrict=false) tetap dibuat/ditulis seperti biasa. Cek folder akar tujuan juga `existsStrict` (galat jaringan
+ *   menghentikan transfer sebelum menulis; flag "dibuat engine" tak pernah true untuk folder lama). Tujuan yang HANYA
+ *   beda huruf besar/kecil dari sumber di provider case-insensitive (SMB) ditolak dengan pesan khusus (fail-safe: tak
+ *   pernah dilaporkan sukses karena klaim case-insensitive provider tak bisa dibuktikan).
+ *   Keterbatasan yang DIKETAHUI dan sengaja tidak diubah: hardlink Local/SFTP tidak tercakup; COPY ke alias menghasilkan
+ *   `S/S` sekali (terbatas); rename SMB di server sebagai operasi atomik tak dicakup pemeriksaan ini; FileId tak unik
+ *   menolak merge yang sah (fail-safe); symlink yang tak terlihat dari listing mana pun tak bisa dideteksi klien.
  */
 class TransferEngine(
     private val sourceProvider: VfsProvider,
@@ -150,8 +160,22 @@ class TransferEngine(
             destIdsVerified = treeKnown && destWalkIds.isNotEmpty()
         }
 
+        // existsStrict (fail-closed): galat jaringan = tak diketahui, BUKAN "belum ada". `exists` biasa menelan galat
+        // lalu mengira folder lama sebagai baru sehingga flag rootCreatedByEngine bisa salah true (folder lama dibuang).
         var rootCreatedByEngine = false
-        if (!destProvider.exists(destDir)) {
+        var createdIntermediates = 0
+        val rootExists = try {
+            destProvider.existsStrict(destDir)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (cause: Throwable) {
+            throw TransferException(
+                "Folder tujuan tidak bisa diperiksa (galat jaringan); dihentikan sebelum ada yang ditulis, coba lagi",
+                cause
+            )
+        }
+        if (!rootExists) {
+            createdIntermediates = countMissingAncestors(destDir)
             destProvider.createDirectory(destDir).getOrElse { cause ->
                 throw TransferException("Gagal membuat direktori tujuan", cause)
             }
@@ -194,9 +218,11 @@ class TransferEngine(
                 false
             }
             if (!removed) {
+                session.errors.add(leftoverRootMessage(destDir, createdIntermediates))
+            } else if (createdIntermediates > 0) {
                 session.errors.add(
-                    "Folder tujuan '${safeDisplayName(ConflictResolver.fileName(destDir))}' yang baru dibuat tersisa " +
-                        "(kosong), hapus manual"
+                    "$createdIntermediates folder perantara di atas '${safeDisplayName(ConflictResolver.fileName(destDir))}' " +
+                        "juga baru dibuat transfer ini dan tidak dibuang otomatis; hapus manual bila tak diperlukan"
                 )
             }
         }
@@ -220,6 +246,55 @@ class TransferEngine(
         val a = if (ignoreCase) ancestor.lowercase() else ancestor
         if (c == a) return true
         return if (a == "/") c.startsWith("/") && c != "/" else c.startsWith("$a/")
+    }
+
+    /**
+     * Jumlah folder leluhur [destDir] yang belum ada (akan ikut dibuat `createDirectory` berlapis). Best effort:
+     * galat saat memeriksa menghentikan hitungan (hanya dipakai untuk pesan jujur, bukan untuk keputusan keamanan).
+     */
+    private suspend fun countMissingAncestors(destDir: String): Int {
+        var count = 0
+        var parent = ConflictResolver.parentPath(destDir)
+        var guard = 0
+        while (parent.isNotEmpty() && parent != "/" && guard++ < MAX_RECURSION_DEPTH) {
+            val present = try {
+                destProvider.existsStrict(parent)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                return count
+            }
+            if (present) break
+            count++
+            parent = ConflictResolver.parentPath(parent)
+        }
+        return count
+    }
+
+    /**
+     * Pesan jujur saat folder akar tujuan yang baru dibuat engine gagal dibuang: klaim "kosong" hanya bila listing
+     * membuktikannya; bila ada isi atau tak bisa diperiksa, katakan itu. Folder perantara dilaporkan terpisah.
+     */
+    private suspend fun leftoverRootMessage(destDir: String, intermediates: Int): String {
+        val shown = safeDisplayName(ConflictResolver.fileName(destDir))
+        val listing = try {
+            destProvider.listFiles(destDir).getOrNull()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            null
+        }
+        val base = when {
+            listing == null ->
+                "Folder tujuan '$shown' yang baru dibuat tidak bisa dibuang dan tersisa (isinya tak bisa diperiksa), periksa dan hapus manual"
+            listing.isEmpty() -> "Folder tujuan '$shown' yang baru dibuat tersisa (kosong), hapus manual"
+            else -> "Folder tujuan '$shown' yang baru dibuat tidak bisa dibuang karena ada isinya (${listing.size} entri), periksa manual"
+        }
+        return if (intermediates > 0) {
+            "$base; $intermediates folder perantara di atasnya juga baru dibuat dan tidak dibuang otomatis"
+        } else {
+            base
+        }
     }
 
     /** Path kanonis dari provider, atau `null` bila tak diketahui (lihat [VfsProvider.canonicalPathOrNull]). */
@@ -365,9 +440,16 @@ class TransferEngine(
         val targetName = ConflictResolver.fileName(destPath)
         val normalizedDest = ConflictResolver.normalizePath(destPath)
         if (parent.isEmpty()) return null
-        return destProvider.listFiles(parent).getOrNull()?.firstOrNull { item ->
+        val ci = destProvider.caseInsensitive
+        val listing = destProvider.listFiles(parent).getOrNull() ?: return null
+        val exact = listing.firstOrNull { item ->
             ConflictResolver.normalizePath(item.path) == normalizedDest || item.name == targetName
         }
+        if (exact != null || !ci) return exact
+        // Provider case-insensitive (SMB): existsStrict tak membedakan huruf, jadi entri 'docs' di listing adalah
+        // tujuan sah untuk 'Docs'. Tanpa ini anak merge salah dianggap "tersembunyi" (false positive backstop KF-34).
+        val lower = targetName.lowercase(Locale.ROOT)
+        return listing.firstOrNull { it.name.lowercase(Locale.ROOT) == lower }
     }
 
     private suspend fun verifyDestinationFile(
@@ -570,14 +652,22 @@ class TransferEngine(
                             emitProgress(currentFileName = source.name, force = true)
                             return false
                         }
+                        val destNorm = ConflictResolver.normalizePath(initialDestPath)
+                        val srcNorm = ConflictResolver.normalizePath(source.path)
+                        val exactSame = destNorm == srcNorm
+                        // Server SMB tak membedakan huruf besar/kecil: tujuan yang hanya beda huruf dari sumber ADALAH
+                        // sumber itu sendiri. Tetap ditolak (fail-safe; tak pernah dilaporkan "berhasil" karena
+                        // provider bisa saja salah mengklaim case-insensitive) tetapi dengan pesan yang jelas.
+                        val caseOnlySame = !exactSame && destProvider.caseInsensitive &&
+                            destNorm.equals(srcNorm, ignoreCase = true)
                         // M-1: folder tujuan yang sudah ada tak boleh beridentitas sama dengan folder mana pun di pohon
                         // sumber (alias ke S/sub, dst). Berlaku di semua tingkat (listing induk sudah dibaca di atas).
                         if (sameProvider && source.isDirectory && existing != null && existing.isDirectory &&
-                            existing.hasKnownFileId && existing.fileId in sourceTreeIds &&
-                            ConflictResolver.normalizePath(initialDestPath) != ConflictResolver.normalizePath(source.path)
+                            existing.hasKnownFileId && existing.fileId in sourceTreeIds && !exactSame
                         ) {
                             errors.add(
-                                "Tidak bisa menimpa '${safeDisplayName(source.name)}': folder tujuan sama dengan/di dalam folder sumber " +
+                                if (caseOnlySame) caseOnlyRefusal(source.name)
+                                else "Tidak bisa menimpa '${safeDisplayName(source.name)}': folder tujuan sama dengan/di dalam folder sumber " +
                                     "(alias server atau FileId tak unik). Tidak ada yang ditulis; pilih tujuan lain"
                             )
                             filesCompleted += entry.totalFileCount
@@ -585,17 +675,27 @@ class TransferEngine(
                             emitProgress(currentFileName = source.name, force = true)
                             return false
                         }
-                        // Hanya tingkat atas: anak merge dianggap berbeda bila induknya terbukti berbeda
-                        // (tidak berlaku bila induk alias ke dalam sumber: ditangkap cek treeIds di atas).
-                        if (sameProvider && allowFastPathMove &&
-                            ConflictResolver.normalizePath(initialDestPath) != ConflictResolver.normalizePath(source.path)
-                        ) {
+                        // Cek identitas: tingkat atas selalu (anak merge dianggap berbeda bila induknya terbukti
+                        // berbeda). Backstop anak merge (ronde 5, KF-34): folder yang ADA di server (existsStrict) tetapi
+                        // tak tampil di listing induk (existing == null: listing gagal atau symlink disembunyikan
+                        // parser) tak bisa dicek FileId-nya (M-1 melewatinya) -> buktikan identitas lewat kanonis, bila
+                        // tak bisa tolak fail-closed. Folder yang sungguh tak ada tak sampai sini (destExists=false).
+                        val hiddenChildDir = sameProvider && source.isDirectory && existing == null && !allowFastPathMove
+                        if (sameProvider && (allowFastPathMove || hiddenChildDir) && !exactSame) {
                             val identity = identityOf(source, existing, initialDestPath)
                             if (identity != Identity.DIFFERENT) {
                                 errors.add(
-                                    "Tidak bisa menimpa '${safeDisplayName(source.name)}': tujuan mungkin sama dengan sumber " +
-                                        "(alias di server) atau tak bisa dipastikan berbeda. Tidak ada yang ditulis; " +
-                                        "bila memang file/folder yang sama persis, pilih Lewati"
+                                    when {
+                                        caseOnlySame -> caseOnlyRefusal(source.name)
+                                        hiddenChildDir ->
+                                            "Tidak bisa menggabungkan folder '${safeDisplayName(source.name)}': tujuannya ada di server " +
+                                                "tetapi tak tampil di listing (listing gagal atau symlink/alias tersembunyi), jadi tak bisa " +
+                                                "dipastikan bukan bagian dari sumber. Folder ini tidak disentuh; pilih tujuan lain"
+                                        else ->
+                                            "Tidak bisa menimpa '${safeDisplayName(source.name)}': tujuan mungkin sama dengan sumber " +
+                                                "(alias di server) atau tak bisa dipastikan berbeda. Tidak ada yang ditulis; " +
+                                                "bila memang file/folder yang sama persis, pilih Lewati"
+                                    }
                                 )
                                 filesCompleted += entry.totalFileCount
                                 progressBytes += entry.totalByteSize
@@ -762,6 +862,11 @@ class TransferEngine(
             }
             return emptyList()
         }
+
+        private fun caseOnlyRefusal(name: String): String =
+            "Tidak bisa menimpa '${safeDisplayName(name)}': tujuan hanya beda huruf besar/kecil dari sumber " +
+                "(server SMB umumnya tak membedakannya, jadi kemungkinan ini file/folder yang sama). " +
+                "Tidak ada yang ditulis; pilih Lewati"
 
         private suspend fun listOrNull(provider: VfsProvider, path: String): List<VfsFile>? =
             try {

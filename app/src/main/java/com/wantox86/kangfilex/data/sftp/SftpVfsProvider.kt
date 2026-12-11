@@ -214,6 +214,17 @@ class SftpVfsProvider(
         }
     }
 
+    /**
+     * Fail-closed (KF-34): `stat` null (SSH_FX_NO_SUCH_FILE) = `false`; galat koneksi/IO/izin dilempar (dipetakan
+     * provider seperti operasi lain), BUKAN dianggap "tidak ada" seperti [exists].
+     */
+    override suspend fun existsStrict(path: String): Boolean {
+        if (closed.get()) throw java.io.IOException("Koneksi SFTP sudah ditutup")
+        val normalized = normalizePath(path)
+        if (normalized == "/") return true
+        return withControl { ch -> ch.stat(normalized) != null }
+    }
+
     override fun toString(): String = "SftpVfsProvider(providerId=$providerId, uri=${config.displayUri()})"
 
     private fun deleteRecursively(ch: SftpChannel, dir: String, depth: Int) {
