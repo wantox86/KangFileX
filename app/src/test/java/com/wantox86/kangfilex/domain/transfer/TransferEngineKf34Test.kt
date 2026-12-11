@@ -248,4 +248,46 @@ class TransferEngineKf34Test {
         assertTrue(result.errors.toString(), result.errors.isEmpty())
         assertEquals("SRC-X", String(p.nodes["/A/foo/x.txt"]!!))
     }
+
+    // ------------------------------------------------------------------ Ronde fix 2: false positive case-insensitive
+
+    /** Listing sumber menampilkan nama berhuruf campur ('Docs'), listing tujuan 'docs' (kunci fake selalu huruf kecil). */
+    private fun cased(base: Samba, parent: String, renames: Map<String, String>) = object : VfsProvider by base {
+        override suspend fun listFiles(path: String): Result<List<VfsFile>> =
+            base.listFiles(path).map { l ->
+                if (path.lowercase() != parent) l
+                else l.map { f -> renames[f.name]?.let { f.copy(name = it, path = f.path.removeSuffix(f.name) + it) } ?: f }
+            }
+    }
+
+    @Test
+    fun mergeChildDifferingOnlyInCaseFromVisibleDestChildOnCaseInsensitiveServerWorks() = runTest {
+        for (op in listOf(TransferOperation.COPY, TransferOperation.MOVE)) {
+            val base = Samba(emptyMap(), withIds = true, ci = true).apply {
+                dir("/p"); dir("/p/s"); dir("/p/s/docs"); file("/p/s/docs/a.txt", "NEW")
+                dir("/p/s/pics"); file("/p/s/pics/b.txt", "NEW-B")
+                dir("/d"); dir("/d/s"); dir("/d/s/docs"); file("/d/s/docs/a.txt", "old"); file("/d/s/docs/keep.txt", "KEEP")
+                dir("/d/s/pics"); file("/d/s/pics/b.txt", "old-b")
+            }
+            val p = cased(base, "/p/s", mapOf("docs" to "Docs", "pics" to "PICS"))
+            val result = engine(p).execute(TransferRequest("j", op, listOf(entry(p, "/p/s")), "/d"), onConflict = overwrite)
+            assertTrue("$op: ${result.errors}", result.errors.isEmpty())
+            assertEquals("NEW", String(base.nodes["/d/s/docs/a.txt"]!!))
+            assertEquals("KEEP", String(base.nodes["/d/s/docs/keep.txt"]!!))
+            assertEquals("NEW-B", String(base.nodes["/d/s/pics/b.txt"]!!))
+            if (op == TransferOperation.MOVE) assertFalse(base.nodes.containsKey("/p/s"))
+        }
+    }
+
+    @Test
+    fun hiddenAliasChildStillRefusedOnCaseInsensitiveServer() = runTest {
+        val p = Samba(mapOf("/d/s/c" to "/p/s"), withIds = true, ci = true, hidden = setOf("/d/s/c")).apply {
+            dir("/p"); dir("/p/s"); file("/p/s/a.txt", "ROOT-A"); dir("/p/s/c"); file("/p/s/c/a.txt", "C-A")
+            dir("/d"); dir("/d/s"); file("/d/s/z.txt", "ZZ")
+        }
+        val result = engine(p).execute(TransferRequest("j", TransferOperation.COPY, listOf(entry(p, "/p/s")), "/d"), onConflict = overwrite)
+        assertEquals("ROOT-A", String(p.nodes["/p/s/a.txt"]!!))
+        assertTrue(p.writes.none { it.contains("/p/s") })
+        assertTrue(result.errors.toString(), result.errors.any { it.contains("tak tampil di listing") })
+    }
 }

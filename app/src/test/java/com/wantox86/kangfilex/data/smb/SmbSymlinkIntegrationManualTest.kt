@@ -36,6 +36,7 @@ import org.junit.Test
  * ROOT/m3root/P/S/{a.txt="ROOT-A",c/a.txt="C-A"}  D/S/z.txt  D/S/c -> ../../P/S           (KF-34: anak merge = alias ke root sumber)
  * ROOT/m3self/(sama)                                          D/S/c -> ../../P/S/c         (KF-34: anak merge = alias ke anak sumber sendiri)
  * ROOT/m4/P/S/{a.txt,c/a.txt}  ROOT/m4/D/S/{z.txt,c/{a.txt(lama),keep.txt}}               (KF-34 sanity: merge anak sah)
+ * ROOT/cm/P/S/{Docs/a.txt,Pics/b.txt}  ROOT/cm/D/S/{docs/{a.txt,keep.txt},pics/b.txt}        (KF-34 ronde 2: merge anak beda huruf)
  * ROOT/cs1/dir/{foo/x.txt,f.txt}                                                         (KF-34: paste beda huruf besar/kecil: dir vs DIR)
  * ```
  * Server uji: `dperson/samba` dengan VOLUME DOCKER BIASA, `vfs objects` kosong, `follow symlinks = yes`, `wide links` default.
@@ -297,5 +298,18 @@ class SmbSymlinkIntegrationManualTest {
         }
         assertEquals("X", p.text("/$root/cs1/dir/foo/x.txt"))
         assertEquals("F", p.text("/$root/cs1/dir/f.txt"))
+    }
+
+    /** Ronde fix 2: anak sumber 'Docs'/'Pics' vs tujuan 'docs'/'pics' (Samba case-insensitive) HARUS merge sah, bukan ditolak. */
+    @Test
+    fun kf34MergeChildDifferingOnlyInCaseFromDestChildWorks() = runBlocking {
+        val p = provider()
+        assertTrue(p.connect().isSuccess)
+        val outcome = runEngine(p, TransferOperation.MOVE, p.entry("/$root/cm/P/S"), "/$root/cm/D", "cm")
+        assertTrue(outcome, outcome.startsWith("errors=[]"))
+        assertEquals("NEW-A", p.text("/$root/cm/D/S/docs/a.txt"))
+        assertEquals("KEEP", p.text("/$root/cm/D/S/docs/keep.txt"))
+        assertEquals("NEW-B", p.text("/$root/cm/D/S/pics/b.txt"))
+        assertTrue(!p.exists("/$root/cm/P/S"))
     }
 }

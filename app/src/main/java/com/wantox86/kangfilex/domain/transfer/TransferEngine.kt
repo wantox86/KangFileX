@@ -440,9 +440,16 @@ class TransferEngine(
         val targetName = ConflictResolver.fileName(destPath)
         val normalizedDest = ConflictResolver.normalizePath(destPath)
         if (parent.isEmpty()) return null
-        return destProvider.listFiles(parent).getOrNull()?.firstOrNull { item ->
+        val ci = destProvider.caseInsensitive
+        val listing = destProvider.listFiles(parent).getOrNull() ?: return null
+        val exact = listing.firstOrNull { item ->
             ConflictResolver.normalizePath(item.path) == normalizedDest || item.name == targetName
         }
+        if (exact != null || !ci) return exact
+        // Provider case-insensitive (SMB): existsStrict tak membedakan huruf, jadi entri 'docs' di listing adalah
+        // tujuan sah untuk 'Docs'. Tanpa ini anak merge salah dianggap "tersembunyi" (false positive backstop KF-34).
+        val lower = targetName.lowercase(Locale.ROOT)
+        return listing.firstOrNull { it.name.lowercase(Locale.ROOT) == lower }
     }
 
     private suspend fun verifyDestinationFile(
@@ -858,7 +865,8 @@ class TransferEngine(
 
         private fun caseOnlyRefusal(name: String): String =
             "Tidak bisa menimpa '${safeDisplayName(name)}': tujuan hanya beda huruf besar/kecil dari sumber " +
-                "(server tak membedakannya, jadi ini file/folder yang sama). Tidak ada yang ditulis; pilih Lewati"
+                "(server SMB umumnya tak membedakannya, jadi kemungkinan ini file/folder yang sama). " +
+                "Tidak ada yang ditulis; pilih Lewati"
 
         private suspend fun listOrNull(provider: VfsProvider, path: String): List<VfsFile>? =
             try {
