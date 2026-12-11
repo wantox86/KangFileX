@@ -25,8 +25,16 @@ import java.io.OutputStream
  */
 class TransferEngineSambaAliasRound4Test {
 
-    private class Samba(val aliases: Map<String, String>, val withIds: Boolean) : VfsProvider {
+    internal class Samba(
+        val aliases: Map<String, String>,
+        val withIds: Boolean,
+        /** Meniru SMB case-insensitive: path diselesaikan dalam huruf kecil (kunci node HARUS huruf kecil). */
+        val ci: Boolean = false,
+        /** Path alias yang disembunyikan dari listing induk (symlink tak terlihat parser) tetapi `exists` true. */
+        val hidden: Set<String> = emptySet()
+    ) : VfsProvider {
         override val providerId = "samba"
+        override val caseInsensitive: Boolean get() = ci
         val nodes = linkedMapOf<String, ByteArray?>("/" to null)
         private val idOf = HashMap<String, Long>()
         private var nextId = 100L
@@ -36,7 +44,8 @@ class TransferEngineSambaAliasRound4Test {
         fun file(p: String, text: String) { nodes[p] = text.toByteArray(); idOf.getOrPut(p) { nextId++ } }
 
         fun real(path: String): String {
-            val n = path.trimEnd('/').ifEmpty { "/" }
+            val n0 = path.trimEnd('/').ifEmpty { "/" }
+            val n = if (ci) n0.lowercase() else n0
             for ((a, r) in aliases) {
                 if (n == a) return r
                 if (n.startsWith("$a/")) return r + n.removePrefix(a)
@@ -65,6 +74,7 @@ class TransferEngineSambaAliasRound4Test {
                 .map { (k, v) -> vf("$shown/${k.removePrefix(prefix)}", v == null, v) }
             val parent = if (path == "/") "/" else path.trimEnd('/')
             val aliasEntries = aliases.keys
+                .filter { it !in hidden }
                 .filter { it.substringBeforeLast('/').ifEmpty { "/" } == parent }
                 .map { vf("$shown/${it.substringAfterLast('/')}", true, null) }
             return Result.success(here + aliasEntries)
