@@ -160,7 +160,10 @@ class FtpOutputStream(
             if (start != 0L && System.nanoTime() - start > timeoutNanos && !aborted) {
                 stalled = true
                 aborted = true
-                runCatching { connection.abort() }
+                // abort bisa blocking (tutup soket TLS); jangan menahan watchdog stream lain.
+                Thread({ runCatching { connection.abort() } }, "ftp-write-abort")
+                    .apply { isDaemon = true }
+                    .start()
             }
         }, checkMs, checkMs, TimeUnit.MILLISECONDS)
     }

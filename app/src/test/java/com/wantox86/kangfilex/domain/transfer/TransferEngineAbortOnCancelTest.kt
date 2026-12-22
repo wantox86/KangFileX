@@ -49,7 +49,7 @@ class TransferEngineAbortOnCancelTest {
         override suspend fun exists(path: String) = true
     }
 
-    private class SinkDest : VfsProvider {
+    private class SinkDest(private val hangDelete: Boolean = false) : VfsProvider {
         override val providerId = "dst"
         val deletes = AtomicInteger()
         override suspend fun connect() = Result.success(Unit)
@@ -61,7 +61,11 @@ class TransferEngineAbortOnCancelTest {
             override fun write(b: Int) {}
         }
         override suspend fun createDirectory(path: String) = Result.success(Unit)
-        override suspend fun delete(path: String, recursive: Boolean): Result<Unit> { deletes.incrementAndGet(); return Result.success(Unit) }
+        override suspend fun delete(path: String, recursive: Boolean): Result<Unit> {
+            deletes.incrementAndGet()
+            if (hangDelete) kotlinx.coroutines.delay(Long.MAX_VALUE) // server mati: delete menggantung
+            return Result.success(Unit)
+        }
         override suspend fun rename(oldPath: String, newPath: String) = Result.success(Unit)
         override suspend fun exists(path: String) = path == "/dest"
     }
@@ -110,5 +114,34 @@ class TransferEngineAbortOnCancelTest {
         assertEquals(1000L, result.bytesTransferred)
         assertEquals(0, aborts.get())
         assertTrue(result.errors.isEmpty())
+    }
+
+    @Test(timeout = 30000)
+    fun cancelFinishesQuicklyWhenPartialCleanupHangsAndRecordsLeftover() = runBlocking {
+        val gate = CountDownLatch(1)
+        val src = StallingSource(gate, AtomicInteger())
+        val dst = SinkDest(hangDelete = true)
+        val engine = TransferEngine(
+            src, dst, ioDispatcher = Dispatchers.IO,
+            cleanupBackoffMs = listOf(10L), cleanupTimeoutMs = 500L
+        )
+        val file = VfsFile("a.bin", "/s/a.bin", false, 100L, 0L, "src")
+        val job = async(Dispatchers.Default) {
+            engine.execute(
+                TransferRequest("j", TransferOperation.COPY, listOf(file), "/dest")
+            ) { ConflictDecision(ConflictAction.OVERWRITE) }
+        }
+        assertTrue(src.entered.await(10, TimeUnit.SECONDS))
+        val t0 = System.nanoTime()
+        job.cancel()
+        try {
+            withTimeout(10_000) { job.await() }
+            throw AssertionError("Harus dibatalkan")
+        } catch (e: CancellationException) {
+        }
+        val ms = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - t0)
+        assertTrue("cancel harus selesai dalam batas cleanup, ms=$ms", ms < 5000)
+        assertEquals(1, engine.leftoverPartials.size)
+        assertTrue(engine.leftoverPartials[0].contains("/dest/a.bin"))
     }
 }

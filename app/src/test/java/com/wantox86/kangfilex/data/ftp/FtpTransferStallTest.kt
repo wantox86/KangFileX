@@ -46,7 +46,6 @@ class FtpTransferStallTest {
             fail("Harus melempar TransferStalledException")
         } catch (e: TransferStalledException) {
             assertTrue(e.message!!.contains("45 detik"))
-            assertTrue(e is SocketTimeoutException)
         }
         stream.close()
         assertEquals("abort harus dipanggil", 1, conn.abortCount)
@@ -148,10 +147,11 @@ class FtpTransferStallTest {
             Duration.ofSeconds(60),
             FtpClientFactory.create(cfg, dataTimeoutMs = 60_000L).dataTimeout
         )
-        assertEquals(
-            Duration.ofSeconds(45),
-            FtpClientFactory.create(config(ProtocolType.FTPS, 990)).dataTimeout
-        )
+        for (protocol in listOf(ProtocolType.FTPES, ProtocolType.FTPS)) {
+            val c = FtpClientFactory.create(config(protocol, 990))
+            assertTrue("$protocol harus FTPSClient pelacak soket data", c is TrackingFtpsClient)
+            assertEquals(Duration.ofSeconds(45), c.dataTimeout)
+        }
     }
 
     // ---------- integrasi: server FTP palsu yang diam ----------

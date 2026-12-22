@@ -15,6 +15,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.FileNotFoundException
 import java.nio.file.NoSuchFileException
 import java.util.Locale
@@ -57,14 +58,15 @@ import kotlin.coroutines.coroutineContext
  *   `S/S` sekali (terbatas); rename SMB di server sebagai operasi atomik tak dicakup pemeriksaan ini; FileId tak unik
  *   menolak merge yang sah (fail-safe); symlink yang tak terlihat dari listing mana pun tak bisa dideteksi klien.
  */
-@OptIn(InternalCoroutinesApi::class)
 class TransferEngine(
     private val sourceProvider: VfsProvider,
     private val destProvider: VfsProvider = sourceProvider,
     private val bufferSize: Int = DEFAULT_BUFFER_SIZE,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val nowMillis: () -> Long = System::currentTimeMillis,
-    private val cleanupBackoffMs: List<Long> = listOf(300L, 1000L, 2000L)
+    private val cleanupBackoffMs: List<Long> = listOf(300L, 1000L, 2000L),
+    /** Batas total waktu menghapus file parsial; lewat batas dicatat sebagai leftover supaya Cancel tidak menggantung. */
+    private val cleanupTimeoutMs: Long = DEFAULT_CLEANUP_TIMEOUT_MS
 ) {
 
     private val _leftoverPartials = CopyOnWriteArrayList<String>()
@@ -474,6 +476,15 @@ class TransferEngine(
      * Mengembalikan `true` jika file berhasil dihapus atau sudah tidak ada di tujuan.
      */
     private suspend fun cleanupPartial(destFilePath: String, displayName: String): Boolean {
+        // Server mati total: delete bisa menunggu timeout kontrol berlapis (puluhan detik x percobaan).
+        // Batasi total waktu; bila lewat, catat sebagai file parsial tertinggal.
+        val done = withTimeoutOrNull(cleanupTimeoutMs.coerceAtLeast(1L)) { cleanupPartialAttempts(destFilePath) }
+        if (done == true) return true
+        _leftoverPartials.add("$displayName ($destFilePath)")
+        return false
+    }
+
+    private suspend fun cleanupPartialAttempts(destFilePath: String): Boolean {
         val maxAttempts = 1 + cleanupBackoffMs.size
         for (attempt in 0 until maxAttempts) {
             val outcome: Result<Unit> = try {
@@ -496,7 +507,6 @@ class TransferEngine(
                 delay(cleanupBackoffMs[attempt].coerceAtLeast(0L))
             }
         }
-        _leftoverPartials.add("$displayName ($destFilePath)")
         return false
     }
 
@@ -974,6 +984,7 @@ class TransferEngine(
          * file tujuan (termasuk isi lamanya) akan dihapus bersama sisa parsial sesuai spesifikasi
          * penghapusan file parsial.
          */
+        @OptIn(InternalCoroutinesApi::class)
         private suspend fun processFile(
             source: VfsFile,
             destFilePath: String,
@@ -1135,6 +1146,7 @@ class TransferEngine(
 
     companion object {
         const val DEFAULT_BUFFER_SIZE: Int = 128 * 1024
+        const val DEFAULT_CLEANUP_TIMEOUT_MS: Long = 12_000L
         private const val PROGRESS_THROTTLE_MS: Long = 100L
         const val MAX_RECURSION_DEPTH: Int = RecursionLimits.MAX_DEPTH
     }
