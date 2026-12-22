@@ -10,6 +10,10 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.job
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -474,12 +478,27 @@ class TransferEngine(
     /**
      * Menghapus file parsial di tujuan dengan retry + backoff di dalam konteks NonCancellable.
      * Mengembalikan `true` jika file berhasil dihapus atau sudah tidak ada di tujuan.
+     *
+     * Total waktu dibatasi [cleanupTimeoutMs]. Karena I/O kontrol FTP blocking (tidak peka pembatalan coroutine),
+     * saat batas habis [VfsProvider.abortInFlightOperations] dipanggil agar thread yang masih memegang koneksi
+     * kontrol/mutex provider langsung gagal dan mutex terlepas; operasi tujuan berikutnya membuka koneksi baru.
+     * Selama jeda singkat itu operasi lain pada provider yang sama menunggu mutex. Hasil: file dicatat tertinggal.
      */
     private suspend fun cleanupPartial(destFilePath: String, displayName: String): Boolean {
         // Server mati total: delete bisa menunggu timeout kontrol berlapis (puluhan detik x percobaan).
         // Batasi total waktu; bila lewat, catat sebagai file parsial tertinggal.
-        val done = withTimeoutOrNull(cleanupTimeoutMs.coerceAtLeast(1L)) { cleanupPartialAttempts(destFilePath) }
+        // Attempts dijalankan di coroutine terpisah: withContext(ioDispatcher) pada provider bisa berjalan inline
+        // di thread pemanggil, dan I/O blocking di sana akan membuat withTimeout tak pernah sempat menembak.
+        val scope = CoroutineScope(ioDispatcher + SupervisorJob())
+        val attempts = scope.async { cleanupPartialAttempts(destFilePath) }
+        val done = try {
+            withTimeoutOrNull(cleanupTimeoutMs.coerceAtLeast(1L)) { attempts.await() }
+        } finally {
+            if (!attempts.isCompleted) attempts.cancel()
+            scope.cancel()
+        }
         if (done == true) return true
+        if (done == null) runCatching { destProvider.abortInFlightOperations() }
         _leftoverPartials.add("$displayName ($destFilePath)")
         return false
     }
