@@ -37,8 +37,23 @@ class FtpVfsProvider(
 
     private val closed = AtomicBoolean(false)
     private val controlMutex = Mutex()
+    @Volatile
     private var control: FtpConnection? = null
     private val dedicatedConnections = ConcurrentHashMap.newKeySet<FtpConnection>()
+
+    /** Naik tiap [abortInFlightOperations]; dipakai [withControl] agar tidak mengulang operasi yang sengaja diputus. */
+    private val abortEpoch = java.util.concurrent.atomic.AtomicInteger(0)
+
+    /**
+     * Putus paksa koneksi kontrol yang sedang dipakai (tanpa menunggu mutex): read blocking langsung gagal
+     * sehingga [controlMutex] terlepas cepat. Koneksi yang diputus ber-`isAlive() == false`, jadi operasi
+     * berikutnya di [withControl] membuka koneksi baru. Operasi yang diputus tidak di-retry.
+     */
+    override fun abortInFlightOperations() {
+        abortEpoch.incrementAndGet()
+        val conn = control ?: return
+        runCatching { conn.abort() }
+    }
 
     override suspend fun connect(): Result<Unit> = withContext(ioDispatcher) {
         runCatchingSafe {
@@ -235,6 +250,7 @@ class FtpVfsProvider(
         controlMutex.withLock {
             ensureOpen()
             var justReconnected = false
+            val epochAtStart = abortEpoch.get()
             val existing = control
             val active = if (existing != null && runCatching { existing.isAlive() }.getOrDefault(false)) {
                 existing
@@ -247,7 +263,9 @@ class FtpVfsProvider(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: IOException) {
-                if (!justReconnected && !closed.get() && isConnectionDrop(e)) {
+                if (abortEpoch.get() != epochAtStart) {
+                    throw e // sengaja diputus (batas waktu cleanup): jangan reconnect/ulang
+                } else if (!justReconnected && !closed.get() && isConnectionDrop(e)) {
                     val fresh = connectLocked()
                     block(fresh)
                 } else {

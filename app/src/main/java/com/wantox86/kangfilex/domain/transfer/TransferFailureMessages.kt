@@ -1,6 +1,7 @@
 package com.wantox86.kangfilex.domain.transfer
 
 import com.wantox86.kangfilex.domain.vfs.ConnectionErrorKind
+import com.wantox86.kangfilex.domain.vfs.TransferStalledException
 import com.wantox86.kangfilex.domain.vfs.UploadUnverifiedException
 import com.wantox86.kangfilex.domain.vfs.VfsConnectionException
 import java.io.EOFException
@@ -108,6 +109,10 @@ object TransferFailureMessages {
                     VfsConnectionException.defaultMessage(connectionError.kind)
                 }
             }
+        }
+
+        if (chain.any { it is TransferStalledException }) {
+            return sanitize(chain.first { it is TransferStalledException }.message.orEmpty())
         }
 
         if (chain.any(::isNetworkDisconnect)) {

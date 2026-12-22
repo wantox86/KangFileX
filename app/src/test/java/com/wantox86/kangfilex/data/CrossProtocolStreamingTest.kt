@@ -489,7 +489,9 @@ class CrossProtocolStreamingTest {
         // Tidak ada handle SMB atau koneksi data FTP yang bocor
         assertEquals(0, smbState.openHandleCount.get())
         assertEquals(0, ftpState.activeDataConnections.get())
-        assertEquals(ftpState.streamsOpenedCount.get(), ftpState.completePendingCount.get())
+        // KF-36: Cancel kini meng-abort stream FTP (async) sehingga completePendingCommand boleh dilewati
+        // (koneksi diputus paksa); yang penting tidak ada koneksi/handle bocor (diperiksa di atas/bawah).
+        assertTrue(ftpState.completePendingCount.get() <= ftpState.streamsOpenedCount.get())
 
         smb.disconnect()
         ftp.disconnect()

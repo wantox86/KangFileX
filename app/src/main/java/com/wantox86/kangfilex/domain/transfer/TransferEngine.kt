@@ -5,13 +5,21 @@ import com.wantox86.kangfilex.domain.vfs.EntryNames
 import com.wantox86.kangfilex.domain.vfs.RecursionLimits
 import com.wantox86.kangfilex.domain.vfs.UploadUnverifiedException
 import com.wantox86.kangfilex.domain.vfs.VfsProvider
+import com.wantox86.kangfilex.domain.vfs.AbortableStream
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.InternalCoroutinesApi
+import kotlinx.coroutines.job
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.FileNotFoundException
 import java.nio.file.NoSuchFileException
 import java.util.Locale
@@ -60,7 +68,9 @@ class TransferEngine(
     private val bufferSize: Int = DEFAULT_BUFFER_SIZE,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val nowMillis: () -> Long = System::currentTimeMillis,
-    private val cleanupBackoffMs: List<Long> = listOf(300L, 1000L, 2000L)
+    private val cleanupBackoffMs: List<Long> = listOf(300L, 1000L, 2000L),
+    /** Batas total waktu menghapus file parsial; lewat batas dicatat sebagai leftover supaya Cancel tidak menggantung. */
+    private val cleanupTimeoutMs: Long = DEFAULT_CLEANUP_TIMEOUT_MS
 ) {
 
     private val _leftoverPartials = CopyOnWriteArrayList<String>()
@@ -468,8 +478,32 @@ class TransferEngine(
     /**
      * Menghapus file parsial di tujuan dengan retry + backoff di dalam konteks NonCancellable.
      * Mengembalikan `true` jika file berhasil dihapus atau sudah tidak ada di tujuan.
+     *
+     * Total waktu dibatasi [cleanupTimeoutMs]. Karena I/O kontrol FTP blocking (tidak peka pembatalan coroutine),
+     * saat batas habis [VfsProvider.abortInFlightOperations] dipanggil agar thread yang masih memegang koneksi
+     * kontrol/mutex provider langsung gagal dan mutex terlepas; operasi tujuan berikutnya membuka koneksi baru.
+     * Selama jeda singkat itu operasi lain pada provider yang sama menunggu mutex. Hasil: file dicatat tertinggal.
      */
     private suspend fun cleanupPartial(destFilePath: String, displayName: String): Boolean {
+        // Server mati total: delete bisa menunggu timeout kontrol berlapis (puluhan detik x percobaan).
+        // Batasi total waktu; bila lewat, catat sebagai file parsial tertinggal.
+        // Attempts dijalankan di coroutine terpisah: withContext(ioDispatcher) pada provider bisa berjalan inline
+        // di thread pemanggil, dan I/O blocking di sana akan membuat withTimeout tak pernah sempat menembak.
+        val scope = CoroutineScope(ioDispatcher + SupervisorJob())
+        val attempts = scope.async { cleanupPartialAttempts(destFilePath) }
+        val done = try {
+            withTimeoutOrNull(cleanupTimeoutMs.coerceAtLeast(1L)) { attempts.await() }
+        } finally {
+            if (!attempts.isCompleted) attempts.cancel()
+            scope.cancel()
+        }
+        if (done == true) return true
+        if (done == null) runCatching { destProvider.abortInFlightOperations() }
+        _leftoverPartials.add("$displayName ($destFilePath)")
+        return false
+    }
+
+    private suspend fun cleanupPartialAttempts(destFilePath: String): Boolean {
         val maxAttempts = 1 + cleanupBackoffMs.size
         for (attempt in 0 until maxAttempts) {
             val outcome: Result<Unit> = try {
@@ -492,7 +526,6 @@ class TransferEngine(
                 delay(cleanupBackoffMs[attempt].coerceAtLeast(0L))
             }
         }
-        _leftoverPartials.add("$displayName ($destFilePath)")
         return false
     }
 
@@ -970,6 +1003,7 @@ class TransferEngine(
          * file tujuan (termasuk isi lamanya) akan dihapus bersama sisa parsial sesuai spesifikasi
          * penghapusan file parsial.
          */
+        @OptIn(InternalCoroutinesApi::class)
         private suspend fun processFile(
             source: VfsFile,
             destFilePath: String,
@@ -983,19 +1017,28 @@ class TransferEngine(
                     destProvider.openOutputStream(destFilePath, overwrite).use { output ->
                         outputOpened = true
                         val buffer = ByteArray(bufferSize)
-                        while (true) {
-                            coroutineContext.ensureActive()
-                            val read = input.read(buffer)
-                            if (read == -1) break
-                            coroutineContext.ensureActive()
-                            output.write(buffer, 0, read)
-                            val readLong = read.toLong()
-                            copiedBytesForFile += readLong
-                            transferredBytes += readLong
-                            progressBytes += readLong
-                            emitProgress(currentFileName = source.name, force = false)
+                        // Read/write soket yang menggantung tidak peka terhadap pembatalan coroutine;
+                        // saat dibatalkan, putus paksa stream yang mendukungnya supaya langsung lepas.
+                        val abortHandle = coroutineContext.job.invokeOnCompletion(onCancelling = true) { cause ->
+                            if (cause != null) abortInBackground(input, output)
                         }
-                        output.flush()
+                        try {
+                            while (true) {
+                                coroutineContext.ensureActive()
+                                val read = input.read(buffer)
+                                if (read == -1) break
+                                coroutineContext.ensureActive()
+                                output.write(buffer, 0, read)
+                                val readLong = read.toLong()
+                                copiedBytesForFile += readLong
+                                transferredBytes += readLong
+                                progressBytes += readLong
+                                emitProgress(currentFileName = source.name, force = false)
+                            }
+                            output.flush()
+                        } finally {
+                            abortHandle.dispose()
+                        }
                     }
                 }
             } catch (ce: CancellationException) {
@@ -1006,6 +1049,15 @@ class TransferEngine(
                 }
                 throw ce
             } catch (e: Exception) {
+                if (!coroutineContext.job.isActive) {
+                    // Exception I/O akibat abort paksa saat Cancel: perlakukan sebagai pembatalan, bukan kegagalan.
+                    if (outputOpened) {
+                        withContext(NonCancellable) {
+                            cleanupPartial(destFilePath, displayName)
+                        }
+                    }
+                    throw CancellationException("Transfer dibatalkan").apply { initCause(e) }
+                }
                 val unverified = findUploadUnverified(e)
                 var partialLeftBehind = false
                 if (outputOpened && unverified == null) {
@@ -1046,6 +1098,15 @@ class TransferEngine(
             filesCompleted++
             emitProgress(currentFileName = source.name, force = true)
             return true
+        }
+
+        /** Abort di thread terpisah: penutupan soket TLS bisa blocking dan Cancel dipanggil dari thread UI. */
+        private fun abortInBackground(vararg streams: Any) {
+            val targets = streams.filterIsInstance<AbortableStream>()
+            if (targets.isEmpty()) return
+            Thread({ targets.forEach { runCatching { it.abort() } } }, "transfer-abort")
+                .apply { isDaemon = true }
+                .start()
         }
 
         private suspend fun resolveConflictAction(
@@ -1104,6 +1165,7 @@ class TransferEngine(
 
     companion object {
         const val DEFAULT_BUFFER_SIZE: Int = 128 * 1024
+        const val DEFAULT_CLEANUP_TIMEOUT_MS: Long = 12_000L
         private const val PROGRESS_THROTTLE_MS: Long = 100L
         const val MAX_RECURSION_DEPTH: Int = RecursionLimits.MAX_DEPTH
     }

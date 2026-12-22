@@ -52,4 +52,12 @@ interface VfsProvider {
 
     /** `true` bila [countChildren] bisa menghasilkan nilai; `false` (default) = UI tak perlu menjadwalkan hitungan. */
     val supportsChildCounts: Boolean get() = false
+
+    /**
+     * Memutus paksa operasi blocking yang sedang berjalan pada koneksi bersama provider (mis. kontrol FTP
+     * yang menunggu server mati). Dipakai batas waktu cleanup agar thread blocking cepat gagal dan lock internal
+     * terlepas. Aman dipanggil dari thread mana pun, tanpa menunggu server. Operasi berikutnya membuka koneksi
+     * baru. Default: tidak melakukan apa-apa.
+     */
+    fun abortInFlightOperations() {}
 }

@@ -33,6 +33,7 @@ import java.security.cert.CertificateException
 import java.security.cert.CertificateExpiredException
 import java.security.cert.CertificateNotYetValidException
 import java.text.Normalizer
+import java.time.Duration
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
@@ -57,10 +58,29 @@ internal fun platformTrustManager(): X509TrustManager {
  * Subclass [FTPSClient] yang mencatat soket kanal data terakhir sehingga input soket TLS
  * dapat dikuras secara singkat sebelum ditutup pada akhir upload.
  */
-internal class TrackingFtpsClient(implicit: Boolean) : FTPSClient(implicit) {
+internal interface DataSocketHolder {
+    val lastDataSocket: Socket?
+}
+
+/** [FTPClient] polos yang mencatat soket kanal data terakhir agar bisa ditutup dari thread lain (abort). */
+internal class TrackingFtpClient : FTPClient(), DataSocketHolder {
 
     @Volatile
-    var lastDataSocket: Socket? = null
+    override var lastDataSocket: Socket? = null
+        private set
+
+    @Throws(IOException::class)
+    override fun _openDataConnection_(command: String, arg: String?): Socket? {
+        val socket = super._openDataConnection_(command, arg)
+        lastDataSocket = socket
+        return socket
+    }
+}
+
+internal class TrackingFtpsClient(implicit: Boolean) : FTPSClient(implicit), DataSocketHolder {
+
+    @Volatile
+    override var lastDataSocket: Socket? = null
         private set
 
     @Throws(IOException::class)
@@ -86,12 +106,13 @@ object FtpClientFactory {
      */
     fun create(
         config: ServerConfig,
-        baseTrustManager: X509TrustManager? = null
+        baseTrustManager: X509TrustManager? = null,
+        dataTimeoutMs: Long = FtpTimeouts.DEFAULT_DATA_TIMEOUT_MS
     ): FTPClient {
         val asciiHost = HostNames.toAscii(config.host.trim())
             ?: throw IllegalArgumentException("Host server tidak valid")
         val client: FTPClient = when (config.protocol) {
-            ProtocolType.FTP -> FTPClient()
+            ProtocolType.FTP -> TrackingFtpClient()
             ProtocolType.FTPES -> TrackingFtpsClient(false).apply {
                 trustManager = HostBoundTrustManager(
                     delegate = baseTrustManager ?: platformTrustManager(),
@@ -111,6 +132,8 @@ object FtpClientFactory {
         client.controlEncoding = "UTF-8"
         client.connectTimeout = CONNECT_TIMEOUT_MS
         client.defaultTimeout = DEFAULT_TIMEOUT_MS
+        // soTimeout soket data: tanpa ini read pada kanal data menunggu selamanya bila server mati tanpa RST.
+        client.setDataTimeout(Duration.ofMillis(dataTimeoutMs.coerceAtLeast(FtpTimeouts.MIN_DATA_TIMEOUT_MS)))
         if (config.passiveMode) {
             client.enterLocalPassiveMode()
         } else {
@@ -153,10 +176,14 @@ internal const val TLS_PROTOCOL_MISMATCH_MESSAGE =
     "Server tidak mendukung koneksi aman di port/protokol ini. Periksa tipe (FTP/FTPES/FTPS) dan port."
 
 class CommonsNetFtpConnector internal constructor(
-    private val baseTrustManager: X509TrustManager?
+    private val baseTrustManager: X509TrustManager?,
+    private val dataTimeoutMs: Long = FtpTimeouts.DEFAULT_DATA_TIMEOUT_MS
 ) : FtpConnector {
 
     constructor() : this(null)
+
+    /** Konektor dengan batas diam kanal data kustom (ms). */
+    constructor(dataTimeoutMs: Long) : this(null, dataTimeoutMs)
 
     override fun open(config: ServerConfig, secret: String?): FtpConnection {
         val rawHost = config.host.trim()
@@ -172,7 +199,7 @@ class CommonsNetFtpConnector internal constructor(
                 "Host server tidak valid"
             )
         val client = try {
-            FtpClientFactory.create(config, baseTrustManager)
+            FtpClientFactory.create(config, baseTrustManager, dataTimeoutMs)
         } catch (e: IllegalArgumentException) {
             throw VfsConnectionException(
                 ConnectionErrorKind.CONFIG_INVALID,
@@ -241,7 +268,7 @@ class CommonsNetFtpConnector internal constructor(
                 client.enterLocalActiveMode()
             }
 
-            return CommonsNetFtpConnection(client)
+            return CommonsNetFtpConnection(client, dataTimeoutMs.coerceAtLeast(FtpTimeouts.MIN_DATA_TIMEOUT_MS))
         } catch (e: Throwable) {
             runCatching {
                 if (client.isConnected) {
@@ -420,8 +447,24 @@ class CommonsNetFtpConnector internal constructor(
 }
 
 class CommonsNetFtpConnection(
-    private val client: FTPClient
+    private val client: FTPClient,
+    override val dataTimeoutMs: Long = FtpTimeouts.DEFAULT_DATA_TIMEOUT_MS
 ) : FtpConnection {
+
+    @Volatile
+    private var aborted = false
+
+    /**
+     * Putus paksa dari thread mana pun: tutup soket data (melepas read/write yang blocking), lalu
+     * soket kontrol, tanpa QUIT. Tiap langkah dibungkus runCatching karena race dengan thread yang
+     * sedang blocking bisa melempar apa saja; yang penting soket tertutup.
+     */
+    override fun abort() {
+        aborted = true
+        closed.set(true)
+        runCatching { (client as? DataSocketHolder)?.lastDataSocket?.close() }
+        runCatching { client.disconnect() }
+    }
 
     private val closed = AtomicBoolean(false)
     private var mlstSupportedCache: Boolean? = null
@@ -530,6 +573,7 @@ class CommonsNetFtpConnection(
     }
 
     override fun completePendingCommand(): Boolean {
+        if (aborted) throw IOException("Koneksi FTP diputus")
         return client.completePendingCommand()
     }
 
@@ -664,7 +708,7 @@ class CommonsNetFtpConnection(
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         runCatching {
-            if (client.isConnected) {
+            if (!aborted && client.isConnected) {
                 client.logout()
             }
         }
