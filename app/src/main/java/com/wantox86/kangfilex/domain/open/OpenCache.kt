@@ -39,9 +39,41 @@ class OpenCache(
     companion object {
         const val DEFAULT_TTL_MILLIS: Long = 24L * 60 * 60 * 1000
 
+        const val MAX_NAME_BYTES = 200
+        private const val MAX_EXT_BYTES = 32
+
+        /** Nama aman: tanpa pemisah path/karakter kontrol, maks [MAX_NAME_BYTES] byte UTF-8, ekstensi dipertahankan. */
         fun safeName(displayName: String): String {
-            val cleaned = displayName.replace('/', '_').replace('\\', '_').replace('\u0000', '_').trim()
-            return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") "file" else cleaned.take(200)
+            val sb = StringBuilder()
+            displayName.codePoints().forEach { cp ->
+                val bad = cp == '/'.code || cp == '\\'.code || Character.isISOControl(cp) ||
+                    Character.getType(cp) == Character.FORMAT.toInt() ||
+                    cp == 0x2028 || cp == 0x2029
+                sb.appendCodePoint(if (bad) '_'.code else cp)
+            }
+            val cleaned = sb.toString().trim()
+            if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") return "file"
+            if (utf8Len(cleaned) <= MAX_NAME_BYTES) return cleaned
+            val dot = cleaned.lastIndexOf('.')
+            var ext = if (dot > 0) cleaned.substring(dot) else ""
+            if (utf8Len(ext) > MAX_EXT_BYTES) ext = ""
+            val base = cleaned.substring(0, cleaned.length - ext.length)
+            val budget = MAX_NAME_BYTES - utf8Len(ext)
+            val out = StringBuilder()
+            var used = 0
+            var i = 0
+            while (i < base.length) {
+                val cp = base.codePointAt(i)
+                val n = utf8Len(String(Character.toChars(cp)))
+                if (used + n > budget) break
+                out.appendCodePoint(cp)
+                used += n
+                i += Character.charCount(cp)
+            }
+            val result = out.toString().trimEnd() + ext
+            return if (result.isEmpty() || result == ext && ext.isEmpty()) "file" else result
         }
+
+        private fun utf8Len(s: String) = s.toByteArray(Charsets.UTF_8).size
     }
 }

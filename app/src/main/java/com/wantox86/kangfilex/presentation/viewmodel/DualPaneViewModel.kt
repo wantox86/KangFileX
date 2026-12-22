@@ -60,6 +60,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -335,6 +336,8 @@ class DualPaneViewModel(
                 throw ce
             } catch (e: Exception) {
                 target?.let { t -> withContext(kotlinx.coroutines.NonCancellable) { cache.discard(t) } }
+                // Job yang sudah dibatalkan (mis. socket ditutup) tidak boleh menimpa dialog unduhan yang baru.
+                if (!isActive) throw CancellationException("Unduhan dibatalkan")
                 _uiState.update { it.copy(openFile = null) }
                 _events.tryEmit(UiEvent.ShowSnackbar("Gagal mengunduh ${file.name}"))
             }
@@ -367,6 +370,10 @@ class DualPaneViewModel(
                 }
                 out.flush()
             }
+        }
+        // Ukuran dari listing bisa -1 (tak diketahui) -> diterima; selain itu harus persis sama (cegah file terpotong).
+        if (file.size >= 0L && done != file.size) {
+            throw java.io.IOException("Ukuran unduhan ($done) tidak sama dengan ukuran file (${file.size})")
         }
         if (!part.renameTo(target)) throw java.io.IOException("Gagal menyelesaikan file cache")
     }

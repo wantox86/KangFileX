@@ -46,7 +46,9 @@ class DualPaneViewModelOpenFileTest {
         private val tree: Map<String, List<VfsFile>>,
         private val content: ByteArray = ByteArray(0),
         private val gate: CompletableDeferred<Unit>? = null,
-        private val failOpen: Boolean = false
+        private val failOpen: Boolean = false,
+        private val failAfterGate: Boolean = false,
+        private val gates: Map<String, CompletableDeferred<Unit>> = emptyMap()
     ) : VfsProvider {
         override suspend fun connect() = Result.success(Unit)
         override suspend fun disconnect() = Unit
@@ -54,7 +56,8 @@ class DualPaneViewModelOpenFileTest {
         override suspend fun listFiles(path: String) = Result.success(tree[path].orEmpty())
         override suspend fun openInputStream(path: String): InputStream {
             if (failOpen) throw java.io.IOException("boom")
-            gate?.await()
+            (gates[path] ?: gate)?.await()
+            if (failAfterGate && gates[path] != null) throw java.io.IOException("socket closed")
             return ByteArrayInputStream(content)
         }
         override suspend fun openOutputStream(path: String, overwrite: Boolean): OutputStream = throw UnsupportedOperationException()
@@ -193,8 +196,9 @@ class DualPaneViewModelOpenFileTest {
             assertNull(vm.uiState.value.openFile)
             assertNull(vm.uiState.value.pendingLaunch)
             vm.onNodeClick(PaneId.LEFT, node(file)); advanceUntilIdle()
-            vm.onOpenLargeConfirm(); advanceUntilIdle()
-            assertNotNull(vm.uiState.value.pendingLaunch)
+            vm.onOpenLargeConfirm()
+            // ukuran stream sengaja tak cocok dengan size palsu 100MB+ -> cukup pastikan unduhan benar-benar dimulai
+            assertTrue(vm.uiState.value.openFile is OpenFileUiState.Downloading)
         } finally { vm.viewModelScope.coroutineContext[Job]?.cancelAndJoin() }
     }
 
@@ -208,6 +212,57 @@ class DualPaneViewModelOpenFileTest {
             assertNull(vm.uiState.value.openFile)
             assertNull(vm.uiState.value.pendingLaunch)
             assertFalse(cacheDir.listFiles().orEmpty().isNotEmpty())
+        } finally { vm.viewModelScope.coroutineContext[Job]?.cancelAndJoin() }
+    }
+
+    @Test fun truncatedDownloadWithoutExceptionIsFailureAndCleansCache() = runTest {
+        val d = StandardTestDispatcher(testScheduler)
+        val cacheDir = tmp.newFolder("open")
+        // stream hanya 5 byte padahal listing bilang 100
+        val (vm, file) = remoteSetup(d, Prov("smb1", emptyMap(), ByteArray(5)), 100L, cacheDir)
+        try {
+            vm.onPermissionChanged(true); advanceUntilIdle()
+            vm.onNodeClick(PaneId.LEFT, node(file)); advanceUntilIdle()
+            assertNull(vm.uiState.value.pendingLaunch)
+            assertNull(vm.uiState.value.openFile)
+            assertTrue(cacheDir.listFiles().orEmpty().isEmpty())
+        } finally { vm.viewModelScope.coroutineContext[Job]?.cancelAndJoin() }
+    }
+
+    @Test fun unknownSizeIsAccepted() = runTest {
+        val d = StandardTestDispatcher(testScheduler)
+        val cacheDir = tmp.newFolder("open")
+        val (vm, file) = remoteSetup(d, Prov("smb1", emptyMap(), ByteArray(7)), -1L, cacheDir)
+        try {
+            vm.onPermissionChanged(true); advanceUntilIdle()
+            vm.onNodeClick(PaneId.LEFT, node(file)); advanceUntilIdle()
+            assertNotNull(vm.uiState.value.pendingLaunch)
+        } finally { vm.viewModelScope.coroutineContext[Job]?.cancelAndJoin() }
+    }
+
+    @Test fun cancelledOldJobFailingLaterDoesNotResetNewDownloadDialog() = runTest {
+        val d = StandardTestDispatcher(testScheduler)
+        val cacheDir = tmp.newFolder("open")
+        val g1 = CompletableDeferred<Unit>()
+        val g2 = CompletableDeferred<Unit>()
+        val root = tmp.newFolder("st").path
+        val local = Prov("local", emptyMap())
+        val remote = Prov("smb1", emptyMap(), ByteArray(10), failAfterGate = true,
+            gates = mapOf("/share/one.pdf" to g1, "/share/two.pdf" to g2))
+        val registry = VfsProviderRegistry(local).also { it.register(remote) }
+        val vm = env(d, local, registry, OpenCache(cacheDir), root)
+        val f1 = VfsFile("one.pdf", "/share/one.pdf", false, 10L, 0L, "smb1")
+        val f2 = VfsFile("two.pdf", "/share/two.pdf", false, 10L, 0L, "smb1")
+        try {
+            vm.onPermissionChanged(true); advanceUntilIdle()
+            vm.onNodeClick(PaneId.LEFT, node(f1)); advanceUntilIdle()
+            vm.onOpenDownloadCancel(); advanceUntilIdle()
+            vm.onNodeClick(PaneId.LEFT, node(f2)); advanceUntilIdle()
+            assertEquals("two.pdf", (vm.uiState.value.openFile as OpenFileUiState.Downloading).fileName)
+            g1.complete(Unit); advanceUntilIdle() // job lama gagal belakangan
+            val st = vm.uiState.value.openFile
+            assertTrue("dialog unduhan baru tidak boleh ke-reset: $st", st is OpenFileUiState.Downloading)
+            assertEquals("two.pdf", (st as OpenFileUiState.Downloading).fileName)
         } finally { vm.viewModelScope.coroutineContext[Job]?.cancelAndJoin() }
     }
 }

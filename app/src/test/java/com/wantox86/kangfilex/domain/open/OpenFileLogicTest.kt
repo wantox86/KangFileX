@@ -118,4 +118,24 @@ class OpenFileLogicTest {
         assertTrue(outside.exists())
         assertNull(File(root, "nonexistent").listFiles())
     }
+
+    @Test fun safeNameStripsControlCharsAndKeepsShortNames() {
+        assertEquals("a_b_c.txt", OpenCache.safeName("a\nb\rc.txt"))
+        assertEquals("a_b.txt", OpenCache.safeName("a\u0000b.txt"))
+        assertEquals("laporan.pdf", OpenCache.safeName("laporan.pdf"))
+    }
+
+    @Test fun safeNameLimitsUtf8BytesAndKeepsExtension() {
+        for (unit in listOf("\u4e2d", "\uD83D\uDE00", "a")) {
+            val name = unit.repeat(300) + ".mp4"
+            val r = OpenCache.safeName(name)
+            assertTrue("byte=${r.toByteArray().size}", r.toByteArray(Charsets.UTF_8).size <= OpenCache.MAX_NAME_BYTES)
+            assertTrue(r, r.endsWith(".mp4"))
+            assertTrue(r.length > 4)
+            // tidak ada surrogate terpotong
+            assertEquals(r, String(r.toByteArray(Charsets.UTF_8), Charsets.UTF_8))
+        }
+        val absurdExt = OpenCache.safeName("x." + "e".repeat(400))
+        assertTrue(absurdExt.toByteArray().size <= OpenCache.MAX_NAME_BYTES)
+    }
 }
