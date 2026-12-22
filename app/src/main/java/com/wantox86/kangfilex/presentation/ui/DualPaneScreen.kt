@@ -43,6 +43,8 @@ import com.wantox86.kangfilex.presentation.model.MainUiState
 import com.wantox86.kangfilex.presentation.model.PaneId
 import com.wantox86.kangfilex.presentation.ui.components.CenterActionBar
 import com.wantox86.kangfilex.presentation.ui.components.FileOpDialogHost
+import com.wantox86.kangfilex.presentation.ui.components.OpenFileDialogHost
+import com.wantox86.kangfilex.util.ExternalFileOpener
 import com.wantox86.kangfilex.presentation.ui.components.FilePane
 import com.wantox86.kangfilex.domain.vfs.HostKeyDecision
 import com.wantox86.kangfilex.presentation.ui.components.KangTopBar
@@ -57,6 +59,7 @@ import com.wantox86.kangfilex.presentation.ui.theme.KangColors
 import com.wantox86.kangfilex.presentation.viewmodel.DualPaneViewModel
 import com.wantox86.kangfilex.presentation.viewmodel.UiEvent
 import kotlinx.coroutines.launch
+import androidx.lifecycle.withResumed
 import kotlin.math.roundToInt
 
 /**
@@ -108,6 +111,17 @@ fun DualPaneScreen(
             onEdit = viewModel::onServerEditRequested,
             onDeleteRequest = viewModel::onServerDeleteRequested
         )
+    }
+
+    // KF-37: luncurkan aplikasi lain hanya saat layar RESUMED (Android memblokir startActivity dari background).
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val pendingLaunch = uiState.pendingLaunch
+    if (pendingLaunch != null) {
+        LaunchedEffect(pendingLaunch) {
+            lifecycleOwner.lifecycle.withResumed {
+                viewModel.onOpenLaunchResult(pendingLaunch, ExternalFileOpener.open(context, pendingLaunch))
+            }
+        }
     }
 
     LaunchedEffect(viewModel) {
@@ -230,6 +244,18 @@ fun DualPaneScreen(
         onRenameConfirm = { viewModel.onRenameConfirm(it) },
         onDeleteConfirm = { viewModel.onDeleteConfirm() },
         onDismiss = { viewModel.onFileOpDialogDismiss() }
+    )
+
+    OpenFileDialogHost(
+        state = uiState.openFile,
+        onConfirmLarge = viewModel::onOpenLargeConfirm,
+        onCancelDownload = viewModel::onOpenDownloadCancel,
+        onShare = { noApp ->
+            if (ExternalFileOpener.share(context, noApp.request) == com.wantox86.kangfilex.domain.open.OpenLaunchResult.FAILED) {
+                viewModel.onOpenShareFailed(noApp.request)
+            }
+        },
+        onDismiss = viewModel::onOpenDialogDismiss
     )
 
     uiState.serverForm?.let { formState ->

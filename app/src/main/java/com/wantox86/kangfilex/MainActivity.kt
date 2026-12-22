@@ -25,6 +25,8 @@ import com.wantox86.kangfilex.data.local.LocalVfsProvider
 import com.wantox86.kangfilex.data.local.StorageVolumeDetector
 import com.wantox86.kangfilex.data.transfer.TransferQueueManager
 import com.wantox86.kangfilex.di.AppContainer
+import com.wantox86.kangfilex.domain.open.OpenCache
+import com.wantox86.kangfilex.util.ExternalFileOpener
 import com.wantox86.kangfilex.presentation.ui.DualPaneScreen
 import com.wantox86.kangfilex.presentation.ui.theme.KangFileXTheme
 import com.wantox86.kangfilex.presentation.viewmodel.DualPaneViewModel
@@ -44,7 +46,10 @@ class MainActivity : ComponentActivity() {
             serverRepository = container.serverRepository,
             providerFactory = container.providerFactory,
             hostKeyCoordinator = container.hostKeyPromptCoordinator,
-            knownHostStore = container.knownHostStore
+            knownHostStore = container.knownHostStore,
+            openCache = OpenCache(java.io.File(cacheDir, "open")),
+            primaryStorageRoot = Environment.getExternalStorageDirectory().path,
+            mimeLookup = ExternalFileOpener::mimeFromExtension
         )
     }
 

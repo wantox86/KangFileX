@@ -13,6 +13,13 @@ import com.wantox86.kangfilex.data.transfer.TransferQueueManager
 import com.wantox86.kangfilex.data.transfer.TransferReport
 import com.wantox86.kangfilex.data.transfer.TransferUiState
 import com.wantox86.kangfilex.domain.model.ServerConfig
+import com.wantox86.kangfilex.domain.open.MimeResolver
+import com.wantox86.kangfilex.domain.open.OpenCache
+import com.wantox86.kangfilex.domain.open.OpenLaunchResult
+import com.wantox86.kangfilex.domain.open.OpenPlan
+import com.wantox86.kangfilex.domain.open.OpenPlanner
+import com.wantox86.kangfilex.domain.open.OpenRequest
+import com.wantox86.kangfilex.presentation.model.OpenFileUiState
 import com.wantox86.kangfilex.domain.transfer.ConflictDecision
 import com.wantox86.kangfilex.domain.transfer.TransferOperation
 import com.wantox86.kangfilex.domain.transfer.TransferRequest
@@ -52,6 +59,8 @@ import com.wantox86.kangfilex.util.Formatters
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -93,7 +102,14 @@ class DualPaneViewModel(
     private val serverRepository: ServerRepository? = null,
     private val providerFactory: VfsProviderFactory? = null,
     private val hostKeyCoordinator: HostKeyPromptCoordinator? = null,
-    private val knownHostStore: KnownHostStore? = null
+    private val knownHostStore: KnownHostStore? = null,
+    private val openCache: OpenCache? = null,
+    /** Root penyimpanan utama yang dicakup FileProvider; file lokal di bawahnya dibuka langsung. */
+    private val primaryStorageRoot: String? = null,
+    /** Pencari MIME dari ekstensi (default Android MimeTypeMap disuntikkan dari Activity). */
+    private val mimeLookup: (String) -> String? = { null },
+    /** Ambang konfirmasi unduh file besar (default 100MB); bisa disuntikkan untuk tes. */
+    private val largeFileThreshold: Long = OpenPlanner.LARGE_FILE_BYTES
 ) : ViewModel() {
 
     private val leftTree = TreeStateManager(vfsProvider.providerId)
@@ -135,6 +151,17 @@ class DualPaneViewModel(
     private var initializedAfterGrant = false
 
     init {
+        openCache?.let { cache ->
+            viewModelScope.launch(ioDispatcher) {
+                try {
+                    cache.purgeStale()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    // Pembersihan cache best-effort
+                }
+            }
+        }
         viewModelScope.launch(mainDispatcher) {
             transferQueueManager.outcomes.collect { outcome ->
                 handleTransferOutcome(outcome)
@@ -201,8 +228,13 @@ class DualPaneViewModel(
                 tree.setFocusedTarget(parent, node.file.providerId)
                 syncPane(paneId)
             }
-            val sizeText = Formatters.formatEntrySize(node.file)
-            _events.tryEmit(UiEvent.ShowSnackbar("${node.file.name} ($sizeText)"))
+            if (_uiState.value.pane(paneId).hasSelection) {
+                // Mode seleksi: perilaku lama (info saja), file tidak dibuka.
+                val sizeText = Formatters.formatEntrySize(node.file)
+                _events.tryEmit(UiEvent.ShowSnackbar("${node.file.name} ($sizeText)"))
+            } else {
+                requestOpen(node.file)
+            }
             return
         }
 
@@ -220,6 +252,132 @@ class DualPaneViewModel(
                 loadChildren(paneId, node.file.providerId, node.file.path)
             }
         }
+    }
+
+    // ---- KF-37: buka file lewat aplikasi lain ----
+
+    private var openJob: Job? = null
+
+    private fun requestOpen(file: VfsFile) {
+        if (_uiState.value.openFile != null || _uiState.value.pendingLaunch != null) return
+        val plan = OpenPlanner.plan(file, vfsProvider.providerId, primaryStorageRoot, largeFileThreshold)
+        when (plan) {
+            OpenPlan.DirectLocal -> _uiState.update {
+                it.copy(pendingLaunch = OpenRequest(file.path, file.name, MimeResolver.resolve(file.name, mimeLookup)))
+            }
+            is OpenPlan.CopyToCache ->
+                if (plan.needsConfirm) {
+                    _uiState.update { it.copy(openFile = OpenFileUiState.ConfirmLarge(file)) }
+                } else {
+                    startOpenDownload(file)
+                }
+        }
+    }
+
+    fun onOpenLargeConfirm() {
+        val pending = _uiState.value.openFile as? OpenFileUiState.ConfirmLarge ?: return
+        _uiState.update { it.copy(openFile = null) }
+        startOpenDownload(pending.file)
+    }
+
+    /** Dipakai untuk menutup dialog konfirmasi besar maupun dialog "tidak ada aplikasi". */
+    fun onOpenDialogDismiss() {
+        val current = _uiState.value.openFile
+        if (current is OpenFileUiState.Downloading) return
+        _uiState.update { it.copy(openFile = null) }
+    }
+
+    fun onOpenDownloadCancel() {
+        if (_uiState.value.openFile !is OpenFileUiState.Downloading) return
+        _uiState.update { it.copy(openFile = null) }
+        openJob?.cancel()
+    }
+
+    fun onOpenLaunchResult(request: OpenRequest, result: OpenLaunchResult) {
+        _uiState.update {
+            if (it.pendingLaunch != request) it
+            else it.copy(
+                pendingLaunch = null,
+                openFile = if (result == OpenLaunchResult.NO_APP) OpenFileUiState.NoApp(request) else it.openFile
+            )
+        }
+        if (result == OpenLaunchResult.FAILED) {
+            _events.tryEmit(UiEvent.ShowSnackbar("Gagal membuka ${request.displayName}"))
+        }
+    }
+
+    fun onOpenShareFailed(request: OpenRequest) {
+        _events.tryEmit(UiEvent.ShowSnackbar("Gagal membagikan ${request.displayName}"))
+    }
+
+    private fun startOpenDownload(file: VfsFile) {
+        val cache = openCache
+        val provider = if (file.providerId == vfsProvider.providerId) vfsProvider
+        else providerRegistry?.findProvider(file.providerId)
+        if (cache == null || provider == null) {
+            _events.tryEmit(UiEvent.ShowSnackbar("Tidak bisa membuka ${file.name}: sumber file tidak tersedia"))
+            return
+        }
+        _uiState.update { it.copy(openFile = OpenFileUiState.Downloading(file.name, 0L, file.size)) }
+        openJob = viewModelScope.launch(mainDispatcher) {
+            var target: java.io.File? = null
+            try {
+                val t = withContext(ioDispatcher) { cache.newTarget(file.name) }
+                target = t
+                withContext(ioDispatcher) { downloadToCache(provider, file, t) }
+                _uiState.update {
+                    if (it.openFile is OpenFileUiState.Downloading) {
+                        it.copy(
+                            openFile = null,
+                            pendingLaunch = OpenRequest(t.path, file.name, MimeResolver.resolve(file.name, mimeLookup))
+                        )
+                    } else it
+                }
+            } catch (ce: CancellationException) {
+                target?.let { t -> withContext(kotlinx.coroutines.NonCancellable) { cache.discard(t) } }
+                throw ce
+            } catch (e: Exception) {
+                target?.let { t -> withContext(kotlinx.coroutines.NonCancellable) { cache.discard(t) } }
+                // Job yang sudah dibatalkan (mis. socket ditutup) tidak boleh menimpa dialog unduhan yang baru.
+                if (!isActive) throw CancellationException("Unduhan dibatalkan")
+                _uiState.update { it.copy(openFile = null) }
+                _events.tryEmit(UiEvent.ShowSnackbar("Gagal mengunduh ${file.name}"))
+            }
+        }
+    }
+
+    private suspend fun downloadToCache(provider: VfsProvider, file: VfsFile, target: java.io.File) {
+        val part = java.io.File(target.parentFile, target.name + ".part")
+        val buffer = ByteArray(64 * 1024)
+        var done = 0L
+        var lastEmit = 0L
+        provider.openInputStream(file.path).use { input ->
+            java.io.FileOutputStream(part).use { out ->
+                while (true) {
+                    kotlin.coroutines.coroutineContext.ensureActive()
+                    val read = input.read(buffer)
+                    if (read == -1) break
+                    kotlin.coroutines.coroutineContext.ensureActive()
+                    out.write(buffer, 0, read)
+                    done += read
+                    val now = System.nanoTime()
+                    if (now - lastEmit > OPEN_PROGRESS_INTERVAL_NANOS) {
+                        lastEmit = now
+                        val snapshot = done
+                        _uiState.update {
+                            val cur = it.openFile
+                            if (cur is OpenFileUiState.Downloading) it.copy(openFile = cur.copy(bytesDone = snapshot)) else it
+                        }
+                    }
+                }
+                out.flush()
+            }
+        }
+        // Ukuran dari listing bisa -1 (tak diketahui) -> diterima; selain itu harus persis sama (cegah file terpotong).
+        if (file.size >= 0L && done != file.size) {
+            throw java.io.IOException("Ukuran unduhan ($done) tidak sama dengan ukuran file (${file.size})")
+        }
+        if (!part.renameTo(target)) throw java.io.IOException("Gagal menyelesaikan file cache")
     }
 
     fun onNodeCheckboxToggle(paneId: PaneId, nodeId: String) {
@@ -1308,7 +1466,10 @@ class DualPaneViewModel(
         private val serverRepository: ServerRepository? = null,
         private val providerFactory: VfsProviderFactory? = null,
         private val hostKeyCoordinator: HostKeyPromptCoordinator? = null,
-        private val knownHostStore: KnownHostStore? = null
+        private val knownHostStore: KnownHostStore? = null,
+        private val openCache: OpenCache? = null,
+        private val primaryStorageRoot: String? = null,
+        private val mimeLookup: (String) -> String? = { null }
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1321,13 +1482,17 @@ class DualPaneViewModel(
                 serverRepository = serverRepository,
                 providerFactory = providerFactory,
                 hostKeyCoordinator = hostKeyCoordinator,
-                knownHostStore = knownHostStore
+                knownHostStore = knownHostStore,
+                openCache = openCache,
+                primaryStorageRoot = primaryStorageRoot,
+                mimeLookup = mimeLookup
             ) as T
         }
     }
 
     companion object {
         const val MAX_STORED_REPORTS = 20
+        private const val OPEN_PROGRESS_INTERVAL_NANOS = 150_000_000L
         internal const val MAX_DELETE_REASON_CHARS = 150
         private const val CHILD_COUNT_CONCURRENCY = 4
         private const val CHILD_COUNT_BATCH = 32

@@ -43,7 +43,10 @@ data class MainUiState(
     val servers: List<ServerUiItem> = emptyList(),
     val serverForm: ServerFormState? = null,
     val pendingServerAction: PendingServerAction? = null,
-    val knownHostsOpen: Boolean = false
+    val knownHostsOpen: Boolean = false,
+    val openFile: OpenFileUiState? = null,
+    /** File siap dibuka; dikonsumsi layar (saat RESUMED) lalu dilaporkan lewat onOpenLaunchResult. */
+    val pendingLaunch: com.wantox86.kangfilex.domain.open.OpenRequest? = null
 ) {
     val hasClipboardItems: Boolean get() = clipboard?.items?.isNotEmpty() == true
 
