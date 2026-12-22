@@ -56,8 +56,12 @@ class DualPaneViewModelOpenFileTest {
         override suspend fun listFiles(path: String) = Result.success(tree[path].orEmpty())
         override suspend fun openInputStream(path: String): InputStream {
             if (failOpen) throw java.io.IOException("boom")
+            if (failAfterGate && gates[path] != null) {
+                // Tidak cancellable: meniru read blocking yang baru gagal (IOException) SETELAH job dibatalkan.
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) { gates.getValue(path).await() }
+                throw java.io.IOException("socket closed")
+            }
             (gates[path] ?: gate)?.await()
-            if (failAfterGate && gates[path] != null) throw java.io.IOException("socket closed")
             return ByteArrayInputStream(content)
         }
         override suspend fun openOutputStream(path: String, overwrite: Boolean): OutputStream = throw UnsupportedOperationException()
@@ -72,7 +76,8 @@ class DualPaneViewModelOpenFileTest {
         local: Prov,
         registry: VfsProviderRegistry? = null,
         cache: OpenCache?,
-        root: String
+        root: String,
+        largeThreshold: Long = OpenPlanner.LARGE_FILE_BYTES
     ): DualPaneViewModel {
         val vol = StorageVolumeInfo("v", "Internal", root, 100L, 10L, 90L)
         val volumes = object : StorageVolumeProvider { override fun getVolumes() = listOf(vol) }
@@ -86,7 +91,8 @@ class DualPaneViewModelOpenFileTest {
             providerRegistry = registry,
             openCache = cache,
             primaryStorageRoot = root,
-            mimeLookup = { if (it == "pdf") "application/pdf" else null }
+            mimeLookup = { if (it == "pdf") "application/pdf" else null },
+            largeFileThreshold = largeThreshold
         )
     }
 
@@ -138,13 +144,14 @@ class DualPaneViewModelOpenFileTest {
         d: kotlinx.coroutines.CoroutineDispatcher,
         remote: Prov,
         size: Long,
-        cacheDir: File
+        cacheDir: File,
+        largeThreshold: Long = OpenPlanner.LARGE_FILE_BYTES
     ): Pair<DualPaneViewModel, VfsFile> {
         val root = tmp.newFolder("st").path
         val local = Prov("local", emptyMap())
         val registry = VfsProviderRegistry(local)
         registry.register(remote)
-        val vm = env(d, local, registry, OpenCache(cacheDir), root)
+        val vm = env(d, local, registry, OpenCache(cacheDir), root, largeThreshold)
         return vm to VfsFile("clip.pdf", "/share/clip.pdf", false, size, 0L, remote.providerId)
     }
 
@@ -186,7 +193,7 @@ class DualPaneViewModelOpenFileTest {
     @Test fun largeRemoteAsksConfirmationFirst() = runTest {
         val d = StandardTestDispatcher(testScheduler)
         val cacheDir = tmp.newFolder("open")
-        val (vm, file) = remoteSetup(d, Prov("smb1", emptyMap(), ByteArray(3)), OpenPlanner.LARGE_FILE_BYTES + 1, cacheDir)
+        val (vm, file) = remoteSetup(d, Prov("smb1", emptyMap(), ByteArray(3)), 3L, cacheDir, largeThreshold = 2L)
         try {
             vm.onPermissionChanged(true); advanceUntilIdle()
             vm.onNodeClick(PaneId.LEFT, node(file)); advanceUntilIdle()
@@ -196,9 +203,9 @@ class DualPaneViewModelOpenFileTest {
             assertNull(vm.uiState.value.openFile)
             assertNull(vm.uiState.value.pendingLaunch)
             vm.onNodeClick(PaneId.LEFT, node(file)); advanceUntilIdle()
-            vm.onOpenLargeConfirm()
-            // ukuran stream sengaja tak cocok dengan size palsu 100MB+ -> cukup pastikan unduhan benar-benar dimulai
-            assertTrue(vm.uiState.value.openFile is OpenFileUiState.Downloading)
+            vm.onOpenLargeConfirm(); advanceUntilIdle()
+            assertNotNull(vm.uiState.value.pendingLaunch)
+            assertNull(vm.uiState.value.openFile)
         } finally { vm.viewModelScope.coroutineContext[Job]?.cancelAndJoin() }
     }
 
@@ -263,6 +270,6 @@ class DualPaneViewModelOpenFileTest {
             val st = vm.uiState.value.openFile
             assertTrue("dialog unduhan baru tidak boleh ke-reset: $st", st is OpenFileUiState.Downloading)
             assertEquals("two.pdf", (st as OpenFileUiState.Downloading).fileName)
-        } finally { vm.viewModelScope.coroutineContext[Job]?.cancelAndJoin() }
+        } finally { g2.complete(Unit); vm.viewModelScope.coroutineContext[Job]?.cancelAndJoin() }
     }
 }

@@ -107,7 +107,9 @@ class DualPaneViewModel(
     /** Root penyimpanan utama yang dicakup FileProvider; file lokal di bawahnya dibuka langsung. */
     private val primaryStorageRoot: String? = null,
     /** Pencari MIME dari ekstensi (default Android MimeTypeMap disuntikkan dari Activity). */
-    private val mimeLookup: (String) -> String? = { null }
+    private val mimeLookup: (String) -> String? = { null },
+    /** Ambang konfirmasi unduh file besar (default 100MB); bisa disuntikkan untuk tes. */
+    private val largeFileThreshold: Long = OpenPlanner.LARGE_FILE_BYTES
 ) : ViewModel() {
 
     private val leftTree = TreeStateManager(vfsProvider.providerId)
@@ -258,7 +260,7 @@ class DualPaneViewModel(
 
     private fun requestOpen(file: VfsFile) {
         if (_uiState.value.openFile != null || _uiState.value.pendingLaunch != null) return
-        val plan = OpenPlanner.plan(file, vfsProvider.providerId, primaryStorageRoot)
+        val plan = OpenPlanner.plan(file, vfsProvider.providerId, primaryStorageRoot, largeFileThreshold)
         when (plan) {
             OpenPlan.DirectLocal -> _uiState.update {
                 it.copy(pendingLaunch = OpenRequest(file.path, file.name, MimeResolver.resolve(file.name, mimeLookup)))
