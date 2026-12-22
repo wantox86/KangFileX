@@ -61,9 +61,25 @@ interface FtpConnection : Closeable {
      */
     fun prepareDataClose() {}
 
+    /** Batas diam (ms) kanal data sebelum transfer dianggap stall. */
+    val dataTimeoutMs: Long get() = FtpTimeouts.DEFAULT_DATA_TIMEOUT_MS
+
+    /**
+     * Memutus koneksi secara paksa TANPA menunggu server (tanpa QUIT/balasan), aman dipanggil dari
+     * thread lain saat read/write data sedang blocking. Koneksi tidak bisa dipakai lagi sesudahnya.
+     * Default: [close] (cukup untuk implementasi yang tidak blocking).
+     */
+    fun abort() { close() }
+
     override fun close()
 }
 
 fun interface FtpConnector {
     fun open(config: ServerConfig, secret: String?): FtpConnection
+}
+
+object FtpTimeouts {
+    /** Default batas diam kanal data (dan balasan kontrol): 45 detik. */
+    const val DEFAULT_DATA_TIMEOUT_MS = 45_000L
+    const val MIN_DATA_TIMEOUT_MS = 1_000L
 }

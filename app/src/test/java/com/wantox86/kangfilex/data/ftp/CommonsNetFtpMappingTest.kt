@@ -90,12 +90,13 @@ class CommonsNetFtpMappingTest {
     @Test
     fun clientFactoryCreatesCorrectClientTypesEncodingAndDataModes() {
         val plainPassive = FtpClientFactory.create(configFor(ProtocolType.FTP, passiveMode = true))
-        assertEquals(FTPClient::class.java, plainPassive.javaClass)
+        // KF-36: FTP polos memakai subclass pelacak soket data (agar bisa di-abort); tetap bukan FTPS.
+        assertEquals(TrackingFtpClient::class.java, plainPassive.javaClass)
         assertEquals("UTF-8", plainPassive.controlEncoding)
         assertEquals(FTPClient.PASSIVE_LOCAL_DATA_CONNECTION_MODE, plainPassive.dataConnectionMode)
 
         val plainActive = FtpClientFactory.create(configFor(ProtocolType.FTP, passiveMode = false))
-        assertEquals(FTPClient::class.java, plainActive.javaClass)
+        assertEquals(TrackingFtpClient::class.java, plainActive.javaClass)
         assertEquals(FTPClient.ACTIVE_LOCAL_DATA_CONNECTION_MODE, plainActive.dataConnectionMode)
 
         val ftpes = FtpClientFactory.create(configFor(ProtocolType.FTPES, passiveMode = true))

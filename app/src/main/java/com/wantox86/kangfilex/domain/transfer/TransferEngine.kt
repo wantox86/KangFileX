@@ -5,7 +5,10 @@ import com.wantox86.kangfilex.domain.vfs.EntryNames
 import com.wantox86.kangfilex.domain.vfs.RecursionLimits
 import com.wantox86.kangfilex.domain.vfs.UploadUnverifiedException
 import com.wantox86.kangfilex.domain.vfs.VfsProvider
+import com.wantox86.kangfilex.domain.vfs.AbortableStream
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.InternalCoroutinesApi
+import kotlinx.coroutines.job
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -54,6 +57,7 @@ import kotlin.coroutines.coroutineContext
  *   `S/S` sekali (terbatas); rename SMB di server sebagai operasi atomik tak dicakup pemeriksaan ini; FileId tak unik
  *   menolak merge yang sah (fail-safe); symlink yang tak terlihat dari listing mana pun tak bisa dideteksi klien.
  */
+@OptIn(InternalCoroutinesApi::class)
 class TransferEngine(
     private val sourceProvider: VfsProvider,
     private val destProvider: VfsProvider = sourceProvider,
@@ -983,19 +987,28 @@ class TransferEngine(
                     destProvider.openOutputStream(destFilePath, overwrite).use { output ->
                         outputOpened = true
                         val buffer = ByteArray(bufferSize)
-                        while (true) {
-                            coroutineContext.ensureActive()
-                            val read = input.read(buffer)
-                            if (read == -1) break
-                            coroutineContext.ensureActive()
-                            output.write(buffer, 0, read)
-                            val readLong = read.toLong()
-                            copiedBytesForFile += readLong
-                            transferredBytes += readLong
-                            progressBytes += readLong
-                            emitProgress(currentFileName = source.name, force = false)
+                        // Read/write soket yang menggantung tidak peka terhadap pembatalan coroutine;
+                        // saat dibatalkan, putus paksa stream yang mendukungnya supaya langsung lepas.
+                        val abortHandle = coroutineContext.job.invokeOnCompletion(onCancelling = true) { cause ->
+                            if (cause != null) abortInBackground(input, output)
                         }
-                        output.flush()
+                        try {
+                            while (true) {
+                                coroutineContext.ensureActive()
+                                val read = input.read(buffer)
+                                if (read == -1) break
+                                coroutineContext.ensureActive()
+                                output.write(buffer, 0, read)
+                                val readLong = read.toLong()
+                                copiedBytesForFile += readLong
+                                transferredBytes += readLong
+                                progressBytes += readLong
+                                emitProgress(currentFileName = source.name, force = false)
+                            }
+                            output.flush()
+                        } finally {
+                            abortHandle.dispose()
+                        }
                     }
                 }
             } catch (ce: CancellationException) {
@@ -1006,6 +1019,15 @@ class TransferEngine(
                 }
                 throw ce
             } catch (e: Exception) {
+                if (!coroutineContext.job.isActive) {
+                    // Exception I/O akibat abort paksa saat Cancel: perlakukan sebagai pembatalan, bukan kegagalan.
+                    if (outputOpened) {
+                        withContext(NonCancellable) {
+                            cleanupPartial(destFilePath, displayName)
+                        }
+                    }
+                    throw CancellationException("Transfer dibatalkan").apply { initCause(e) }
+                }
                 val unverified = findUploadUnverified(e)
                 var partialLeftBehind = false
                 if (outputOpened && unverified == null) {
@@ -1046,6 +1068,15 @@ class TransferEngine(
             filesCompleted++
             emitProgress(currentFileName = source.name, force = true)
             return true
+        }
+
+        /** Abort di thread terpisah: penutupan soket TLS bisa blocking dan Cancel dipanggil dari thread UI. */
+        private fun abortInBackground(vararg streams: Any) {
+            val targets = streams.filterIsInstance<AbortableStream>()
+            if (targets.isEmpty()) return
+            Thread({ targets.forEach { runCatching { it.abort() } } }, "transfer-abort")
+                .apply { isDaemon = true }
+                .start()
         }
 
         private suspend fun resolveConflictAction(
