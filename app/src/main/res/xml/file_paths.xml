@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  KF-37. Seminimal mungkin:
+  - cache open/: salinan sementara file remote (atau lokal di luar penyimpanan utama).
+  - external-path "." : penyimpanan utama (/storage/emulated/0). App memang sudah memegang
+    MANAGE_EXTERNAL_STORAGE sehingga file yang diketuk pengguna bisa berada di mana saja di sini;
+    FileProvider tidak mengekspos apa pun sendiri (exported=false), hanya URI per-file yang kita buat
+    saat pengguna mengetuk file, dengan grant baca sekali pakai ke aplikasi tujuan.
+  Volume non-utama (SD card/USB) sengaja TIDAK dicakup; file di sana disalin ke cache dulu.
+-->
+<paths>
+    <cache-path name="open_cache" path="open/" />
+    <external-path name="primary_storage" path="." />
+</paths>
