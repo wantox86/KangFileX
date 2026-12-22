@@ -174,6 +174,9 @@ internal const val TLS_EXPIRED_MESSAGE =
     "Sertifikat server sudah kadaluarsa atau belum berlaku"
 internal const val TLS_PROTOCOL_MISMATCH_MESSAGE =
     "Server tidak mendukung koneksi aman di port/protokol ini. Periksa tipe (FTP/FTPES/FTPS) dan port."
+internal const val TLS_CLOSED_EARLY_MESSAGE =
+    "Server menutup koneksi sebelum koneksi aman terbentuk. Pastikan layanan aktif di port ini " +
+        "dan tipe (FTP/FTPES/FTPS) sesuai."
 
 class CommonsNetFtpConnector internal constructor(
     private val baseTrustManager: X509TrustManager?,
@@ -296,6 +299,22 @@ class CommonsNetFtpConnector internal constructor(
                 cause = sanitizeCause(error, secret)
             )
         }
+        // Kegagalan jaringan murni (ditolak/host tak terjangkau/timeout) yang terbungkus SSLException bukan salah
+        // protokol. Tidak berlaku bila rantai memuat galat sertifikat: itu tetap ditangani sebagai galat TLS.
+        if (causes.none { isCertificateCause(it) }) {
+            val networkKind = when {
+                causes.any { isConnectFailureCause(it) } -> ConnectionErrorKind.UNREACHABLE
+                causes.any { isTimeoutCause(it) } -> ConnectionErrorKind.TIMEOUT
+                else -> null
+            }
+            if (networkKind != null) {
+                return VfsConnectionException(
+                    kind = networkKind,
+                    message = VfsConnectionException.defaultMessage(networkKind),
+                    cause = sanitizeCause(error, secret)
+                )
+            }
+        }
         when (TlsFailureClassifier.classify(causes)) {
             TlsFailureKind.EXPIRED -> return VfsConnectionException(
                 kind = ConnectionErrorKind.TLS_ERROR,
@@ -310,6 +329,11 @@ class CommonsNetFtpConnector internal constructor(
             TlsFailureKind.PROTOCOL -> return VfsConnectionException(
                 kind = ConnectionErrorKind.TLS_ERROR,
                 message = TLS_PROTOCOL_MISMATCH_MESSAGE,
+                cause = sanitizeCause(error, secret)
+            )
+            TlsFailureKind.CLOSED_EARLY -> return VfsConnectionException(
+                kind = ConnectionErrorKind.TLS_ERROR,
+                message = TLS_CLOSED_EARLY_MESSAGE,
                 cause = sanitizeCause(error, secret)
             )
             TlsFailureKind.OTHER -> Unit
@@ -419,6 +443,18 @@ class CommonsNetFtpConnector internal constructor(
     private fun isTimeoutCause(t: Throwable): Boolean {
         // Hanya kelas JDK; nama kelas pustaka tidak boleh dipakai (R8 me-rename di build release).
         return t is SocketTimeoutException || t is java.util.concurrent.TimeoutException
+    }
+
+    private fun isCertificateCause(t: Throwable): Boolean {
+        return t is CertificateException ||
+            t is CertPathValidatorException ||
+            t is CertPathBuilderException
+    }
+
+    private fun isConnectFailureCause(t: Throwable): Boolean {
+        return t is ConnectException ||
+            t is UnknownHostException ||
+            t is NoRouteToHostException
     }
 
     private fun isUnreachableCause(t: Throwable): Boolean {

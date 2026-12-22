@@ -84,6 +84,7 @@ import com.wantox86.kangfilex.domain.model.AuthType
 import com.wantox86.kangfilex.domain.model.ProtocolType
 import com.wantox86.kangfilex.domain.model.ServerConfig
 import com.wantox86.kangfilex.domain.vfs.ServerTestResult
+import com.wantox86.kangfilex.presentation.model.ServerTestState
 import com.wantox86.kangfilex.presentation.model.RootNetworkSection
 import com.wantox86.kangfilex.presentation.model.ServerFormInput
 import com.wantox86.kangfilex.presentation.model.ServerFormState
@@ -141,7 +142,9 @@ fun ServerFormDialog(
     state: ServerFormState,
     onDismiss: () -> Unit,
     onSave: (ServerConfig, String?) -> Unit,
-    onTest: suspend (ServerConfig, String?) -> ServerTestResult
+    testState: ServerTestState,
+    onTest: (ServerConfig, String?) -> Unit,
+    onClearTest: () -> Unit
 ) {
     val editing = state.editing
     val isEdit = editing != null
@@ -201,8 +204,9 @@ fun ServerFormDialog(
     var hostTouched by rememberSaveable(formKey) { mutableStateOf(false) }
     var shareTouched by rememberSaveable(formKey) { mutableStateOf(false) }
 
-    var isTesting by remember(formKey) { mutableStateOf(false) }
-    var testResult by remember(formKey) { mutableStateOf<ServerTestResult?>(null) }
+    // Tes berjalan di ViewModel sehingga rotasi tidak membatalkan atau menghilangkan hasilnya.
+    val isTesting = testState.running
+    val testResult = testState.result
 
     val scope = rememberCoroutineScope()
 
@@ -242,9 +246,7 @@ fun ServerFormDialog(
         else -> "Tambah Server FTP / FTPS"
     }
 
-    fun clearTestResult() {
-        testResult = null
-    }
+    fun clearTestResult() = onClearTest()
 
     val scrollState = rememberScrollState()
     val configuration = LocalConfiguration.current
@@ -286,15 +288,7 @@ fun ServerFormDialog(
             val config = ServerFormValidation.buildConfig(formInput, serverId, editing)
             val pwd = buildSecret()
             hideIme()
-            isTesting = true
-            testResult = null
-            scope.launch {
-                try {
-                    testResult = onTest(config, pwd)
-                } finally {
-                    isTesting = false
-                }
-            }
+            onTest(config, pwd)
         }
     }
 

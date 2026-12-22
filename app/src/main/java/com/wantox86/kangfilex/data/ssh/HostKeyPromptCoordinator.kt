@@ -23,7 +23,8 @@ data class PendingHostKeyPrompt(val id: Long, val prompt: HostKeyPrompt)
  * Jembatan konfirmasi TOFU antara lapisan koneksi (thread I/O) dan UI. Hidup selama proses (di `AppContainer`);
  * data prompt ada di sini (bukan di Compose), jadi setelah activity di-recreate (rotasi) dialog muncul lagi
  * dengan data yang sama. Agar rotasi tidak membatalkan prompt, "UI lepas" ([setUiAttached] false) berlaku
- * setelah masa tenggang singkat [detachGraceMs]; attach ulang di dalam masa itu (activity baru) membatalkannya.
+ * setelah masa tenggang: singkat ([detachGraceMs]) bila UI benar-benar pergi, lebih panjang ([recreateGraceMs]) bila
+ * activity sedang di-recreate karena perubahan konfigurasi. Attach ulang di dalam masa itu membatalkannya.
  *
  * FAIL-CLOSED: bila UI tidak terpasang saat permintaan datang, permintaan langsung dijawab
  * [HostKeyDecision.UNAVAILABLE] tanpa pernah mempercayai apa pun. Jawaban TRUST hanya datang dari [resolve]
@@ -31,6 +32,7 @@ data class PendingHostKeyPrompt(val id: Long, val prompt: HostKeyPrompt)
  */
 class HostKeyPromptCoordinator(
     private val detachGraceMs: Long = DETACH_GRACE_MS,
+    private val recreateGraceMs: Long = RECREATE_GRACE_MS,
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
 ) : HostKeyConfirmer {
 
@@ -48,12 +50,12 @@ class HostKeyPromptCoordinator(
 
     /**
      * UI memberi tahu apakah ia tampil (>= STARTED). Saat berubah menjadi false (app ke latar belakang/layar mati/
-     * UI dilepas) dan TIDAK attach lagi dalam [detachGraceMs] (rotasi me-recreate activity dalam hitungan ratusan
-     * ms), prompt AKTIF dijawab [HostKeyDecision.UNAVAILABLE] dan antrean menyusul (tiap permintaan antre memeriksa
+     * UI dilepas) dan TIDAK attach lagi dalam masa tenggang ([recreateGraceMs] bila [recreating], yaitu
+     * `Activity.isChangingConfigurations`; selain itu [detachGraceMs]), prompt AKTIF dijawab [HostKeyDecision.UNAVAILABLE] dan antrean menyusul (tiap permintaan antre memeriksa
      * ulang [uiAttached]) sehingga thread I/O yang menunggu tidak tertahan dan tidak ada trust. Dengan
-     * `detachGraceMs <= 0` pelepasan berlaku seketika.
+     * masa tenggang <= 0 pelepasan berlaku seketika.
      */
-    fun setUiAttached(attached: Boolean) {
+    fun setUiAttached(attached: Boolean, recreating: Boolean = false) {
         synchronized(lock) {
             if (attached) {
                 detachGen++ // batalkan detach tertunda
@@ -62,14 +64,15 @@ class HostKeyPromptCoordinator(
                 return
             }
             if (!uiAttached || detachPending) return // sudah lepas / sudah dijadwalkan: jangan perpanjang masa tenggang
-            if (detachGraceMs <= 0) {
+            val graceMs = if (recreating) recreateGraceMs else detachGraceMs
+            if (graceMs <= 0) {
                 detachNow()
                 return
             }
             detachPending = true
             val gen = ++detachGen
             scope.launch {
-                delay(detachGraceMs)
+                delay(graceMs)
                 synchronized(lock) {
                     if (gen != detachGen) return@synchronized // UI attach ulang saat menunggu
                     detachNow()
@@ -91,8 +94,11 @@ class HostKeyPromptCoordinator(
     }
 
     companion object {
-        /** Masa tenggang sebelum "UI lepas" berlaku; cukup untuk recreate activity saat rotasi, tetap singkat saat ke latar. */
+        /** Masa tenggang sebelum "UI lepas" berlaku saat UI benar-benar pergi (ke latar belakang/layar mati). */
         const val DETACH_GRACE_MS = 800L
+
+        /** Masa tenggang saat activity di-recreate (relaunch terukur 1,7-2,8 s di emulator); lewat dari ini ditolak. */
+        const val RECREATE_GRACE_MS = 10_000L
     }
 
     override suspend fun confirm(prompt: HostKeyPrompt): HostKeyDecision {

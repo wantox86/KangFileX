@@ -1,5 +1,6 @@
 package com.wantox86.kangfilex.presentation.viewmodel
 
+import com.wantox86.kangfilex.presentation.model.ServerTestState
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -132,6 +133,10 @@ class DualPaneViewModel(
     val transferDetail: StateFlow<TransferReport?> = _transferDetail.asStateFlow()
 
     private val connectingIds = MutableStateFlow<Set<String>>(emptySet())
+
+    private val _serverTest = MutableStateFlow(ServerTestState())
+    val serverTest: StateFlow<ServerTestState> = _serverTest.asStateFlow()
+    private var serverTestJob: Job? = null
 
     /** Prompt TOFU host key yang sedang menunggu jawaban pengguna (null = tidak ada). */
     val hostKeyPrompt: StateFlow<PendingHostKeyPrompt?> =
@@ -746,8 +751,8 @@ class DualPaneViewModel(
     }
 
     /** UI memberi tahu apakah ia sedang tampil (bisa bertanya TOFU). Tanpa UI, host key baru ditolak (fail-closed). */
-    fun setHostKeyUiAttached(attached: Boolean) {
-        hostKeyCoordinator?.setUiAttached(attached)
+    fun setHostKeyUiAttached(attached: Boolean, recreating: Boolean = false) {
+        hostKeyCoordinator?.setUiAttached(attached, recreating)
     }
 
     fun onHostKeyDecision(id: Long, decision: HostKeyDecision) {
@@ -786,6 +791,7 @@ class DualPaneViewModel(
     }
 
     fun onAddServerClick(section: RootNetworkSection) {
+        onServerTestClear(cancelRunning = true)
         _uiState.update { it.copy(serverForm = ServerFormState(section)) }
     }
 
@@ -796,10 +802,12 @@ class DualPaneViewModel(
             return
         }
         val section = RootNetworkSection.entries.first { it.matches(config.protocol) }
+        onServerTestClear(cancelRunning = true)
         _uiState.update { it.copy(serverForm = ServerFormState(section, config)) }
     }
 
     fun onServerFormDismiss() {
+        onServerTestClear(cancelRunning = true)
         _uiState.update { it.copy(serverForm = null) }
     }
 
@@ -845,6 +853,38 @@ class DualPaneViewModel(
 
     fun onServerActionDismiss() {
         _uiState.update { it.copy(pendingServerAction = null) }
+    }
+
+    /**
+     * Menjalankan Test Connection di scope ViewModel: rotasi/recreate activity tidak membatalkannya dan hasilnya
+     * tetap tersedia lewat [serverTest]. Dibatalkan bila form ditutup, diganti, atau disimpan.
+     */
+    fun onServerTestRequested(config: ServerConfig, password: String?) {
+        serverTestJob?.cancel()
+        _serverTest.value = ServerTestState(running = true)
+        serverTestJob = viewModelScope.launch(mainDispatcher) {
+            val result = try {
+                testServerConnection(config, password)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Pesan generik: jangan bocorkan detail exception (bisa memuat host/secret).
+                ServerTestResult.Failure(ConnectionErrorKind.UNKNOWN, "Gagal terhubung ke server")
+            }
+            ensureActive()
+            _serverTest.value = ServerTestState(result = result)
+        }
+    }
+
+    /** Hapus hasil tes (mis. field form berubah). Tes yang sedang jalan hanya dibatalkan bila [cancelRunning]. */
+    fun onServerTestClear(cancelRunning: Boolean = false) {
+        if (cancelRunning) {
+            serverTestJob?.cancel()
+            serverTestJob = null
+            _serverTest.value = ServerTestState()
+        } else {
+            _serverTest.update { it.copy(result = null) }
+        }
     }
 
     suspend fun testServerConnection(config: ServerConfig, password: String?): ServerTestResult {
@@ -1020,6 +1060,7 @@ class DualPaneViewModel(
                 }
                 withContext(ioDispatcher) { repo.save(config, password) }
                 rebuildServerState()
+                onServerTestClear(cancelRunning = true)
                 _uiState.update { it.copy(serverForm = null) }
                 _events.tryEmit(UiEvent.ShowSnackbar("Server '${config.label}' disimpan"))
                 onSaved()

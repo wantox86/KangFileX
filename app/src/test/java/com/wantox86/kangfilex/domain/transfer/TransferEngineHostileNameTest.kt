@@ -77,6 +77,7 @@ class TransferEngineHostileNameTest {
         ) { ConflictDecision(ConflictAction.OVERWRITE) }
 
         assertEquals(ctl.size, result.errors.size)
+        assertEquals("tidak dihitung ganda sebagai gagal DAN dilewati", 0, result.filesSkipped)
         assertTrue("galat tak memuat CR/LF mentah", result.errors.none { it.contains('\r') || it.contains('\n') })
         assertEquals(legal.size, result.filesTransferred)
         assertEquals("sumber nama hostile tak dihapus", legal.size, src.deleted.size)

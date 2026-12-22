@@ -1,5 +1,11 @@
 package com.wantox86.kangfilex.data.ftp
 
+import org.junit.Assert.assertThrows
+import kotlin.concurrent.thread
+import java.net.ServerSocket
+import java.net.NoRouteToHostException
+import com.wantox86.kangfilex.domain.model.ServerConfig
+import com.wantox86.kangfilex.domain.model.ProtocolType
 import com.wantox86.kangfilex.domain.vfs.ConnectionErrorKind
 import com.wantox86.kangfilex.domain.vfs.VfsConnectionException
 import org.junit.Assert.assertEquals
@@ -252,13 +258,13 @@ class FtpTlsErrorMappingTest {
     }
 
     @Test
-    fun remoteHostTerminatedHandshakeMapsToProtocolMismatchMessage() {
+    fun remoteHostTerminatedHandshakeMapsToClosedEarlyMessage() {
         val error = SSLHandshakeException("Remote host terminated the handshake")
 
         val mapped = connector.mapConnectException(error, secret = null)
 
         assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
-        assertEquals(TLS_PROTOCOL_MISMATCH_MESSAGE, mapped.message)
+        assertEquals(TLS_CLOSED_EARLY_MESSAGE, mapped.message)
     }
 
     @Test
@@ -302,7 +308,7 @@ class FtpTlsErrorMappingTest {
     }
 
     @Test
-    fun sslHandshakeWrappingConnectionResetSocketExceptionMapsToProtocolMismatchMessage() {
+    fun sslHandshakeWrappingConnectionResetSocketExceptionMapsToClosedEarlyMessage() {
         val error = SSLHandshakeException("Handshake failed").apply {
             initCause(SocketException("Connection reset"))
         }
@@ -310,7 +316,7 @@ class FtpTlsErrorMappingTest {
         val mapped = connector.mapConnectException(error, secret = null)
 
         assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
-        assertEquals(TLS_PROTOCOL_MISMATCH_MESSAGE, mapped.message)
+        assertEquals(TLS_CLOSED_EARLY_MESSAGE, mapped.message)
     }
 
     @Test
@@ -446,5 +452,80 @@ class FtpTlsErrorMappingTest {
 
         assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
         assertEquals(TLS_PROTOCOL_MISMATCH_MESSAGE, mapped.message)
+    }
+
+    @Test
+    fun networkFailuresWrappedInSslExceptionAreNotReportedAsWrongProtocol() {
+        fun wrap(cause: Throwable) = SSLHandshakeException("connection closed").apply { initCause(cause) }
+
+        val refused = connector.mapConnectException(wrap(ConnectException("Connection refused")), secret = null)
+        val noRoute = connector.mapConnectException(wrap(NoRouteToHostException("No route to host")), secret = null)
+        val timeout = connector.mapConnectException(wrap(SocketTimeoutException("Read timed out")), secret = null)
+
+        assertEquals(ConnectionErrorKind.UNREACHABLE, refused.kind)
+        assertEquals(ConnectionErrorKind.UNREACHABLE, noRoute.kind)
+        assertEquals(ConnectionErrorKind.TIMEOUT, timeout.kind)
+        assertEquals(VfsConnectionException.defaultMessage(ConnectionErrorKind.UNREACHABLE), refused.message)
+    }
+
+    @Test
+    fun certificateFailureStaysTlsErrorEvenWithNetworkCauseInChain() {
+        val cert = CertificateException("PKIX path building failed", SocketTimeoutException("x"))
+        val mapped = connector.mapConnectException(SSLHandshakeException("h").apply { initCause(cert) }, secret = null)
+
+        assertEquals(ConnectionErrorKind.TLS_ERROR, mapped.kind)
+        assertEquals(TLS_UNTRUSTED_MESSAGE, mapped.message)
+    }
+
+    private fun openImplicitFtps(port: Int): VfsConnectionException {
+        val config = ServerConfig(
+            id = "s", label = "s", host = "127.0.0.1", port = port,
+            protocol = ProtocolType.FTPS, anonymous = true
+        )
+        return assertThrows(VfsConnectionException::class.java) { connector.open(config, null) }
+    }
+
+    @Test
+    fun implicitFtpsToClosedPortIsUnreachable() {
+        val port = ServerSocket(0).use { it.localPort }
+
+        assertEquals(ConnectionErrorKind.UNREACHABLE, openImplicitFtps(port).kind)
+    }
+
+    @Test
+    fun implicitFtpsAcceptedThenClosedDoesNotClaimWrongProtocol() {
+        ServerSocket(0).use { server ->
+            val closer = thread {
+                server.accept().use { socket ->
+                    socket.getInputStream().read() // tunggu ClientHello lalu tutup tanpa membalas
+                    socket.shutdownOutput()
+                    while (socket.getInputStream().read() != -1) Unit
+                }
+            }
+
+            val mapped = openImplicitFtps(server.localPort)
+
+            closer.join(5_000)
+            assertEquals(TLS_CLOSED_EARLY_MESSAGE, mapped.message)
+        }
+    }
+
+    @Test
+    fun implicitFtpsToPlaintextServerStillReportsProtocolMismatch() {
+        ServerSocket(0).use { server ->
+            val banner = thread {
+                server.accept().use { socket ->
+                    socket.getOutputStream().write("220 plain FTP\r\n".toByteArray())
+                    socket.getOutputStream().flush()
+                    socket.shutdownOutput()
+                    runCatching { while (socket.getInputStream().read() != -1) Unit }
+                }
+            }
+
+            val mapped = openImplicitFtps(server.localPort)
+
+            banner.join(5_000)
+            assertEquals(TLS_PROTOCOL_MISMATCH_MESSAGE, mapped.message)
+        }
     }
 }
