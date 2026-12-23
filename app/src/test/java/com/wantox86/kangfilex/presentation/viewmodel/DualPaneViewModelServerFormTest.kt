@@ -38,6 +38,16 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.wantox86.kangfilex.data.net.DiscoveredSmbServer
+import com.wantox86.kangfilex.data.net.SmbDiscovery
+import com.wantox86.kangfilex.data.net.SmbScanEvent
+import com.wantox86.kangfilex.data.smb.SmbShareLister
+import com.wantox86.kangfilex.presentation.model.SMB_SCAN_NO_LAN_MESSAGE
+import com.wantox86.kangfilex.presentation.model.SMB_SHARES_RETYPE_PASSWORD_MESSAGE
+import com.wantox86.kangfilex.presentation.model.SmbScanState
+import com.wantox86.kangfilex.presentation.model.SmbShareListState
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.flow.flow
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -152,7 +162,9 @@ class DualPaneViewModelServerFormTest {
     private fun createEnv(
         dispatcher: CoroutineDispatcher,
         connectResult: Result<Unit> = Result.success(Unit),
-        connectGate: CompletableDeferred<Unit>? = null
+        connectGate: CompletableDeferred<Unit>? = null,
+        smbDiscovery: SmbDiscovery? = null,
+        smbShareLister: SmbShareLister? = null
     ): FormTestEnv {
         val localProvider = FakeVfsProvider("local")
         val capturedSecrets = mutableListOf<String?>()
@@ -181,7 +193,9 @@ class DualPaneViewModelServerFormTest {
             ioDispatcher = dispatcher,
             providerRegistry = registry,
             serverRepository = repository,
-            providerFactory = factory
+            providerFactory = factory,
+            smbDiscovery = smbDiscovery,
+            smbShareLister = smbShareLister
         )
         return FormTestEnv(
             viewModel = viewModel,
@@ -428,6 +442,116 @@ class DualPaneViewModelServerFormTest {
             advanceUntilIdle()
 
             assertEquals(ServerTestState(), vm.serverTest.value)
+        } finally {
+            env.close()
+        }
+    }
+
+    private class HangingDiscovery(private vararg val events: SmbScanEvent) : SmbDiscovery {
+        var cancelled = false
+        override fun scan(): Flow<SmbScanEvent> = flow {
+            events.forEach { emit(it) }
+            try {
+                awaitCancellation()
+            } finally {
+                cancelled = true
+            }
+        }
+    }
+
+    private class RecordingLister : SmbShareLister {
+        val secrets = mutableListOf<String?>()
+        override suspend fun listShares(config: ServerConfig, secret: String?): List<String> {
+            secrets.add(secret)
+            return listOf("Media")
+        }
+    }
+
+    @Test
+    fun smbScanShowsResultsIncrementallySortedAndDismissCancelsIt() = runTest {
+        val discovery = HangingDiscovery(
+            SmbScanEvent.Named("192.168.1.10", "NAS"),
+            SmbScanEvent.Found("192.168.1.10"),
+            SmbScanEvent.Found("192.168.1.9"),
+            SmbScanEvent.Progress(2, 253)
+        )
+        val env = createEnv(StandardTestDispatcher(testScheduler), smbDiscovery = discovery)
+        val vm = env.viewModel
+        try {
+            vm.onAddServerClick(RootNetworkSection.SMB)
+            vm.onSmbScanRequested()
+            runCurrent()
+            assertEquals(
+                SmbScanState(
+                    running = true,
+                    scanned = 2,
+                    total = 253,
+                    servers = listOf(
+                        DiscoveredSmbServer("192.168.1.9"),
+                        DiscoveredSmbServer("192.168.1.10", "NAS")
+                    )
+                ),
+                vm.smbScan.value
+            )
+
+            vm.onServerFormDismiss()
+            advanceUntilIdle()
+            assertTrue(discovery.cancelled)
+            assertEquals(SmbScanState(), vm.smbScan.value)
+        } finally {
+            env.close()
+        }
+    }
+
+    @Test
+    fun smbScanCancelKeepsFoundServersAndNoLanShowsMessage() = runTest {
+        val discovery = HangingDiscovery(SmbScanEvent.Found("10.0.0.2"))
+        val env = createEnv(StandardTestDispatcher(testScheduler), smbDiscovery = discovery)
+        val noLan = createEnv(
+            StandardTestDispatcher(testScheduler),
+            smbDiscovery = object : SmbDiscovery {
+                override fun scan(): Flow<SmbScanEvent> = flow { emit(SmbScanEvent.NoLan) }
+            }
+        )
+        try {
+            env.viewModel.onSmbScanRequested()
+            runCurrent()
+            env.viewModel.onSmbScanCancel()
+            advanceUntilIdle()
+            assertTrue(discovery.cancelled)
+            assertEquals(false, env.viewModel.smbScan.value.running)
+            assertEquals(1, env.viewModel.smbScan.value.servers.size)
+
+            noLan.viewModel.onSmbScanRequested()
+            advanceUntilIdle()
+            assertEquals(SmbScanState(message = SMB_SCAN_NO_LAN_MESSAGE), noLan.viewModel.smbScan.value)
+        } finally {
+            noLan.close()
+            env.close()
+        }
+    }
+
+    @Test
+    fun storedPasswordIsNotUsedToListSharesOnAnotherHost() = runTest {
+        val lister = RecordingLister()
+        val env = createEnv(StandardTestDispatcher(testScheduler), smbShareLister = lister)
+        val vm = env.viewModel
+        try {
+            vm.saveServer(smbConfig, "pw-tersimpan")
+            advanceUntilIdle()
+
+            vm.onSmbSharesRequested(smbConfig, null)
+            advanceUntilIdle()
+            assertEquals(listOf<String?>("pw-tersimpan"), lister.secrets)
+            assertEquals(SmbShareListState(shares = listOf("Media")), vm.smbShares.value)
+
+            vm.onSmbSharesRequested(smbConfig.copy(host = "192.168.1.99"), null)
+            advanceUntilIdle()
+            assertEquals(1, lister.secrets.size)
+            assertEquals(SmbShareListState(message = SMB_SHARES_RETYPE_PASSWORD_MESSAGE), vm.smbShares.value)
+
+            vm.onSmbSharesClear()
+            assertEquals(SmbShareListState(), vm.smbShares.value)
         } finally {
             env.close()
         }

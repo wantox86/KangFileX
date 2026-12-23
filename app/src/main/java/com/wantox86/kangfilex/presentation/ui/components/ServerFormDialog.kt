@@ -94,6 +94,8 @@ import com.wantox86.kangfilex.presentation.model.RootNetworkSection
 import com.wantox86.kangfilex.presentation.model.ServerFormInput
 import com.wantox86.kangfilex.presentation.model.ServerFormState
 import com.wantox86.kangfilex.presentation.model.ServerFormValidation
+import com.wantox86.kangfilex.presentation.model.SmbScanState
+import com.wantox86.kangfilex.presentation.model.SmbShareListState
 import com.wantox86.kangfilex.presentation.ui.theme.KangColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -157,7 +159,13 @@ fun ServerFormDialog(
     onSave: (ServerConfig, String?) -> Unit,
     testState: ServerTestState,
     onTest: (ServerConfig, String?) -> Unit,
-    onClearTest: () -> Unit
+    onClearTest: () -> Unit,
+    smbScan: SmbScanState,
+    onSmbScan: () -> Unit,
+    onSmbScanCancel: () -> Unit,
+    smbShares: SmbShareListState,
+    onSmbListShares: (ServerConfig, String?) -> Unit,
+    onSmbSharesClear: () -> Unit
 ) {
     val editing = state.editing
     val isEdit = editing != null
@@ -274,7 +282,11 @@ fun ServerFormDialog(
         else -> "Tambah Server FTP / FTPS"
     }
 
-    fun clearTestResult() = onClearTest()
+    // Field selain nama share yang berubah membuat daftar share lama tidak berlaku.
+    fun clearTestResult() {
+        onClearTest()
+        if (isSmb) onSmbSharesClear()
+    }
 
     val scrollState = rememberScrollState()
     val configuration = LocalConfiguration.current
@@ -321,6 +333,19 @@ fun ServerFormDialog(
             val pwd = buildSecret()
             hideIme()
             onTest(config, pwd)
+        }
+    }
+
+    // Daftar share tidak butuh label/nama share, hanya host dan port yang valid.
+    val onListSharesClick: () -> Unit = {
+        hostTouched = true
+        if (secretLost) {
+            blockedByLostSecret++
+        } else if (errors.host == null && errors.port == null) {
+            onSmbListShares(
+                ServerFormValidation.buildConfig(formInput, serverId, editing),
+                buildSecret()
+            )
         }
     }
 
@@ -393,6 +418,22 @@ fun ServerFormDialog(
                             ),
                             colors = serverFormTextFieldColors()
                         )
+
+                        if (isSmb) {
+                            SmbScanSection(
+                                state = smbScan,
+                                onScan = onSmbScan,
+                                onCancel = onSmbScanCancel,
+                                onPick = { server ->
+                                    onSmbScanCancel()
+                                    host = server.address
+                                    hostTouched = true
+                                    portText = ServerFormValidation.defaultPort(ProtocolType.SMB).toString()
+                                    portEdited = false
+                                    clearTestResult()
+                                }
+                            )
+                        }
 
                         if (!isSmb && !isSftp) {
                             Column(modifier = Modifier.fillMaxWidth()) {
@@ -479,36 +520,6 @@ fun ServerFormDialog(
                         )
 
                         if (isSmb) {
-                            OutlinedTextField(
-                                value = shareName,
-                                onValueChange = {
-                                    shareName = it
-                                    shareTouched = true
-                                    clearTestResult()
-                                },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .then(rememberBringIntoViewOnFocusModifier()),
-                                singleLine = true,
-                                label = { Text("Nama Share *") },
-                                placeholder = { Text("Mis. Media", color = KangColors.TextMuted) },
-                                isError = visibleShareError != null,
-                                supportingText = visibleShareError?.let { err ->
-                                    {
-                                        Text(
-                                            text = err,
-                                            color = KangColors.ErrorRed,
-                                            style = MaterialTheme.typography.bodySmall
-                                        )
-                                    }
-                                },
-                                keyboardOptions = KeyboardOptions(
-                                    autoCorrectEnabled = false,
-                                    imeAction = ImeAction.Next
-                                ),
-                                colors = serverFormTextFieldColors()
-                            )
-
                             OutlinedTextField(
                                 value = domain,
                                 onValueChange = {
@@ -660,7 +671,7 @@ fun ServerFormDialog(
                                     keyboardOptions = KeyboardOptions(
                                         keyboardType = KeyboardType.Password,
                                         autoCorrectEnabled = false,
-                                        imeAction = if (isSmb) ImeAction.Done else ImeAction.Next
+                                        imeAction = ImeAction.Next
                                     ),
                                     colors = serverFormTextFieldColors()
                                 )
@@ -735,6 +746,49 @@ fun ServerFormDialog(
                                     colors = serverFormTextFieldColors()
                                 )
                             }
+                        }
+
+                        if (isSmb) {
+                            OutlinedTextField(
+                                value = shareName,
+                                onValueChange = {
+                                    shareName = it
+                                    shareTouched = true
+                                    onClearTest()
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .then(rememberBringIntoViewOnFocusModifier()),
+                                singleLine = true,
+                                label = { Text("Nama Share *") },
+                                placeholder = { Text("Mis. Media", color = KangColors.TextMuted) },
+                                isError = visibleShareError != null,
+                                supportingText = visibleShareError?.let { err ->
+                                    {
+                                        Text(
+                                            text = err,
+                                            color = KangColors.ErrorRed,
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                    }
+                                },
+                                keyboardOptions = KeyboardOptions(
+                                    autoCorrectEnabled = false,
+                                    imeAction = ImeAction.Done
+                                ),
+                                colors = serverFormTextFieldColors()
+                            )
+
+                            SmbShareSection(
+                                state = smbShares,
+                                onLoad = onListSharesClick,
+                                onCancel = onSmbSharesClear,
+                                onPick = { picked ->
+                                    shareName = picked
+                                    shareTouched = true
+                                    onClearTest()
+                                }
+                            )
                         }
 
                         if (!isSmb) {

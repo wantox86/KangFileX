@@ -269,7 +269,15 @@ fun DualPaneScreen(
 
     uiState.serverForm?.let { formState ->
         val serverTest by viewModel.serverTest.collectAsStateWithLifecycle()
+        val smbScan by viewModel.smbScan.collectAsStateWithLifecycle()
+        val smbShares by viewModel.smbShares.collectAsStateWithLifecycle()
         ServerFormDialog(
+            smbScan = smbScan,
+            onSmbScan = viewModel::onSmbScanRequested,
+            onSmbScanCancel = viewModel::onSmbScanCancel,
+            smbShares = smbShares,
+            onSmbListShares = viewModel::onSmbSharesRequested,
+            onSmbSharesClear = viewModel::onSmbSharesClear,
             state = formState,
             onDismiss = viewModel::onServerFormDismiss,
             onSave = { config, password -> viewModel.saveServer(config, password) },

@@ -23,6 +23,8 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.wantox86.kangfilex.data.local.LocalVfsProvider
 import com.wantox86.kangfilex.data.local.StorageVolumeDetector
+import com.wantox86.kangfilex.data.net.AndroidSmbDiscovery
+import com.wantox86.kangfilex.data.smb.SmbjShareLister
 import com.wantox86.kangfilex.data.transfer.TransferQueueManager
 import com.wantox86.kangfilex.di.AppContainer
 import com.wantox86.kangfilex.domain.open.OpenCache
@@ -49,7 +51,9 @@ class MainActivity : ComponentActivity() {
             knownHostStore = container.knownHostStore,
             openCache = OpenCache(java.io.File(cacheDir, OpenCache.DIR_NAME)),
             primaryStorageRoot = Environment.getExternalStorageDirectory().path,
-            mimeLookup = ExternalFileOpener::mimeFromExtension
+            mimeLookup = ExternalFileOpener::mimeFromExtension,
+            smbDiscovery = AndroidSmbDiscovery(applicationContext),
+            smbShareLister = SmbjShareLister()
         )
     }
 
