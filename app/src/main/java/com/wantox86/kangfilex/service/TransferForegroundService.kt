@@ -113,27 +113,49 @@ class TransferForegroundService : Service() {
     }
 
     private fun drainPendingOutcomes(manager: TransferQueueManager) {
-        var latestJobId: String? = null
+        val batch = mutableListOf<TransferOutcome>()
         while (true) {
             val outcome = manager.pollNotificationOutcome() ?: break
             notifySafe(nextResultNotificationId(), buildResultNotification(outcome))
-            latestJobId = outcome.jobId
+            batch += outcome
         }
-        latestJobId?.let { notifySafe(NOTIFICATION_ID_RESULT_SUMMARY, buildResultSummaryNotification(it)) }
+        if (batch.isEmpty()) return
+        val detailJobId = TransferNotificationIntents.summaryDetailJobId(activeResultChildren(), batch)
+        notifySafe(NOTIFICATION_ID_RESULT_SUMMARY, buildResultSummaryNotification(detailJobId))
+    }
+
+    /**
+     * Anak grup hasil yang masih tampil, terlama dulu: (jobId, punya laporan Detail). Dibaca dari
+     * sistem (bukan field service) karena service berhenti setelah tiap antrean habis.
+     */
+    private fun activeResultChildren(): List<Pair<String?, Boolean>> {
+        val nm = getSystemService(NotificationManager::class.java) ?: return emptyList()
+        return resultChildren(nm)
+            .sortedBy { it.postTime }
+            .map {
+                val extras = it.notification.extras
+                extras.getString(TransferNotificationIntents.EXTRA_TRANSFER_JOB_ID) to
+                    extras.getBoolean(EXTRA_HAS_REPORT)
+            }
     }
 
     /**
      * Ringkasan grup milik sendiri. Tanpa ini sistem membuat grup otomatis yang tap-nya hanya
-     * membuka launcher tanpa jobId; di sini tap kartu grup membuka Detail job terakhir.
+     * membuka launcher tanpa jobId; di sini tap kartu grup membuka Detail job terakhir yang punya
+     * laporan (atau sekadar aplikasi bila tidak ada).
      * Sengaja tanpa nama berkas dan tanpa autoCancel (membatalkan ringkasan ikut menghapus
      * seluruh notifikasi hasil di grup).
      */
-    private fun buildResultSummaryNotification(latestJobId: String): Notification =
+    private fun buildResultSummaryNotification(detailJobId: String?): Notification =
         NotificationCompat.Builder(this, CHANNEL_ID_RESULT)
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setContentTitle("Hasil transfer")
-            .setContentText("Ketuk untuk detail transfer terakhir")
-            .setContentIntent(createResultPendingIntent(latestJobId))
+            .setContentText(
+                if (detailJobId != null) "Ketuk untuk detail transfer bermasalah" else "Ketuk untuk membuka aplikasi"
+            )
+            .setContentIntent(
+                detailJobId?.let { createResultPendingIntent(it) } ?: createMainActivityPendingIntent()
+            )
             .setGroup(GROUP_KEY_RESULT)
             .setGroupSummary(true)
             .setOnlyAlertOnce(true)
@@ -300,7 +322,12 @@ class TransferForegroundService : Service() {
             .setStyle(NotificationCompat.BigTextStyle().bigText(text.expanded))
             .setContentIntent(createResultPendingIntent(outcome.jobId))
             .setGroup(GROUP_KEY_RESULT)
-            .addExtras(Bundle().apply { putString(TransferNotificationIntents.EXTRA_TRANSFER_JOB_ID, outcome.jobId) })
+            .addExtras(
+                Bundle().apply {
+                    putString(TransferNotificationIntents.EXTRA_TRANSFER_JOB_ID, outcome.jobId)
+                    putBoolean(EXTRA_HAS_REPORT, TransferOutcomeTexts.report(outcome) != null)
+                }
+            )
             .setAutoCancel(true)
             .setOngoing(false)
             .setPriority(NotificationCompat.PRIORITY_LOW)
@@ -390,6 +417,7 @@ class TransferForegroundService : Service() {
         const val CHANNEL_ID_RESULT = "kangfilex_transfer_result"
         const val NOTIFICATION_ID_PROGRESS = 1001
         private const val NOTIFICATION_ID_RESULT_SUMMARY = 1002
+        private const val EXTRA_HAS_REPORT = "com.wantox86.kangfilex.extra.HAS_REPORT"
         private const val GROUP_KEY_RESULT = "com.wantox86.kangfilex.group.TRANSFER_RESULT"
 
         private const val REQUEST_CODE_CANCEL = 101
@@ -400,6 +428,9 @@ class TransferForegroundService : Service() {
 
         private fun nextResultNotificationId(): Int = resultNotificationCounter.incrementAndGet()
 
+        private fun resultChildren(nm: NotificationManager) = nm.activeNotifications
+            .filter { it.id != NOTIFICATION_ID_RESULT_SUMMARY && it.notification.group == GROUP_KEY_RESULT }
+
         /**
          * Dipanggil saat notifikasi hasil dibuka. autoCancel anak terakhir tidak ikut menghapus
          * ringkasan grup, sehingga ringkasan yatim dibatalkan di sini. Anak milik [openedJobId]
@@ -407,8 +438,7 @@ class TransferForegroundService : Service() {
          */
         fun dismissOrphanResultSummary(context: Context, openedJobId: String) {
             val nm = context.getSystemService(NotificationManager::class.java) ?: return
-            val childJobIds = nm.activeNotifications
-                .filter { it.id != NOTIFICATION_ID_RESULT_SUMMARY && it.notification.group == GROUP_KEY_RESULT }
+            val childJobIds = resultChildren(nm)
                 .map { it.notification.extras.getString(TransferNotificationIntents.EXTRA_TRANSFER_JOB_ID) }
             if (TransferNotificationIntents.isSummaryOrphan(childJobIds, openedJobId)) {
                 nm.cancel(NOTIFICATION_ID_RESULT_SUMMARY)

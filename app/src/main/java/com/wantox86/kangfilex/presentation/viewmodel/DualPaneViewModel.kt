@@ -1,5 +1,6 @@
 package com.wantox86.kangfilex.presentation.viewmodel
 
+import com.wantox86.kangfilex.presentation.model.DisplayNames
 import com.wantox86.kangfilex.presentation.model.ServerTestState
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -652,7 +653,7 @@ class DualPaneViewModel(
                     _uiState.update { it.copy(fileOpDialog = null) }
                     treeFor(activePane).clearSelection()
                     refreshBothPanesInternal()
-                    _events.tryEmit(UiEvent.ShowSnackbar("Berhasil diubah menjadi '$trimmedName'"))
+                    _events.tryEmit(UiEvent.ShowSnackbar("Berhasil diubah menjadi '${DisplayNames.safe(trimmedName)}'"))
                 },
                 onFailure = { error ->
                     val message = error.message ?: "Gagal mengubah nama"

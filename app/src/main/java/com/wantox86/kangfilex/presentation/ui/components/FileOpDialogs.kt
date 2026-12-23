@@ -167,7 +167,7 @@ fun RenameDialog(
             onValueChange = { textFieldValue = it },
             modifier = Modifier
                 .fillMaxWidth()
-                .then(rememberBringIntoViewOnFocusModifier(hasError = state.error != null)),
+                .then(rememberBringIntoViewOnFocusModifier(hasError = state.error != null || hasBidi)),
             singleLine = true,
             label = { Text("Nama baru") },
             isError = state.error != null,

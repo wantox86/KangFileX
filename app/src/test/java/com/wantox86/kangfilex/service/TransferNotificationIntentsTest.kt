@@ -1,5 +1,8 @@
 package com.wantox86.kangfilex.service
 
+import com.wantox86.kangfilex.data.transfer.TransferOutcome
+import com.wantox86.kangfilex.domain.transfer.TransferOperation
+import com.wantox86.kangfilex.domain.transfer.TransferResult
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
@@ -115,5 +118,22 @@ class TransferNotificationIntentsTest {
         assertFalse(TransferNotificationIntents.isSummaryOrphan(listOf("a", "b"), "a"))
         assertFalse(TransferNotificationIntents.isSummaryOrphan(listOf<String?>(null), "a"))
     }
-}
 
+    @Test
+    fun summaryDetailJobId_skipsNewerOutcomeWithoutReport() {
+        val failed = TransferOutcome.Failed(jobId = "a", message = "gagal")
+        val clean = TransferOutcome.Completed("b", TransferOperation.COPY, TransferResult(1, 0, 4L, emptyList()))
+        val cancelled = TransferOutcome.Cancelled(jobId = "c")
+
+        assertEquals("a", TransferNotificationIntents.summaryDetailJobId(emptyList(), listOf(failed, clean, cancelled)))
+        assertEquals("a", TransferNotificationIntents.summaryDetailJobId(listOf("a" to true, "b" to false), listOf(clean)))
+        assertEquals("a", TransferNotificationIntents.summaryDetailJobId(listOf("old" to true), listOf(failed)))
+    }
+
+    @Test
+    fun summaryDetailJobId_nullWhenNothingHasReport() {
+        val clean = TransferOutcome.Completed("b", TransferOperation.COPY, TransferResult(1, 0, 4L, emptyList()))
+
+        assertNull(TransferNotificationIntents.summaryDetailJobId(listOf("x" to false, null to true), listOf(clean)))
+    }
+}
