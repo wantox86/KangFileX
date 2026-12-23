@@ -46,12 +46,18 @@ internal object NetBiosName {
         return null
     }
 
-    fun query(host: String, timeoutMillis: Int, bind: (DatagramSocket) -> Unit = {}): String? = runCatching {
+    /** Gagal [bind] berarti tidak ada paket yang dikirim (hasil null). */
+    fun query(
+        host: String,
+        timeoutMillis: Int,
+        port: Int = PORT,
+        bind: (DatagramSocket) -> Unit = {}
+    ): String? = runCatching {
         DatagramSocket().use { socket ->
-            runCatching { bind(socket) }
+            bind(socket)
             socket.soTimeout = timeoutMillis
             val address = InetAddress.getByName(host)
-            socket.connect(address, PORT)
+            socket.connect(address, port)
             val request = request()
             socket.send(DatagramPacket(request, request.size))
             val buffer = ByteArray(1024)

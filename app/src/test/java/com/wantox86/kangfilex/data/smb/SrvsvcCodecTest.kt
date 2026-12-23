@@ -102,4 +102,30 @@ class SrvsvcCodecTest {
         assertEquals(request.size, request[8].toInt())
         assertEquals(15, request[22].toInt())
     }
+
+    /** Server yang mengulang [pdu] tanpa akhir; dibatasi supaya regresi gagal, bukan menggantung. */
+    private fun endless(pdu: ByteArray): (ByteArray) -> Int {
+        var calls = 0
+        return { buffer ->
+            check(++calls <= 5_000) { "loop tidak berhenti" }
+            pdu.copyInto(buffer)
+            pdu.size
+        }
+    }
+
+    @Test
+    fun endlessFragmentsWithoutLastFlagAreRejected() {
+        assertThrows(IOException::class.java) {
+            SrvsvcCodec.readResponseStub(endless(responsePdu(ByteArray(0), 0)))
+        }
+        assertThrows(IOException::class.java) {
+            SrvsvcCodec.readResponseStub(endless(responsePdu(ByteArray(1), 0)))
+        }
+    }
+
+    @Test
+    fun overlongShareNamesAreDropped() {
+        val shares = listOf(SmbShareInfo("a".repeat(80), 0), SmbShareInfo("b".repeat(81), 0))
+        assertEquals(listOf("a".repeat(80)), selectableShareNames(shares))
+    }
 }

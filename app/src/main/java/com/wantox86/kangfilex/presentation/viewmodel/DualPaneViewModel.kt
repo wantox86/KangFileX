@@ -4,6 +4,10 @@ import com.wantox86.kangfilex.presentation.model.ServerTestState
 import com.wantox86.kangfilex.data.net.DiscoveredSmbServer
 import com.wantox86.kangfilex.data.net.SmbDiscovery
 import com.wantox86.kangfilex.data.net.SmbScanEvent
+import com.wantox86.kangfilex.data.net.SmbScanBindException
+import com.wantox86.kangfilex.presentation.model.SMB_SCAN_BIND_MESSAGE
+import com.wantox86.kangfilex.presentation.model.SMB_SCAN_NO_HOSTS_MESSAGE
+import com.wantox86.kangfilex.presentation.model.secretRetypeMessage
 import com.wantox86.kangfilex.data.smb.SmbShareLister
 import com.wantox86.kangfilex.presentation.model.SmbScanState
 import com.wantox86.kangfilex.presentation.model.SmbShareListState
@@ -949,10 +953,13 @@ class DualPaneViewModel(
                             }
                         }
                         SmbScanEvent.NoLan -> message = SMB_SCAN_NO_LAN_MESSAGE
+                        SmbScanEvent.NoHosts -> message = SMB_SCAN_NO_HOSTS_MESSAGE
                     }
                 }
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (_: SmbScanBindException) {
+                message = SMB_SCAN_BIND_MESSAGE
             } catch (_: Exception) {
                 message = SMB_SCAN_FAILED_MESSAGE
             }
@@ -975,8 +982,7 @@ class DualPaneViewModel(
 
     /**
      * Mengambil daftar share untuk [config]. Secret hanya diteruskan ke [SmbShareLister] dan tidak disimpan di
-     * state. Password tersimpan hanya dipakai bila host dan port masih sama dengan server yang disimpan, supaya
-     * tidak terkirim ke server lain hasil scan.
+     * state. Password tersimpan hanya dipakai bila endpoint masih sama ([ServerRepository.requiresSecretRetype]).
      */
     fun onSmbSharesRequested(config: ServerConfig, password: String?) {
         val lister = smbShareLister ?: return
@@ -984,23 +990,27 @@ class DualPaneViewModel(
         _smbShares.value = SmbShareListState(running = true)
         smbSharesJob = viewModelScope.launch(mainDispatcher) {
             val state = try {
-                val saved = _uiState.value.servers.firstOrNull { it.config.id == config.id }?.config
-                val sameEndpoint = saved != null && saved.host == config.host && saved.port == config.port
-                val secret = when {
-                    config.anonymous -> null
-                    !password.isNullOrBlank() -> password
-                    sameEndpoint -> withContext(ioDispatcher) { serverRepository?.getPassword(config.id) }
-                    else -> null
+                val retype = withContext(ioDispatcher) {
+                    serverRepository?.requiresSecretRetype(config, password) == true
                 }
-                if (saved != null && !sameEndpoint && !config.anonymous && secret == null &&
-                    !config.username.isNullOrBlank()
-                ) {
+                // Username kosong = guest: tidak ada secret yang dikirim, jadi boleh lanjut tanpa secret.
+                if (retype && !config.username.isNullOrBlank()) {
                     SmbShareListState(message = SMB_SHARES_RETYPE_PASSWORD_MESSAGE)
                 } else {
+                    val secret = when {
+                        config.anonymous || retype -> null
+                        !password.isNullOrBlank() -> password
+                        else -> withContext(ioDispatcher) { serverRepository?.getPassword(config.id) }
+                    }
                     val shares = lister.listShares(config, secret)
                     SmbShareListState(
-                        shares = shares,
-                        message = SMB_SHARES_EMPTY_MESSAGE.takeIf { shares.isEmpty() }
+                        shares = shares.take(MAX_LISTED_SHARES),
+                        message = when {
+                            shares.isEmpty() -> SMB_SHARES_EMPTY_MESSAGE
+                            shares.size > MAX_LISTED_SHARES ->
+                                "Menampilkan $MAX_LISTED_SHARES dari ${shares.size} share. $SMB_SHARES_MANUAL_SUFFIX"
+                            else -> null
+                        }
                     )
                 }
             } catch (ce: CancellationException) {
@@ -1041,6 +1051,12 @@ class DualPaneViewModel(
             !password.isNullOrBlank() -> password
             else -> serverRepository?.let { repo ->
                 try {
+                    if (withContext(ioDispatcher) { repo.requiresSecretRetype(config, password) }) {
+                        return ServerTestResult.Failure(
+                            kind = ConnectionErrorKind.CONFIG_INVALID,
+                            message = secretRetypeMessage(config)
+                        )
+                    }
                     withContext(ioDispatcher) { repo.getPassword(config.id) }
                 } catch (ce: CancellationException) {
                     throw ce
@@ -1195,6 +1211,12 @@ class DualPaneViewModel(
         val registry = providerRegistry ?: return
         viewModelScope.launch(mainDispatcher) {
             try {
+                // Diperiksa sebelum memutus koneksi: Simpan yang ditolak tidak boleh berdampak apa pun.
+                if (withContext(ioDispatcher) { repo.requiresSecretRetype(config, password) }) {
+                    onServerTestClear()
+                    _serverTest.value = ServerTestState(saveError = secretRetypeMessage(config))
+                    return@launch
+                }
                 if (registry.isServerConnected(config.id)) {
                     withContext(ioDispatcher) {
                         transferQueueManager.cancelJobsUsing(config.id)
@@ -1683,6 +1705,7 @@ class DualPaneViewModel(
         const val MAX_STORED_REPORTS = 20
         private const val OPEN_PROGRESS_INTERVAL_NANOS = 150_000_000L
         internal const val MAX_DELETE_REASON_CHARS = 150
+        internal const val MAX_LISTED_SHARES = 200
         private const val CHILD_COUNT_CONCURRENCY = 4
         private const val CHILD_COUNT_BATCH = 32
         internal const val CHILD_COUNT_SYNC_MIN_INTERVAL_MS = 200L

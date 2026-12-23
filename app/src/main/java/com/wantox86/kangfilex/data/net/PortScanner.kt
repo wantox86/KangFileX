@@ -6,6 +6,9 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.io.IOException
+import java.net.InetSocketAddress
+import java.net.Socket
 
 /**
  * Menjalankan [probe] untuk tiap host dengan paling banyak [concurrency] probe berjalan bersamaan.
@@ -34,3 +37,22 @@ internal suspend fun probeHosts(
         }
     }
 }
+
+/**
+ * True bila TCP [port] di [host] menerima koneksi. Kegagalan [bind] dilempar sebagai [SmbScanBindException]:
+ * probe tidak pernah diam-diam lewat jaringan lain.
+ */
+internal fun probeTcp(host: String, port: Int, timeoutMillis: Int, bind: (Socket) -> Unit): Boolean =
+    Socket().use { socket ->
+        try {
+            bind(socket)
+        } catch (e: Exception) {
+            throw SmbScanBindException(e)
+        }
+        try {
+            socket.connect(InetSocketAddress(host, port), timeoutMillis)
+            true
+        } catch (_: IOException) {
+            false
+        }
+    }

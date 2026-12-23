@@ -8,6 +8,15 @@ import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Test
+import java.net.SocketTimeoutException
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.ServerSocket
+import java.net.InetAddress
+import java.io.IOException
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PortScannerTest {
@@ -62,5 +71,34 @@ class PortScannerTest {
         advanceUntilIdle()
         assertEquals(10, reported)
         assertEquals(20, started)
+    }
+
+    @Test
+    fun bindFailureIsReportedInsteadOfProbingUnbound() {
+        ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { server ->
+            assertTrue(probeTcp("127.0.0.1", server.localPort, 1_000) {})
+            assertThrows(SmbScanBindException::class.java) {
+                probeTcp("127.0.0.1", server.localPort, 1_000) { throw IOException("EPERM") }
+            }
+        }
+    }
+
+    @Test
+    fun netBiosSendsNothingWhenBindFails() {
+        DatagramSocket(0, InetAddress.getLoopbackAddress()).use { server ->
+            server.soTimeout = 300
+            NetBiosName.query("127.0.0.1", 100, server.localPort) { throw IOException("EPERM") }
+            assertThrows(SocketTimeoutException::class.java) {
+                server.receive(DatagramPacket(ByteArray(100), 100))
+            }
+        }
+    }
+
+    @Test
+    fun narrowSubnetIsNotReportedAsDisconnected() {
+        assertEquals(SmbScanEvent.NoLan, scanBlocker(null, 0))
+        assertEquals(SmbScanEvent.NoHosts, scanBlocker("192.168.1.5", 32))
+        assertEquals(SmbScanEvent.NoHosts, scanBlocker("192.168.1.5", 31))
+        assertNull(scanBlocker("192.168.1.5", 24))
     }
 }

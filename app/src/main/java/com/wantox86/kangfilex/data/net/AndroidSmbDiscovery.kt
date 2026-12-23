@@ -21,8 +21,6 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.Inet4Address
-import java.net.InetSocketAddress
-import java.net.Socket
 import kotlin.coroutines.resume
 
 /**
@@ -38,11 +36,12 @@ class AndroidSmbDiscovery(context: Context) : SmbDiscovery {
     @OptIn(ExperimentalCoroutinesApi::class)
     override fun scan(): Flow<SmbScanEvent> = channelFlow {
         val lan = currentLan()
-        val hosts = lan?.let { LanSubnet.hostsFor(it.address, it.prefixLength) }.orEmpty()
-        if (lan == null || hosts.isEmpty()) {
-            send(SmbScanEvent.NoLan)
+        val blocker = scanBlocker(lan?.address, lan?.prefixLength ?: 0)
+        if (lan == null || blocker != null) {
+            send(blocker ?: SmbScanEvent.NoLan)
             return@channelFlow
         }
+        val hosts = LanSubnet.hostsFor(lan.address, lan.prefixLength)
         send(SmbScanEvent.Progress(0, hosts.size))
         val mdns = launch { collectMdnsNames() }
         val dispatcher = Dispatchers.IO.limitedParallelism(CONCURRENCY)
@@ -51,12 +50,16 @@ class AndroidSmbDiscovery(context: Context) : SmbDiscovery {
         probeHosts(
             hosts = hosts,
             concurrency = CONCURRENCY,
-            probe = { host -> withContext(dispatcher) { isSmbOpen(lan.network, host) } },
+            probe = { host ->
+                withContext(dispatcher) {
+                    probeTcp(host, SMB_PORT, PROBE_TIMEOUT_MILLIS) { lan.network.bindSocket(it) }
+                }
+            },
             onProbed = { host, open ->
                 if (open) {
                     send(SmbScanEvent.Found(host))
                     netBios += this@channelFlow.launch(Dispatchers.IO) {
-                        NetBiosName.query(host, NETBIOS_TIMEOUT_MILLIS) { lan.network.bindSocket(it) }
+                        NetBiosName.query(host, NETBIOS_TIMEOUT_MILLIS, bind = { lan.network.bindSocket(it) })
                             ?.let { send(SmbScanEvent.Named(host, it)) }
                     }
                 }
@@ -84,13 +87,6 @@ class AndroidSmbDiscovery(context: Context) : SmbDiscovery {
                 ?.let { link -> link.address.hostAddress?.let { Lan(network, it, link.prefixLength) } }
         }
     }
-
-    private fun isSmbOpen(network: Network, host: String): Boolean = runCatching {
-        Socket().use { socket ->
-            runCatching { network.bindSocket(socket) }
-            socket.connect(InetSocketAddress(host, SMB_PORT), PROBE_TIMEOUT_MILLIS)
-        }
-    }.isSuccess
 
     /**
      * Discovery `_smb._tcp` sampai dibatalkan. Resolve dijalankan satu per satu karena NsdManager lama menolak

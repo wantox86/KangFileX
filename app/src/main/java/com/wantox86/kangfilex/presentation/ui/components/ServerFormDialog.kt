@@ -651,7 +651,7 @@ fun ServerFormDialog(
                                     } else if (isEdit) {
                                         {
                                             Text(
-                                                text = "Kosongkan untuk tetap memakai password lama",
+                                                text = "Kosongkan untuk tetap memakai password lama (ketik ulang bila host/port berubah)",
                                                 color = KangColors.TextMuted,
                                                 style = MaterialTheme.typography.bodySmall
                                             )
@@ -879,6 +879,25 @@ fun ServerFormDialog(
                                 withFrameNanos { }
                                 testResultRequester.bringIntoView()
                             }
+                        }
+                        testState.saveError?.let { message ->
+                            val errorRequester = remember { BringIntoViewRequester() }
+                            LaunchedEffect(message) {
+                                awaitImeClosed(snapshotFlow { resultImeInsets.getBottom(resultDensity) })
+                                withFrameNanos { }
+                                errorRequester.bringIntoView()
+                            }
+                            Text(
+                                text = message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = KangColors.ErrorRed,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .bringIntoViewRequester(errorRequester)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(KangColors.ErrorRed.copy(alpha = 0.14f))
+                                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                            )
                         }
                         testResult?.let { result ->
                             TestConnectionResultBanner(

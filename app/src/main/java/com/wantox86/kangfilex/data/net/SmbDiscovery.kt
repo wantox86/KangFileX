@@ -10,6 +10,19 @@ sealed interface SmbScanEvent {
 
     /** Perangkat tidak tersambung ke WiFi/Ethernet dengan alamat IPv4. */
     data object NoLan : SmbScanEvent
+
+    /** Tersambung, tetapi subnet tidak memuat host lain yang bisa di-scan. */
+    data object NoHosts : SmbScanEvent
+}
+
+/** Socket tidak bisa diikat ke jaringan LAN; scan dihentikan daripada lewat rute lain. */
+class SmbScanBindException(cause: Throwable) : Exception(cause)
+
+/** Alasan scan tidak bisa dimulai untuk alamat LAN [address] (null = tidak ada LAN), atau null bila bisa. */
+internal fun scanBlocker(address: String?, prefixLength: Int): SmbScanEvent? = when {
+    address == null -> SmbScanEvent.NoLan
+    LanSubnet.hostsFor(address, prefixLength).isEmpty() -> SmbScanEvent.NoHosts
+    else -> null
 }
 
 /** Pencarian server SMB di subnet lokal. Flow selesai saat scan habis; membatalkan collector menghentikannya. */

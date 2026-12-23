@@ -20,6 +20,10 @@ data class SmbShareListState(
 
 const val SMB_SCAN_NO_LAN_MESSAGE =
     "Tidak tersambung ke WiFi/Ethernet. Sambungkan ke jaringan lokal atau isi host secara manual."
+const val SMB_SCAN_NO_HOSTS_MESSAGE =
+    "Subnet terlalu sempit (mis. /31 atau /32), tidak ada host lain untuk di-scan. Isi host secara manual."
+const val SMB_SCAN_BIND_MESSAGE =
+    "Scan tidak bisa memakai WiFi/Ethernet (mis. dibatasi VPN). Isi host secara manual."
 const val SMB_SCAN_EMPTY_MESSAGE = "Tidak ada server SMB ditemukan. Isi host secara manual."
 const val SMB_SCAN_FAILED_MESSAGE = "Scan jaringan gagal. Isi host secara manual."
 const val SMB_SHARES_EMPTY_MESSAGE = "Tidak ada share yang terlihat. Ketik nama share secara manual."

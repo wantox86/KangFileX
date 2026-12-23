@@ -114,7 +114,13 @@ private fun DiscoveryItem(title: String, subtitle: String?, onClick: () -> Unit)
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(modifier = Modifier.weight(1f)) {
-            Text(text = title, style = MaterialTheme.typography.bodyMedium, color = KangColors.TextPrimary)
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                color = KangColors.TextPrimary,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
             if (subtitle != null) {
                 Text(
                     text = subtitle,

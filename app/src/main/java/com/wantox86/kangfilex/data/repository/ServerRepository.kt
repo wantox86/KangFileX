@@ -3,12 +3,16 @@ package com.wantox86.kangfilex.data.repository
 import com.wantox86.kangfilex.data.db.ServerDao
 import com.wantox86.kangfilex.data.db.toConfig
 import com.wantox86.kangfilex.data.db.toEntity
+import com.wantox86.kangfilex.data.net.HostNames
 import com.wantox86.kangfilex.data.security.CredentialUnavailableException
 import com.wantox86.kangfilex.data.security.CredentialVault
 import com.wantox86.kangfilex.domain.model.ServerConfig
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import java.util.UUID
+
+/** Simpan ditolak: endpoint berubah sehingga secret lama tidak boleh dipertahankan; harus diisi ulang. */
+class SecretRetypeRequiredException : Exception()
 
 class ServerRepository(
     private val dao: ServerDao,
@@ -27,7 +31,8 @@ class ServerRepository(
     /**
      * Simpan metadata ke Room dan secret ke vault.
      *
-     * - `password == null` mempertahankan secret yang sudah ada.
+     * - `password == null` mempertahankan secret yang sudah ada, KECUALI host/port/protokol berubah: maka
+     *   [SecretRetypeRequiredException] dilempar dan tidak ada yang ditulis.
      * - `config.anonymous == true` menghapus secret dari vault.
      * - `createdAt` dipertahankan dari data lama jika id sudah ada; untuk data baru dengan
      *   `createdAt == 0L`, diisi waktu saat ini. `updatedAt` selalu diperbarui.
@@ -35,6 +40,7 @@ class ServerRepository(
     suspend fun save(config: ServerConfig, password: String?): ServerConfig {
         val now = nowMillis()
         val existing = dao.getById(config.id)
+        if (requiresSecretRetype(config, password)) throw SecretRetypeRequiredException()
         val resolvedCreatedAt = when {
             existing != null -> existing.createdAt
             config.createdAt != 0L -> config.createdAt
@@ -69,6 +75,28 @@ class ServerRepository(
             throw t
         }
         return finalConfig
+    }
+
+    /**
+     * True bila [config] mengarah ke endpoint (protokol, host, port) yang berbeda dari yang tersimpan, ada
+     * secret tersimpan, dan [newSecret] kosong. Secret tersimpan tidak boleh dipakai untuk endpoint itu.
+     * Secret yang tidak bisa dibuka tetap dianggap ada.
+     */
+    suspend fun requiresSecretRetype(config: ServerConfig, newSecret: String?): Boolean {
+        if (config.anonymous || !newSecret.isNullOrBlank()) return false
+        val saved = dao.getById(config.id)?.toConfig() ?: return false
+        if (sameEndpoint(saved, config)) return false
+        return try {
+            vault.getSecret(config.id) != null
+        } catch (_: CredentialUnavailableException) {
+            true
+        }
+    }
+
+    private fun sameEndpoint(a: ServerConfig, b: ServerConfig): Boolean {
+        fun host(c: ServerConfig) = c.host.trim().let { HostNames.toAscii(it) ?: it }.lowercase()
+        fun port(c: ServerConfig) = if (c.port > 0) c.port else c.protocol.defaultPort
+        return a.protocol == b.protocol && port(a) == port(b) && host(a) == host(b)
     }
 
     /**

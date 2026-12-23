@@ -21,6 +21,11 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.withContext
 import java.util.EnumSet
+import javax.net.SocketFactory
+import kotlinx.coroutines.withTimeoutOrNull
+import java.net.InetAddress
+import java.net.Socket
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 
 /** Mengambil nama share yang bisa dipilih dari sebuah server SMB. [ServerConfig.shareName] diabaikan. */
@@ -32,33 +37,56 @@ interface SmbShareLister {
  * NetShareEnum lewat named pipe `IPC$\srvsvc` memakai smbj. Kegagalan dilempar sebagai [VfsConnectionException]
  * tanpa memuat kredensial.
  */
-class SmbjShareLister(private val dispatcher: CoroutineDispatcher = Dispatchers.IO) : SmbShareLister {
+class SmbjShareLister(
+    private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val totalTimeoutMillis: Long = TOTAL_TIMEOUT_MILLIS
+) : SmbShareLister {
 
     override suspend fun listShares(config: ServerConfig, secret: String?): List<String> = withContext(dispatcher) {
+        // Batas total: timeout per paket saja tidak menghentikan server yang menjawab tanpa habis.
+        withTimeoutOrNull(totalTimeoutMillis) { fetch(config, secret, coroutineContext.job) }
+            ?: throw VfsConnectionException(
+                ConnectionErrorKind.TIMEOUT,
+                VfsConnectionException.defaultMessage(ConnectionErrorKind.TIMEOUT)
+            )
+    }
+
+    private fun fetch(config: ServerConfig, secret: String?, job: Job): List<String> {
         val host = HostNames.toAscii(config.host)
             ?: throw VfsConnectionException(ConnectionErrorKind.CONFIG_INVALID, "Host server tidak valid")
         val port = if (config.port > 0) config.port else ProtocolType.SMB.defaultPort
+        val sockets = TrackingSocketFactory()
         val client = SMBClient(
             SmbConfig.builder()
+                .withSocketFactory(sockets)
                 .withTimeout(TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .withSoTimeout(SO_TIMEOUT_SECONDS, TimeUnit.SECONDS)
                 .withMultiProtocolNegotiate(true)
                 .build()
         )
-        // I/O smbj memblokir: saat dibatalkan, tutup client supaya panggilan yang menggantung ikut putus.
-        val closeOnCancel = closeWhenCancelled(coroutineContext.job) { client.close() }
+        // I/O smbj memblokir (termasuk negosiasi di dalam connect()): saat dibatalkan, tutup socket-nya
+        // supaya panggilan yang menggantung ikut selesai.
+        val closeOnCancel = closeWhenCancelled(job) { sockets.closeAll() }
         var stage = SmbConnectStage.CONNECT
         try {
             // Tanpa close per objek: client.close() di finally menutup semuanya, dan kegagalan logoff tidak
             // boleh membatalkan daftar yang sudah didapat.
-            val connection = client.connect(host, port)
-            stage = SmbConnectStage.AUTHENTICATE
-            val session = authenticateWithFallback(smbAuthAttempts(config, secret)) { connection.authenticate(it) }
+            val (_, session) = connectThenAuthenticate(
+                job = job,
+                connect = { client.connect(host, port) },
+                authenticate = { connection ->
+                    stage = SmbConnectStage.AUTHENTICATE
+                    connection to authenticateWithFallback(smbAuthAttempts(config, secret)) {
+                        connection.authenticate(it)
+                    }
+                }
+            )
             stage = SmbConnectStage.CONNECT_SHARE
+            job.ensureActive()
             val ipc = session.connectShare("IPC$") as PipeShare
-            selectableShareNames(enumerate(openSrvsvc(ipc)))
+            return selectableShareNames(enumerate(openSrvsvc(ipc), job))
         } catch (e: Throwable) {
-            ensureActive()
+            job.ensureActive()
             if (e is VfsConnectionException) throw e
             throw mapSmbConnectFailure(e, stage, anonymousMode = config.anonymous)
         } finally {
@@ -77,8 +105,11 @@ class SmbjShareLister(private val dispatcher: CoroutineDispatcher = Dispatchers.
         null
     )
 
-    private fun enumerate(pipe: NamedPipe): List<SmbShareInfo> {
-        val read: (ByteArray) -> Int = { pipe.read(it) }
+    private fun enumerate(pipe: NamedPipe, job: Job): List<SmbShareInfo> {
+        val read: (ByteArray) -> Int = {
+            job.ensureActive()
+            pipe.read(it)
+        }
         pipe.write(SrvsvcCodec.bindRequest())
         SrvsvcCodec.checkBindAck(SrvsvcCodec.readPdu(read))
         pipe.write(SrvsvcCodec.shareEnumRequest())
@@ -97,5 +128,31 @@ class SmbjShareLister(private val dispatcher: CoroutineDispatcher = Dispatchers.
     private companion object {
         const val TIMEOUT_SECONDS = 15L
         const val SO_TIMEOUT_SECONDS = 20L
+        const val TOTAL_TIMEOUT_MILLIS = 45_000L
     }
+}
+
+/** [authenticate] (mengirim kredensial) hanya dijalankan bila [job] belum dibatalkan selama [connect]. */
+internal fun <C, S> connectThenAuthenticate(job: Job, connect: () -> C, authenticate: (C) -> S): S {
+    val connection = connect()
+    job.ensureActive()
+    return authenticate(connection)
+}
+
+/** Mencatat socket yang dibuat smbj agar bisa ditutup dari luar. */
+private class TrackingSocketFactory : SocketFactory() {
+    private val delegate = getDefault()
+    private val sockets = CopyOnWriteArrayList<Socket>()
+
+    private fun track(socket: Socket) = socket.also { sockets.add(it) }
+
+    fun closeAll() = sockets.forEach { runCatching { it.close() } }
+
+    override fun createSocket(): Socket = track(delegate.createSocket())
+    override fun createSocket(host: String, port: Int): Socket = track(delegate.createSocket(host, port))
+    override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
+        track(delegate.createSocket(host, port, localHost, localPort))
+    override fun createSocket(host: InetAddress, port: Int): Socket = track(delegate.createSocket(host, port))
+    override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
+        track(delegate.createSocket(address, port, localAddress, localPort))
 }

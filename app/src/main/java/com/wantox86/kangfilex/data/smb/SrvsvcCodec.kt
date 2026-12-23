@@ -15,13 +15,15 @@ internal fun selectableShareNames(shares: List<SmbShareInfo>): List<String> =
     shares.asSequence()
         .filter { it.type and SHARE_BASE_TYPE_MASK == SHARE_TYPE_DISK }
         .map { it.name }
-        .filter { it.isNotBlank() && !it.endsWith("$") }
+        .filter { it.isNotBlank() && it.length <= MAX_SHARE_NAME_LENGTH && !it.endsWith("$") }
         .distinct()
         .sortedBy { it.lowercase() }
         .toList()
 
 private const val SHARE_BASE_TYPE_MASK = 0x0FFFFFFF
 private const val SHARE_TYPE_DISK = 0
+/** Batas nama share menurut [MS-SRVS]; nama lebih panjang dari server diabaikan. */
+private const val MAX_SHARE_NAME_LENGTH = 80
 
 /**
  * Encoder/decoder minimal DCE/RPC untuk satu panggilan SRVSVC NetrShareEnum ([MS-SRVS] 3.1.4.8, NDR
@@ -40,6 +42,7 @@ internal object SrvsvcCodec {
     const val MAX_FRAGMENT = 4280
     private const val MAX_STUB_BYTES = 1 shl 20
     private const val MAX_ENTRIES = 4096
+    private const val MAX_FRAGMENTS = 512
 
     private val SRVSVC_UUID = uuidBytes(0x4b324fc8, 0x1670, 0x01d3, "12785a47bf6ee188")
     private val NDR_UUID = uuidBytes(0x8a885d04.toInt(), 0x1ceb, 0x11c9, "9fe808002b104860")
@@ -119,15 +122,18 @@ internal object SrvsvcCodec {
     /** Menggabungkan stub dari semua fragmen jawaban. */
     fun readResponseStub(read: (ByteArray) -> Int): ByteArray {
         val stub = ByteArrayOutputStream()
-        while (true) {
+        repeat(MAX_FRAGMENTS) {
             val pdu = readPdu(read)
             if (pdu[2].toInt() != PTYPE_RESPONSE || pdu.size < RESPONSE_HEADER_SIZE) {
                 throw IOException("Server menolak permintaan daftar share")
             }
+            val last = pdu[3].toInt() and FLAG_LAST != 0
+            if (!last && pdu.size == RESPONSE_HEADER_SIZE) throw IOException("Fragmen RPC kosong")
             stub.write(pdu, RESPONSE_HEADER_SIZE, pdu.size - RESPONSE_HEADER_SIZE)
             if (stub.size() > MAX_STUB_BYTES) throw IOException("Jawaban RPC terlalu besar")
-            if (pdu[3].toInt() and FLAG_LAST != 0) return stub.toByteArray()
+            if (last) return stub.toByteArray()
         }
+        throw IOException("Terlalu banyak fragmen RPC")
     }
 
     fun parseShareEnum(stub: ByteArray): List<SmbShareInfo> = parsing {

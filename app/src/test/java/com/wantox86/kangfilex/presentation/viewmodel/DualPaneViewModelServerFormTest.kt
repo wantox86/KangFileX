@@ -38,6 +38,10 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.wantox86.kangfilex.data.net.SmbScanBindException
+import com.wantox86.kangfilex.presentation.model.SMB_SCAN_BIND_MESSAGE
+import com.wantox86.kangfilex.presentation.model.secretRetypeMessage
+import com.wantox86.kangfilex.domain.model.AuthType
 import com.wantox86.kangfilex.data.net.DiscoveredSmbServer
 import com.wantox86.kangfilex.data.net.SmbDiscovery
 import com.wantox86.kangfilex.data.net.SmbScanEvent
@@ -552,6 +556,134 @@ class DualPaneViewModelServerFormTest {
 
             vm.onSmbSharesClear()
             assertEquals(SmbShareListState(), vm.smbShares.value)
+        } finally {
+            env.close()
+        }
+    }
+
+    private val sftpKeyConfig = smbConfig.copy(
+        id = "srv-sftp-key",
+        protocol = ProtocolType.SFTP,
+        port = 22,
+        shareName = null,
+        authType = AuthType.PRIVATE_KEY
+    )
+
+    private val ftpesConfig = smbConfig.copy(
+        id = "srv-ftpes",
+        protocol = ProtocolType.FTPES,
+        port = 21,
+        shareName = null
+    )
+
+    @Test
+    fun testConnectionNeverSendsStoredSecretToChangedEndpoint() = runTest {
+        val env = createEnv(StandardTestDispatcher(testScheduler))
+        val vm = env.viewModel
+        try {
+            for (saved in listOf(smbConfig, ftpesConfig, sftpKeyConfig)) {
+                vm.saveServer(saved, "secret-lama")
+                advanceUntilIdle()
+                val changed = listOf(
+                    saved.copy(host = "192.168.1.99"),
+                    saved.copy(port = saved.port + 1),
+                    saved.copy(protocol = if (saved == ftpesConfig) ProtocolType.FTP else ProtocolType.FTPS)
+                )
+                for (config in changed) {
+                    env.capturedSecrets.clear()
+                    val result = vm.testServerConnection(config, null)
+                    assertEquals(
+                        ServerTestResult.Failure(ConnectionErrorKind.CONFIG_INVALID, secretRetypeMessage(config)),
+                        result
+                    )
+                    assertTrue(env.capturedSecrets.isEmpty())
+                }
+                // Secret yang diketik ulang boleh dipakai ke host baru.
+                vm.testServerConnection(saved.copy(host = "192.168.1.99"), "secret-baru")
+                assertEquals(listOf<String?>("secret-baru"), env.capturedSecrets)
+            }
+        } finally {
+            env.close()
+        }
+    }
+
+    @Test
+    fun saveWithChangedEndpointNeedsSecretAndChangesNothing() = runTest {
+        val env = createEnv(StandardTestDispatcher(testScheduler))
+        val vm = env.viewModel
+        try {
+            for (saved in listOf(smbConfig, ftpesConfig, sftpKeyConfig)) {
+                vm.saveServer(saved, "secret-lama")
+                advanceUntilIdle()
+                vm.onEditServerClick(saved.id)
+                val moved = saved.copy(host = "192.168.1.99")
+
+                vm.saveServer(moved, null)
+                advanceUntilIdle()
+
+                assertEquals(secretRetypeMessage(moved), vm.serverTest.value.saveError)
+                assertEquals(saved.id, vm.uiState.value.serverForm?.editing?.id)
+                assertEquals(saved.host, env.repository.getServer(saved.id)?.host)
+                assertTrue(env.repository.getPassword(saved.id) == "secret-lama")
+
+                vm.saveServer(moved, "secret-baru")
+                advanceUntilIdle()
+                assertNull(vm.uiState.value.serverForm)
+                assertEquals("192.168.1.99", env.repository.getServer(saved.id)?.host)
+                assertTrue(env.repository.getPassword(saved.id) == "secret-baru")
+            }
+        } finally {
+            env.close()
+        }
+    }
+
+    @Test
+    fun saveKeepsSecretWhenEndpointIsUnchangedOrThereIsNothingToLeak() = runTest {
+        val env = createEnv(StandardTestDispatcher(testScheduler))
+        val vm = env.viewModel
+        try {
+            val named = smbConfig.copy(host = "nas.local")
+            vm.saveServer(named, "secret-lama")
+            advanceUntilIdle()
+            vm.saveServer(named.copy(host = " NAS.local ", label = "Ganti nama"), null)
+            advanceUntilIdle()
+            assertNull(vm.serverTest.value.saveError)
+            assertEquals("Ganti nama", env.repository.getServer(named.id)?.label)
+            assertTrue(env.repository.getPassword(named.id) == "secret-lama")
+
+            val noSecret = smbConfig.copy(id = "tanpa-secret")
+            vm.saveServer(noSecret, null)
+            advanceUntilIdle()
+            vm.saveServer(noSecret.copy(host = "192.168.1.99"), null)
+            advanceUntilIdle()
+            assertEquals("192.168.1.99", env.repository.getServer(noSecret.id)?.host)
+
+            // Anonymous menghapus secret, jadi pindah host tidak perlu isi ulang.
+            vm.saveServer(named.copy(host = "192.168.1.98", anonymous = true), null)
+            advanceUntilIdle()
+            assertNull(env.repository.getPassword(named.id))
+        } finally {
+            env.close()
+        }
+    }
+
+    @Test
+    fun shareListIsCappedAndScanBindFailureHasItsOwnMessage() = runTest {
+        val env = createEnv(
+            StandardTestDispatcher(testScheduler),
+            smbDiscovery = object : SmbDiscovery {
+                override fun scan(): Flow<SmbScanEvent> = flow { throw SmbScanBindException(RuntimeException()) }
+            },
+            smbShareLister = object : SmbShareLister {
+                override suspend fun listShares(config: ServerConfig, secret: String?) = List(500) { "s$it" }
+            }
+        )
+        try {
+            env.viewModel.onSmbSharesRequested(smbConfig, "pw")
+            env.viewModel.onSmbScanRequested()
+            advanceUntilIdle()
+            assertEquals(DualPaneViewModel.MAX_LISTED_SHARES, env.viewModel.smbShares.value.shares.size)
+            assertEquals(SmbScanState(message = SMB_SCAN_BIND_MESSAGE), env.viewModel.smbScan.value)
         } finally {
             env.close()
         }
