@@ -105,7 +105,7 @@ fun NewFolderDialog(
             onValueChange = { folderName = it },
             modifier = Modifier
                 .fillMaxWidth()
-                .then(rememberBringIntoViewOnFocusModifier()),
+                .then(rememberBringIntoViewOnFocusModifier(hasError = state.error != null)),
             singleLine = true,
             label = { Text("Nama folder") },
             isError = state.error != null,
@@ -159,7 +159,7 @@ fun RenameDialog(
             onValueChange = { textFieldValue = it },
             modifier = Modifier
                 .fillMaxWidth()
-                .then(rememberBringIntoViewOnFocusModifier()),
+                .then(rememberBringIntoViewOnFocusModifier(hasError = state.error != null)),
             singleLine = true,
             label = { Text("Nama baru") },
             isError = state.error != null,
