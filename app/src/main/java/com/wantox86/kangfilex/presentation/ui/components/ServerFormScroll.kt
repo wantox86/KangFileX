@@ -1,8 +1,9 @@
 package com.wantox86.kangfilex.presentation.ui.components
 
+import android.os.Build
 import android.view.WindowManager
+import android.view.inputmethod.InputMethodManager
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.relocation.BringIntoViewRequester
@@ -29,13 +30,13 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogWindowProvider
-import android.view.inputmethod.InputMethodManager
-import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.dropWhile
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -61,40 +62,81 @@ internal fun dialogSoftInputModeFor(
     adjustFlag: Int = SOFT_INPUT_ADJUST_NOTHING_FLAG
 ): Int = (currentSoftInputMode and adjustMask.inv()) or adjustFlag
 
+/** Nilai `SOFT_INPUT_ADJUST_RESIZE` dalam bentuk konstanta murni. */
+internal const val SOFT_INPUT_ADJUST_RESIZE_FLAG = 0x10
+
+/** Frame jendela dihitung dari tepi layar, bukan dari bawah status bar. */
+private const val EDGE_TO_EDGE_WINDOW_FLAGS =
+    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or WindowManager.LayoutParams.FLAG_LAYOUT_INSET_DECOR
+
+/** Peredupan latar setara AlertDialog (tema dialog `decorFitsSystemWindows=false` tidak selalu meredupkan). */
+private const val DIALOG_DIM_AMOUNT = 0.6f
+
+/** API pertama yang menyalurkan inset IME ke jendela `ADJUST_NOTHING`. */
+internal const val IME_INSETS_WITHOUT_RESIZE_MIN_SDK = 30
+
 /**
- * Mematikan pan DAN resize-oleh-sistem pada jendela dialog saat keyboard lunak (IME) muncul,
- * lalu membiarkan Compose menyusutkan konten lewat inset IME.
+ * Bit adjust jendela dialog berinput: `ADJUST_NOTHING` di API 30+ (inset IME dikirim langsung),
+ * `ADJUST_RESIZE` di bawahnya (inset IME di API 29 diturunkan dari resize oleh sistem).
+ */
+internal fun dialogAdjustFlagFor(sdkInt: Int): Int =
+    if (sdkInt >= IME_INSETS_WITHOUT_RESIZE_MIN_SDK) SOFT_INPUT_ADJUST_NOTHING_FLAG
+    else SOFT_INPUT_ADJUST_RESIZE_FLAG
+
+/**
+ * Menyiapkan jendela dialog berinput agar Compose sendiri yang menyusutkan konten lewat
+ * `WindowInsets.safeDrawing`. Wajib dipanggil di dalam `Dialog` dengan
+ * `decorFitsSystemWindows = false`.
  *
- * Bukti (emulator API 34, Gboard, `dumpsys window` + `uiautomator dump`):
- * 1. Mode default dialog (`ADJUST_UNSPECIFIED`) membuat sistem menggeser (pan) seluruh jendela
- *    sehingga header dan tombol keluar dari layar (terutama landscape).
- * 2. `ADJUST_RESIZE` (percobaan sebelumnya) menghilangkan pan, tetapi untuk jendela dialog yang
- *    tidak ber-`FIT_INSETS_CONTROLLED` sistem lalu MENGECILKAN frame jendela di atas IME
- *    (`frame=[128,63][2400,502]`) dan inset IME yang diterima Compose menjadi 0
- *    (`WindowInsets.ime` = 0 walau `isVisible(ime)` = true). Pohon view tetap setinggi 953 px:
- *    viewport scroll `[200,1005]` jauh lebih tinggi dari ruang di atas IME (top 502), sehingga
- *    Port/Password/tombol tertutup keyboard dan `bringIntoView` menganggap field sudah terlihat.
- * 3. `ADJUST_NOTHING`: frame jendela tetap penuh (`frame=[128,63][2400,1016]`), tidak ada pan,
- *    dan inset IME dikirim ke Compose sehingga `windowInsetsPadding(WindowInsets.safeDrawing)`
- *    menyusutkan konten: viewport scroll menjadi `[200,491]` dengan IME top 502.
+ * 1. Jendela dibuat membentang dari tepi ke tepi layar. Tanpa ini (terbukti di API 35, `dumpsys window`)
+ *    jendela dialog tetap "fit" status+navigation bar (`frame=[0,128][1080,2337]`) sementara isinya
+ *    diukur setinggi 2399 px, sehingga tombol bawah terpotong di bawah gesture navigation bar.
+ * 2. Adjust mode: lihat [dialogAdjustFlagFor]. Mode default (`ADJUST_UNSPECIFIED`) menggeser (pan)
+ *    seluruh jendela; `ADJUST_RESIZE` di API 30+ mengecilkan frame dialog dan membuat
+ *    `WindowInsets.ime` bernilai 0.
  *
  * Bit `SOFT_INPUT_STATE_*` dipertahankan.
  */
 @Suppress("DEPRECATION")
 @Composable
-internal fun DisableDialogWindowPan() {
+internal fun ConfigureDialogImeWindow() {
     val dialogWindow = (LocalView.current.parent as? DialogWindowProvider)?.window
     SideEffect {
         val window = dialogWindow ?: return@SideEffect
-        val currentMode = window.attributes?.softInputMode ?: 0
+        val attributes = window.attributes
         val targetMode = dialogSoftInputModeFor(
-            currentSoftInputMode = currentMode,
+            currentSoftInputMode = attributes.softInputMode,
             adjustMask = WindowManager.LayoutParams.SOFT_INPUT_MASK_ADJUST,
-            adjustFlag = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
+            adjustFlag = dialogAdjustFlagFor(Build.VERSION.SDK_INT)
         )
-        if (targetMode != currentMode) {
-            window.setSoftInputMode(targetMode)
+        var changed = targetMode != attributes.softInputMode
+        attributes.softInputMode = targetMode
+        if (attributes.flags and WindowManager.LayoutParams.FLAG_DIM_BEHIND == 0 ||
+            attributes.dimAmount != DIALOG_DIM_AMOUNT
+        ) {
+            attributes.flags = attributes.flags or WindowManager.LayoutParams.FLAG_DIM_BEHIND
+            attributes.dimAmount = DIALOG_DIM_AMOUNT
+            changed = true
         }
+        if (attributes.flags and EDGE_TO_EDGE_WINDOW_FLAGS != EDGE_TO_EDGE_WINDOW_FLAGS) {
+            attributes.flags = attributes.flags or EDGE_TO_EDGE_WINDOW_FLAGS
+            changed = true
+        }
+        // Tanpa ini frame bergeser sebesar cutout di landscape dan sisi kanan isi keluar layar.
+        val cutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+        } else {
+            WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+        if (attributes.layoutInDisplayCutoutMode != cutoutMode) {
+            attributes.layoutInDisplayCutoutMode = cutoutMode
+            changed = true
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && attributes.fitInsetsTypes != 0) {
+            attributes.fitInsetsTypes = 0
+            changed = true
+        }
+        if (changed) window.attributes = attributes
     }
 }
 
@@ -120,6 +162,14 @@ internal fun focusRevealMarginPx(viewportPx: Int, fieldPx: Int, preferredPx: Flo
     val spare = (viewportPx - fieldPx) / 2f
     return spare.coerceIn(0f, preferredPx)
 }
+
+/**
+ * Hanya perubahan setelah [baseline]: emisi awal yang sama dengan keadaan saat scroll pertama
+ * dibuang (tidak men-scroll dua kali), tetapi perubahan yang terjadi SELAMA scroll pertama tetap
+ * diteruskan (berbeda dengan `drop(1)` yang akan menelannya).
+ */
+internal fun <T> Flow<T>.changesSince(baseline: T): Flow<T> =
+    distinctUntilChanged().dropWhile { it == baseline }
 
 /** Jeda stabil (ms) tinggi IME sebelum field fokus di-scroll ulang ke area terlihat. */
 internal const val IME_SETTLE_DEBOUNCE_MS = 120L
@@ -154,7 +204,10 @@ internal fun rememberDialogImeHider(): () -> Unit {
         {
             fun hideOnce() {
                 keyboardController?.hide()
-                ViewCompat.getWindowInsetsController(view)?.hide(WindowInsetsCompat.Type.ime())
+                val window = (view.parent as? DialogWindowProvider)?.window
+                if (window != null) {
+                    WindowCompat.getInsetsController(window, view).hide(WindowInsetsCompat.Type.ime())
+                }
                 val imm = view.context.getSystemService(InputMethodManager::class.java)
                 imm?.hideSoftInputFromWindow(view.windowToken, 0)
             }
@@ -207,9 +260,11 @@ internal fun rememberBringIntoViewOnFocusModifier(): Modifier {
                 requester.bringIntoView()
             }
         }
+        fun layoutNow() = imeInsets.getBottom(density) to scrollViewport.heightPx
+        val baseline = layoutNow()
         bringIn()
-        snapshotFlow { imeInsets.getBottom(density) to scrollViewport.heightPx }
-            .distinctUntilChanged()
+        snapshotFlow { layoutNow() }
+            .changesSince(baseline)
             .debounce(IME_SETTLE_DEBOUNCE_MS)
             .collect { bringIn() }
     }
