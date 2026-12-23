@@ -22,7 +22,9 @@ data class ServerFormInput(
     val editingAuthType: AuthType? = null,
     val passwordEntered: Boolean = false,
     val keySelected: Boolean = false,
-    val passphraseEntered: Boolean = false
+    val passphraseEntered: Boolean = false,
+    /** Password terisi tetapi hanya spasi: ditolak, jangan diam-diam dianggap kosong (= pakai password lama). */
+    val passwordOnlyWhitespace: Boolean = false
 )
 
 data class ServerFormErrors(
@@ -117,6 +119,9 @@ object ServerFormValidation {
                 }
             }
         }
+
+        val usesPassword = if (isSftp) input.authType == AuthType.PASSWORD else !input.anonymous
+        if (usesPassword && input.passwordOnlyWhitespace) passwordError = "Password hanya berisi spasi"
 
         return ServerFormErrors(
             label = labelError,

@@ -14,6 +14,7 @@ internal enum class TlsFailureKind {
     UNTRUSTED,
     EXPIRED,
     PROTOCOL,
+    CLOSED_EARLY,
     OTHER
 }
 
@@ -41,7 +42,10 @@ internal enum class TlsFailureKind {
  *    TIDAK memuat [CertificateException]/[CertPathValidatorException]/[CertPathBuilderException],
  *    dan cocok dengan [SSLProtocolException], pola pesan protokol/port TLS pada [IOException],
  *    atau [SSLException] non-subkelas dengan awalan kode balasan FTP 4xx/5xx (mis. AUTH TLS ditolak).
- * 4. Selain itu dikembalikan [TlsFailureKind.OTHER] (termasuk `CertPathValidatorException`
+ * 4. [TlsFailureKind.CLOSED_EARLY]: syarat sama dengan PROTOCOL (ada [SSLException], tanpa exception sertifikat),
+ *    tanpa bukti protokol, tetapi koneksi diputus/ditutup lawan saat handshake (mis. port-forwarder menerima TCP
+ *    lalu menutup karena tak ada layanan di belakangnya). Tidak bisa dipastikan salah protokol.
+ * 5. Selain itu dikembalikan [TlsFailureKind.OTHER] (termasuk `CertPathValidatorException`
  *    dengan alasan lain seperti `REVOKED`, `INVALID_SIGNATURE`, atau `UNSPECIFIED` tanpa pola
  *    pesan yang cocok, `SSLHandshakeException` generik tanpa pola protokol, serta exception
  *    non-TLS seperti `IOException` atau `SocketException` tanpa [SSLException] di rantai).
@@ -93,9 +97,6 @@ internal object TlsFailureClassifier {
         "unsupported or unrecognized ssl message",
         "not an ssl/tls record",
         "unable to parse tls packet header",
-        "unexpected end of stream",
-        "remote host terminated the handshake",
-        "connection reset",
         "wrong version number",
         "unknown protocol",
         "handshake_failure",
@@ -104,25 +105,41 @@ internal object TlsFailureClassifier {
         "record overflow"
     )
 
+    /** Pola "lawan menutup koneksi" tanpa bukti apa pun soal protokol. */
+    private val CLOSED_EARLY_PATTERNS = listOf(
+        "unexpected end of stream",
+        "remote host terminated the handshake",
+        "connection reset",
+        "connection closed"
+    )
+
     fun classify(causes: List<Throwable>): TlsFailureKind {
         if (causes.isEmpty()) return TlsFailureKind.OTHER
         if (causes.any { isExpiredCause(it) }) return TlsFailureKind.EXPIRED
         if (causes.any { isUntrustedCause(it) }) return TlsFailureKind.UNTRUSTED
         if (isProtocolMismatch(causes)) return TlsFailureKind.PROTOCOL
+        if (isClosedEarly(causes)) return TlsFailureKind.CLOSED_EARLY
         return TlsFailureKind.OTHER
     }
 
-    private fun isProtocolMismatch(causes: List<Throwable>): Boolean {
-        if (causes.none { it is SSLException }) return false
-        if (
-            causes.any {
+    /** True bila ini kegagalan TLS yang tidak melibatkan sertifikat sama sekali. */
+    private fun isNonCertificateTlsFailure(causes: List<Throwable>): Boolean =
+        causes.any { it is SSLException } &&
+            causes.none {
                 it is CertificateException ||
                     it is CertPathValidatorException ||
                     it is CertPathBuilderException
             }
-        ) {
-            return false
-        }
+
+    private fun isClosedEarly(causes: List<Throwable>): Boolean =
+        isNonCertificateTlsFailure(causes) &&
+            causes.any { t ->
+                val message = t.message ?: return@any false
+                t is IOException && CLOSED_EARLY_PATTERNS.any { message.contains(it, ignoreCase = true) }
+            }
+
+    private fun isProtocolMismatch(causes: List<Throwable>): Boolean {
+        if (!isNonCertificateTlsFailure(causes)) return false
         if (causes.any { it is SSLProtocolException }) return true
         return causes.any { t ->
             val message = t.message ?: return@any false

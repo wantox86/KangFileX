@@ -193,4 +193,58 @@ class HostKeyPromptCoordinatorTest {
         c.resolve(c.pending.value!!.id, HostKeyDecision.REJECT)
         assertEquals(HostKeyDecision.REJECT, again.await())
     }
+
+    @Test
+    fun slowActivityRecreateKeepsPromptWaiting() = runTest {
+        val c = HostKeyPromptCoordinator(scope = backgroundScope)
+        c.setUiAttached(true)
+        val result = async { c.confirm(prompt) }
+        advanceUntilIdle()
+        val before = c.pending.value!!
+
+        c.setUiAttached(false, recreating = true) // ON_STOP karena rotasi
+        c.setUiAttached(false, recreating = true) // onDispose
+        advanceTimeBy(2_800) // relaunch terlama yang terukur
+        c.setUiAttached(false) // komposisi activity baru sebelum STARTED: tidak memendekkan tenggang
+        advanceTimeBy(1_000)
+        c.setUiAttached(true)
+        advanceTimeBy(60_000)
+
+        assertEquals(before, c.pending.value)
+        assertEquals(false, result.isCompleted)
+        c.resolve(before.id, HostKeyDecision.TRUST)
+        assertEquals(HostKeyDecision.TRUST, result.await())
+    }
+
+    @Test
+    fun recreateThatNeverReattachesFailsClosed() = runTest {
+        val c = HostKeyPromptCoordinator(scope = backgroundScope)
+        c.setUiAttached(true)
+        val result = async { c.confirm(prompt) }
+        advanceUntilIdle()
+        val id = c.pending.value!!.id
+
+        c.setUiAttached(false, recreating = true)
+        advanceTimeBy(HostKeyPromptCoordinator.RECREATE_GRACE_MS + 1)
+        advanceUntilIdle()
+
+        assertEquals(HostKeyDecision.UNAVAILABLE, result.await())
+        assertNull(c.pending.value)
+        c.resolve(id, HostKeyDecision.TRUST)
+        assertEquals(HostKeyDecision.UNAVAILABLE, c.confirm(prompt))
+    }
+
+    @Test
+    fun goingToBackgroundStillUsesShortGrace() = runTest {
+        val c = HostKeyPromptCoordinator(scope = backgroundScope)
+        c.setUiAttached(true)
+        val result = async { c.confirm(prompt) }
+        advanceUntilIdle()
+
+        c.setUiAttached(false)
+        advanceTimeBy(HostKeyPromptCoordinator.DETACH_GRACE_MS + 1)
+        advanceUntilIdle()
+
+        assertEquals(HostKeyDecision.UNAVAILABLE, result.await())
+    }
 }

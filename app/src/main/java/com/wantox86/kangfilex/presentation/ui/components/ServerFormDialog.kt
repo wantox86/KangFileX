@@ -1,5 +1,8 @@
 package com.wantox86.kangfilex.presentation.ui.components
 
+import androidx.compose.runtime.saveable.Saver
+import com.wantox86.kangfilex.presentation.model.lostSecretWarning
+import com.wantox86.kangfilex.presentation.model.EnteredSecretMarks
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -84,6 +87,7 @@ import com.wantox86.kangfilex.domain.model.AuthType
 import com.wantox86.kangfilex.domain.model.ProtocolType
 import com.wantox86.kangfilex.domain.model.ServerConfig
 import com.wantox86.kangfilex.domain.vfs.ServerTestResult
+import com.wantox86.kangfilex.presentation.model.ServerTestState
 import com.wantox86.kangfilex.presentation.model.RootNetworkSection
 import com.wantox86.kangfilex.presentation.model.ServerFormInput
 import com.wantox86.kangfilex.presentation.model.ServerFormState
@@ -141,7 +145,9 @@ fun ServerFormDialog(
     state: ServerFormState,
     onDismiss: () -> Unit,
     onSave: (ServerConfig, String?) -> Unit,
-    onTest: suspend (ServerConfig, String?) -> ServerTestResult
+    testState: ServerTestState,
+    onTest: (ServerConfig, String?) -> Unit,
+    onClearTest: () -> Unit
 ) {
     val editing = state.editing
     val isEdit = editing != null
@@ -193,6 +199,19 @@ fun ServerFormDialog(
     DisposableEffect(formKey) {
         onDispose { keyBytes?.fill(0) }
     }
+    // HANYA penanda boolean "pernah diisi" (bukan secretnya) agar kehilangan secret akibat recreate terdeteksi.
+    var secretMarks by rememberSaveable(formKey, stateSaver = EnteredSecretMarksSaver) {
+        mutableStateOf(EnteredSecretMarks())
+    }
+    var blockedByLostSecret by remember(formKey) { mutableStateOf(0) }
+    val usesKey = isSftp && authTypeName == AuthType.PRIVATE_KEY.name
+    val secretLost = secretMarks.isLost(
+        anonymous = anonymous && !isSftp,
+        usesKey = usesKey,
+        password = password,
+        keyPresent = keyBytes != null,
+        passphrase = passphrase
+    )
     var passiveMode by rememberSaveable(formKey) { mutableStateOf(editing?.passiveMode ?: true) }
     var rootPath by rememberSaveable(formKey) { mutableStateOf(editing?.rootPath ?: "/") }
 
@@ -201,8 +220,10 @@ fun ServerFormDialog(
     var hostTouched by rememberSaveable(formKey) { mutableStateOf(false) }
     var shareTouched by rememberSaveable(formKey) { mutableStateOf(false) }
 
-    var isTesting by remember(formKey) { mutableStateOf(false) }
-    var testResult by remember(formKey) { mutableStateOf<ServerTestResult?>(null) }
+    // Tes berjalan di ViewModel sehingga rotasi tidak membatalkan atau menghilangkan hasilnya.
+    val isTesting = testState.running
+    // Hasil tes disembunyikan bila secret yang diuji sudah hilang dari form: Simpan tidak akan memakainya.
+    val testResult = testState.result.takeUnless { secretLost }
 
     val scope = rememberCoroutineScope()
 
@@ -222,7 +243,8 @@ fun ServerFormDialog(
         editingAuthType = editing?.authType,
         passwordEntered = password.isNotBlank(),
         keySelected = keyBytes != null,
-        passphraseEntered = passphrase.isNotEmpty()
+        passphraseEntered = passphrase.isNotEmpty(),
+        passwordOnlyWhitespace = password.isNotEmpty() && password.isBlank()
     )
     val errors = remember(formInput) { ServerFormValidation.validate(formInput) }
 
@@ -231,7 +253,7 @@ fun ServerFormDialog(
     val visiblePortError = if (attemptedSubmit || portText.isNotEmpty()) errors.port else null
     val visibleShareError = if (attemptedSubmit || shareTouched) errors.shareName else null
     val visibleUsernameError = if (attemptedSubmit) errors.username else null
-    val visiblePasswordError = if (attemptedSubmit) errors.password else null
+    val visiblePasswordError = if (attemptedSubmit || password.isNotEmpty()) errors.password else null
     val visibleKeyError = keyError ?: if (attemptedSubmit) errors.privateKey else null
     val visibleRootPathError = if (attemptedSubmit || rootPath.isNotEmpty()) errors.rootPath else null
 
@@ -242,9 +264,7 @@ fun ServerFormDialog(
         else -> "Tambah Server FTP / FTPS"
     }
 
-    fun clearTestResult() {
-        testResult = null
-    }
+    fun clearTestResult() = onClearTest()
 
     val scrollState = rememberScrollState()
     val configuration = LocalConfiguration.current
@@ -262,6 +282,7 @@ fun ServerFormDialog(
                         keyBytes = loaded.bytes
                         keyFileName = loaded.displayName
                         keyError = null
+                        secretMarks = secretMarks.onKeyPicked()
                     }
                     is KeyFileResult.Error -> keyError = loaded.message
                 }
@@ -282,25 +303,22 @@ fun ServerFormDialog(
 
     val performTest: (hideIme: () -> Unit) -> Unit = { hideIme ->
         attemptedSubmit = true
-        if (!errors.hasErrors) {
+        if (secretLost) {
+            hideIme()
+            blockedByLostSecret++
+        } else if (!errors.hasErrors) {
             val config = ServerFormValidation.buildConfig(formInput, serverId, editing)
             val pwd = buildSecret()
             hideIme()
-            isTesting = true
-            testResult = null
-            scope.launch {
-                try {
-                    testResult = onTest(config, pwd)
-                } finally {
-                    isTesting = false
-                }
-            }
+            onTest(config, pwd)
         }
     }
 
     val onSaveClick: () -> Unit = {
         attemptedSubmit = true
-        if (!errors.hasErrors) {
+        if (secretLost) {
+            blockedByLostSecret++
+        } else if (!errors.hasErrors) {
             val config = ServerFormValidation.buildConfig(formInput, serverId, editing)
             val pwd = buildSecret()
             onSave(config, pwd)
@@ -600,6 +618,7 @@ fun ServerFormDialog(
                                     value = password,
                                     onValueChange = {
                                         password = it
+                                        secretMarks = secretMarks.onPasswordChanged(it)
                                         clearTestResult()
                                     },
                                     modifier = Modifier
@@ -689,6 +708,7 @@ fun ServerFormDialog(
                                     value = passphrase,
                                     onValueChange = {
                                         passphrase = it
+                                        secretMarks = secretMarks.onPassphraseChanged(it)
                                         clearTestResult()
                                     },
                                     modifier = Modifier
@@ -753,6 +773,43 @@ fun ServerFormDialog(
                                 ),
                                 colors = serverFormTextFieldColors()
                             )
+                        }
+
+                        if (secretLost) {
+                            val warningRequester = remember { BringIntoViewRequester() }
+                            LaunchedEffect(blockedByLostSecret) {
+                                if (blockedByLostSecret > 0) {
+                                    withFrameNanos { }
+                                    warningRequester.bringIntoView()
+                                }
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .bringIntoViewRequester(warningRequester)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(KangColors.ErrorRed.copy(alpha = 0.14f))
+                                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
+                                Text(
+                                    text = lostSecretWarning(
+                                        usesKey = usesKey,
+                                        keyPresent = keyBytes != null,
+                                        hasStoredSecret = editing?.authType ==
+                                            if (usesKey) AuthType.PRIVATE_KEY else AuthType.PASSWORD
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = KangColors.ErrorRed
+                                )
+                                TextButton(
+                                    onClick = {
+                                        secretMarks = EnteredSecretMarks()
+                                        clearTestResult()
+                                    }
+                                ) {
+                                    Text("Lanjut tanpa isi ulang", color = KangColors.TextPrimary)
+                                }
+                            }
                         }
 
                         val testResultRequester = remember { BringIntoViewRequester() }
@@ -1199,6 +1256,11 @@ private fun serverFormTextFieldColors() = OutlinedTextFieldDefaults.colors(
     focusedLabelColor = KangColors.AccentOrange,
     unfocusedLabelColor = KangColors.TextSecondary,
     errorLabelColor = KangColors.ErrorRed
+)
+
+private val EnteredSecretMarksSaver = Saver<EnteredSecretMarks, Int>(
+    save = { it.toBits() },
+    restore = { EnteredSecretMarks.fromBits(it) }
 )
 
 private sealed interface KeyFileResult {

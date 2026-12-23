@@ -1,5 +1,8 @@
 package com.wantox86.kangfilex.presentation.viewmodel
 
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.CompletableDeferred
+import com.wantox86.kangfilex.presentation.model.ServerTestState
 import androidx.lifecycle.viewModelScope
 import com.wantox86.kangfilex.data.db.ServerDao
 import com.wantox86.kangfilex.data.db.ServerEntity
@@ -65,12 +68,14 @@ class DualPaneViewModelServerFormTest {
 
     private class FakeVfsProvider(
         override val providerId: String,
-        private val connectResult: Result<Unit> = Result.success(Unit)
+        private val connectResult: Result<Unit> = Result.success(Unit),
+        private val connectGate: CompletableDeferred<Unit>? = null
     ) : VfsProvider {
         var disconnectCount: Int = 0
         private var connected: Boolean = providerId == "local"
 
         override suspend fun connect(): Result<Unit> {
+            connectGate?.await()
             if (connectResult.isSuccess) {
                 connected = true
             }
@@ -146,13 +151,14 @@ class DualPaneViewModelServerFormTest {
 
     private fun createEnv(
         dispatcher: CoroutineDispatcher,
-        connectResult: Result<Unit> = Result.success(Unit)
+        connectResult: Result<Unit> = Result.success(Unit),
+        connectGate: CompletableDeferred<Unit>? = null
     ): FormTestEnv {
         val localProvider = FakeVfsProvider("local")
         val capturedSecrets = mutableListOf<String?>()
         val factory = VfsProviderFactory { cfg, secret ->
             capturedSecrets.add(secret)
-            FakeVfsProvider(providerId = cfg.id, connectResult = connectResult)
+            FakeVfsProvider(providerId = cfg.id, connectResult = connectResult, connectGate = connectGate)
         }
         val dao = FakeServerDao()
         val vault = FakeCredentialVault()
@@ -359,6 +365,69 @@ class DualPaneViewModelServerFormTest {
             assertEquals(ServerTestResult.Success, result)
             assertEquals(1, env.capturedSecrets.size)
             assertNull(env.capturedSecrets.first())
+        } finally {
+            env.close()
+        }
+    }
+
+    @Test
+    fun serverTestRunsInViewModelAndKeepsResultForRecreatedForm() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val env = createEnv(StandardTestDispatcher(testScheduler), connectGate = gate)
+        val vm = env.viewModel
+        try {
+            vm.onAddServerClick(RootNetworkSection.SMB)
+            vm.onServerTestRequested(smbConfig, "rahasia")
+            runCurrent()
+            assertEquals(ServerTestState(running = true), vm.serverTest.value)
+
+            gate.complete(Unit)
+            advanceUntilIdle()
+
+            assertEquals(ServerTestState(result = ServerTestResult.Success), vm.serverTest.value)
+            vm.onServerTestClear()
+            assertEquals(ServerTestState(), vm.serverTest.value)
+        } finally {
+            env.close()
+        }
+    }
+
+    @Test
+    fun editingFieldWhileTestingCancelsSoOldResultNeverAppears() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val env = createEnv(StandardTestDispatcher(testScheduler), connectGate = gate)
+        val vm = env.viewModel
+        try {
+            vm.onAddServerClick(RootNetworkSection.SMB)
+            vm.onServerTestRequested(smbConfig, "rahasia")
+            runCurrent()
+
+            vm.onServerTestClear() // field form berubah
+            assertEquals(ServerTestState(), vm.serverTest.value)
+            gate.complete(Unit)
+            advanceUntilIdle()
+
+            assertEquals(ServerTestState(), vm.serverTest.value)
+        } finally {
+            env.close()
+        }
+    }
+
+    @Test
+    fun dismissingFormCancelsRunningServerTest() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val env = createEnv(StandardTestDispatcher(testScheduler), connectGate = gate)
+        val vm = env.viewModel
+        try {
+            vm.onAddServerClick(RootNetworkSection.SMB)
+            vm.onServerTestRequested(smbConfig, "rahasia")
+            runCurrent()
+
+            vm.onServerFormDismiss()
+            gate.complete(Unit)
+            advanceUntilIdle()
+
+            assertEquals(ServerTestState(), vm.serverTest.value)
         } finally {
             env.close()
         }

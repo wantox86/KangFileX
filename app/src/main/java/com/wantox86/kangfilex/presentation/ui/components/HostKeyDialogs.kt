@@ -95,16 +95,7 @@ fun TofuHostKeyDialog(
                     )
                 }
                 LabeledValue("Host", "${prompt.host}:${prompt.port}")
-                LabeledValue("Tipe key", prompt.keyType)
-                if (changed) {
-                    LabeledValue(
-                        "Fingerprint LAMA (${prompt.previousKeyType.orEmpty()})",
-                        prompt.previousFingerprint.orEmpty()
-                    )
-                    LabeledValue("Fingerprint BARU", prompt.fingerprint)
-                } else {
-                    LabeledValue("Fingerprint SHA-256", prompt.fingerprint)
-                }
+                hostKeyFields(prompt).forEach { (label, value) -> LabeledValue(label, value) }
             }
         },
         confirmButton = {
@@ -157,6 +148,25 @@ fun TofuHostKeyDialog(
         }
     )
 }
+
+/**
+ * Pasangan label-nilai key pada dialog TOFU. Bila key BERUBAH, tiap tipe ditampilkan bersama fingerprint-nya sendiri
+ * (tipe lama dan baru bisa berbeda), tanpa baris "Tipe key" tunggal yang bisa terbaca sebagai milik fingerprint lama.
+ */
+internal fun hostKeyFields(prompt: HostKeyPrompt): List<Pair<String, String>> =
+    if (prompt.isChanged) {
+        listOf(
+            "Tipe key LAMA" to prompt.previousKeyType.orEmpty(),
+            "Fingerprint LAMA" to prompt.previousFingerprint.orEmpty(),
+            "Tipe key BARU" to prompt.keyType,
+            "Fingerprint BARU" to prompt.fingerprint
+        )
+    } else {
+        listOf(
+            "Tipe key" to prompt.keyType,
+            "Fingerprint SHA-256" to prompt.fingerprint
+        )
+    }
 
 @Composable
 private fun LabeledValue(label: String, value: String) {

@@ -607,7 +607,7 @@ class TransferEngine(
             // bisa menulis di luar folder tujuan (path traversal). Gagal per-item, tidak ada penulisan sama sekali,
             // dan pada MOVE sumbernya tidak dihapus (return false).
             if (!EntryNames.isSafeListedName(source.name)) {
-                filesSkipped += entry.totalFileCount
+                // Dihitung sebagai galat saja (bukan juga filesSkipped) agar ringkasan tidak menghitung ganda.
                 filesCompleted += entry.totalFileCount
                 progressBytes += entry.totalByteSize
                 errors.add(

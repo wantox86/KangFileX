@@ -1,5 +1,7 @@
 package com.wantox86.kangfilex.presentation.ui
 
+import androidx.compose.ui.platform.LocalContext
+import android.app.Activity
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
@@ -84,19 +86,26 @@ fun DualPaneScreen(
 
     // TOFU fail-closed: UI hanya dianggap bisa bertanya saat layar benar-benar tampil (>= STARTED).
     val lifecycleOwner = LocalLifecycleOwner.current
+    val hostActivity = LocalContext.current as? Activity
     DisposableEffect(lifecycleOwner, viewModel) {
-        viewModel.setHostKeyUiAttached(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+        // Recreate karena rotasi/perubahan konfigurasi mendapat masa tenggang lebih panjang (prompt tidak hilang).
+        fun detach() = viewModel.setHostKeyUiAttached(false, hostActivity?.isChangingConfigurations == true)
+        if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            viewModel.setHostKeyUiAttached(true)
+        } else {
+            detach()
+        }
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> viewModel.setHostKeyUiAttached(true)
-                Lifecycle.Event.ON_STOP -> viewModel.setHostKeyUiAttached(false)
+                Lifecycle.Event.ON_STOP -> detach()
                 else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            viewModel.setHostKeyUiAttached(false)
+            detach()
         }
     }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -259,11 +268,14 @@ fun DualPaneScreen(
     )
 
     uiState.serverForm?.let { formState ->
+        val serverTest by viewModel.serverTest.collectAsStateWithLifecycle()
         ServerFormDialog(
             state = formState,
             onDismiss = viewModel::onServerFormDismiss,
             onSave = { config, password -> viewModel.saveServer(config, password) },
-            onTest = { config, password -> viewModel.testServerConnection(config, password) }
+            testState = serverTest,
+            onTest = viewModel::onServerTestRequested,
+            onClearTest = { viewModel.onServerTestClear() }
         )
     }
 
