@@ -138,4 +138,47 @@ class OpenFileLogicTest {
         val absurdExt = OpenCache.safeName("x." + "e".repeat(400))
         assertTrue(absurdExt.toByteArray().size <= OpenCache.MAX_NAME_BYTES)
     }
+
+    @Test fun touchedFolderSurvivesPurgeUntilTtlAfterLastUse() {
+        var now = System.currentTimeMillis()
+        val root = tmp.newFolder("open")
+        val cache = OpenCache(root, ttlMillis = 1000L, clock = { now })
+        val used = cache.newTarget("used.pdf").apply { writeText("x") }
+        val idle = cache.newTarget("idle.pdf").apply { writeText("x") }
+        now += 5_000
+        cache.touch(used)
+        assertEquals(1, cache.purgeStale())
+        assertTrue(used.exists())
+        assertFalse(idle.exists())
+        now += 5_000
+        assertEquals(1, cache.purgeStale())
+        assertFalse(used.exists())
+    }
+
+    @Test fun touchIgnoresFilesOutsideCacheRoot() {
+        val root = tmp.newFolder("open")
+        val outside = tmp.newFolder("outside")
+        outside.setLastModified(1_000_000L)
+        OpenCache(root, clock = { 9_000_000L }).touch(java.io.File(outside, "a.txt"))
+        assertEquals(1_000_000L, outside.lastModified())
+    }
+
+    @Test fun cachedFileForOnlyMatchesOpenCacheUris() {
+        val root = tmp.newFolder("open")
+        assertEquals(
+            java.io.File(java.io.File(root, "id"), "a.pdf"),
+            OpenCache.cachedFileFor(root, listOf("open_cache", "id", "a.pdf"))
+        )
+        assertNull(OpenCache.cachedFileFor(root, listOf("primary_storage", "id", "a.pdf")))
+        assertNull(OpenCache.cachedFileFor(root, listOf("open_cache", "..", "a.pdf")))
+        assertNull(OpenCache.cachedFileFor(root, listOf("open_cache", "a.pdf")))
+    }
+
+    @Test fun safeNameReplacesLoneSurrogatesButKeepsPairs() {
+        assertEquals("a_b_.txt", OpenCache.safeName("a\uD800b\uDC00.txt"))
+        assertEquals("\uD83D\uDE00.txt", OpenCache.safeName("\uD83D\uDE00.txt"))
+        val long = OpenCache.safeName("\uD800".repeat(300))
+        assertTrue(long.toByteArray(Charsets.UTF_8).size <= OpenCache.MAX_NAME_BYTES)
+        assertTrue(long.all { it == '_' })
+    }
 }

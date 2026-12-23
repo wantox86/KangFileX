@@ -100,6 +100,50 @@ class DualPaneViewModelOpenFileTest {
         id = "${file.providerId}:${file.path}", file = file, depth = 1, isExpanded = false, isSelected = false
     )
 
+    /** KF-38: Cancel tepat setelah folder cache dibuat (sebelum hasil withContext diterima) tidak membocorkannya. */
+    @Test fun cancelRightAfterCacheTargetCreatedLeavesNoFolder() = runTest {
+        val d = StandardTestDispatcher(testScheduler)
+        val io = StandardTestDispatcher(testScheduler)
+        val root = tmp.newFolder("st").path
+        val cacheRoot = tmp.newFolder("open")
+        val f = VfsFile("a.pdf", "/r/a.pdf", false, 5L, 0L, "local")
+        var vm: DualPaneViewModel? = null
+        var cancelled = false
+        // Clock dipanggil di purgeStale saja; pembatalan dipicu dari dispatcher IO tepat setelah newTarget.
+        val cancellingIo = object : kotlinx.coroutines.CoroutineDispatcher() {
+            override fun dispatch(context: kotlin.coroutines.CoroutineContext, block: Runnable) {
+                io.dispatch(context, Runnable {
+                    block.run()
+                    if (!cancelled && cacheRoot.list()!!.isNotEmpty()) {
+                        cancelled = true
+                        vm!!.onOpenDownloadCancel()
+                    }
+                })
+            }
+        }
+        val vol = StorageVolumeInfo("v", "Internal", root, 100L, 10L, 90L)
+        val local = Prov("local", mapOf(root to listOf(f)))
+        val model = DualPaneViewModel(
+            vfsProvider = local,
+            storageVolumeProvider = object : StorageVolumeProvider { override fun getVolumes() = listOf(vol) },
+            transferQueueManager = TransferQueueManager(vfsProvider = local, scope = CoroutineScope(SupervisorJob() + d), ioDispatcher = d),
+            startTransferService = {},
+            mainDispatcher = d,
+            ioDispatcher = cancellingIo,
+            openCache = OpenCache(cacheRoot),
+            primaryStorageRoot = root
+        )
+        vm = model
+        try {
+            model.onPermissionChanged(true); advanceUntilIdle()
+            model.onNodeClick(PaneId.LEFT, model.uiState.value.leftPane.nodes.first { it.file.name == "a.pdf" })
+            advanceUntilIdle()
+            assertTrue("skenario harus terpicu", cancelled)
+            assertEquals(0, cacheRoot.list()!!.size)
+            assertNull(model.uiState.value.openFile)
+        } finally { model.viewModelScope.coroutineContext[Job]?.cancelAndJoin() }
+    }
+
     @Test fun localTapSetsPendingLaunchWithMimeAndNoDialog() = runTest {
         val d = StandardTestDispatcher(testScheduler)
         val root = tmp.newFolder("st").path

@@ -327,8 +327,9 @@ class DualPaneViewModel(
         openJob = viewModelScope.launch(mainDispatcher) {
             var target: java.io.File? = null
             try {
-                val t = withContext(ioDispatcher) { cache.newTarget(file.name) }
-                target = t
+                // Diisi di dalam blok: bila Cancel datang tepat setelah folder dibuat, withContext membuang
+                // hasilnya, tetapi folder tetap bisa dibersihkan lewat `target`.
+                val t = withContext(ioDispatcher) { cache.newTarget(file.name).also { target = it } }
                 withContext(ioDispatcher) { downloadToCache(provider, file, t) }
                 _uiState.update {
                     if (it.openFile is OpenFileUiState.Downloading) {

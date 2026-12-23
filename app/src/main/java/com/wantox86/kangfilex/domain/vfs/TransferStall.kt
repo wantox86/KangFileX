@@ -1,6 +1,10 @@
 package com.wantox86.kangfilex.domain.vfs
 
 import java.net.SocketTimeoutException
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 
 /**
  * Stream transfer yang bisa dihentikan paksa dari thread lain (mis. saat pengguna menekan Cancel
@@ -24,5 +28,29 @@ class TransferStalledException(
 ) {
     init {
         if (cause != null) initCause(cause)
+    }
+}
+
+/**
+ * Penanda konteks coroutine: operasi provider yang berjalan di bawahnya boleh diputus paksa saat coroutine
+ * dibatalkan, HANYA pada koneksi yang sedang dipakai operasi itu sendiri. Dipakai cleanup file parsial supaya
+ * batas waktunya benar-benar membatasi tanpa mengganggu operasi lain pada provider yang sama.
+ */
+object AbortIoOnCancel : AbstractCoroutineContextElement(Key) {
+    object Key : CoroutineContext.Key<AbortIoOnCancel>
+}
+
+/**
+ * Executor bersama untuk abort paksa (penutupan soket bisa blocking; jangan di thread UI/watchdog). Thread dibuat
+ * sesuai kebutuhan sehingga satu penutupan yang menggantung tidak menyumbat abort lain.
+ */
+object AbortExecutor {
+    private val counter = AtomicInteger()
+    private val pool = Executors.newCachedThreadPool { r ->
+        Thread(r, "transfer-abort-${counter.incrementAndGet()}").apply { isDaemon = true }
+    }
+
+    fun execute(action: () -> Unit) {
+        pool.execute { runCatching(action) }
     }
 }
