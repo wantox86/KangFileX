@@ -52,6 +52,10 @@ object TransferNotificationIntents {
     fun jobIdToOpen(rawExtra: String?, isRecreated: Boolean): String? =
         if (isRecreated) null else parseJobId(rawExtra)
 
+    /** True bila tidak ada notifikasi anak selain milik job yang baru dibuka. */
+    fun isSummaryOrphan(childJobIds: List<String?>, openedJobId: String): Boolean =
+        childJobIds.all { it == openedJobId }
+
     private fun isAllowedJobIdChar(ch: Char): Boolean =
         ch in 'A'..'Z' ||
             ch in 'a'..'z' ||

@@ -13,6 +13,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.IBinder
 import android.os.SystemClock
 import android.util.Log
@@ -112,11 +113,33 @@ class TransferForegroundService : Service() {
     }
 
     private fun drainPendingOutcomes(manager: TransferQueueManager) {
+        var latestJobId: String? = null
         while (true) {
             val outcome = manager.pollNotificationOutcome() ?: break
             notifySafe(nextResultNotificationId(), buildResultNotification(outcome))
+            latestJobId = outcome.jobId
         }
+        latestJobId?.let { notifySafe(NOTIFICATION_ID_RESULT_SUMMARY, buildResultSummaryNotification(it)) }
     }
+
+    /**
+     * Ringkasan grup milik sendiri. Tanpa ini sistem membuat grup otomatis yang tap-nya hanya
+     * membuka launcher tanpa jobId; di sini tap kartu grup membuka Detail job terakhir.
+     * Sengaja tanpa nama berkas dan tanpa autoCancel (membatalkan ringkasan ikut menghapus
+     * seluruh notifikasi hasil di grup).
+     */
+    private fun buildResultSummaryNotification(latestJobId: String): Notification =
+        NotificationCompat.Builder(this, CHANNEL_ID_RESULT)
+            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setContentTitle("Hasil transfer")
+            .setContentText("Ketuk untuk detail transfer terakhir")
+            .setContentIntent(createResultPendingIntent(latestJobId))
+            .setGroup(GROUP_KEY_RESULT)
+            .setGroupSummary(true)
+            .setOnlyAlertOnce(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+            .build()
 
     private fun drainOutcomesAndStop(manager: TransferQueueManager) {
         drainPendingOutcomes(manager)
@@ -276,6 +299,8 @@ class TransferForegroundService : Service() {
             .setContentText(text.collapsed)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text.expanded))
             .setContentIntent(createResultPendingIntent(outcome.jobId))
+            .setGroup(GROUP_KEY_RESULT)
+            .addExtras(Bundle().apply { putString(TransferNotificationIntents.EXTRA_TRANSFER_JOB_ID, outcome.jobId) })
             .setAutoCancel(true)
             .setOngoing(false)
             .setPriority(NotificationCompat.PRIORITY_LOW)
@@ -364,6 +389,8 @@ class TransferForegroundService : Service() {
         const val CHANNEL_ID_PROGRESS = "kangfilex_transfer_progress"
         const val CHANNEL_ID_RESULT = "kangfilex_transfer_result"
         const val NOTIFICATION_ID_PROGRESS = 1001
+        private const val NOTIFICATION_ID_RESULT_SUMMARY = 1002
+        private const val GROUP_KEY_RESULT = "com.wantox86.kangfilex.group.TRANSFER_RESULT"
 
         private const val REQUEST_CODE_CANCEL = 101
         private const val REQUEST_CODE_OPEN_APP = 102
@@ -372,6 +399,21 @@ class TransferForegroundService : Service() {
         private val resultNotificationCounter = AtomicInteger(2000)
 
         private fun nextResultNotificationId(): Int = resultNotificationCounter.incrementAndGet()
+
+        /**
+         * Dipanggil saat notifikasi hasil dibuka. autoCancel anak terakhir tidak ikut menghapus
+         * ringkasan grup, sehingga ringkasan yatim dibatalkan di sini. Anak milik [openedJobId]
+         * diabaikan karena pembatalannya oleh sistem bisa belum selesai.
+         */
+        fun dismissOrphanResultSummary(context: Context, openedJobId: String) {
+            val nm = context.getSystemService(NotificationManager::class.java) ?: return
+            val childJobIds = nm.activeNotifications
+                .filter { it.id != NOTIFICATION_ID_RESULT_SUMMARY && it.notification.group == GROUP_KEY_RESULT }
+                .map { it.notification.extras.getString(TransferNotificationIntents.EXTRA_TRANSFER_JOB_ID) }
+            if (TransferNotificationIntents.isSummaryOrphan(childJobIds, openedJobId)) {
+                nm.cancel(NOTIFICATION_ID_RESULT_SUMMARY)
+            }
+        }
 
         fun start(context: Context) {
             val intent = Intent(context, TransferForegroundService::class.java)

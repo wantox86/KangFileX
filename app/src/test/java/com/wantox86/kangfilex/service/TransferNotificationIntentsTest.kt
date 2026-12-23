@@ -1,5 +1,6 @@
 package com.wantox86.kangfilex.service
 
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
@@ -106,4 +107,13 @@ class TransferNotificationIntentsTest {
         assertNull(TransferNotificationIntents.jobUriString(""))
         assertNull(TransferNotificationIntents.jobUriString("x".repeat(65)))
     }
+
+    @Test
+    fun isSummaryOrphan_onlyWhenNoOtherChildRemains() {
+        assertTrue(TransferNotificationIntents.isSummaryOrphan(emptyList(), "a"))
+        assertTrue(TransferNotificationIntents.isSummaryOrphan(listOf("a"), "a"))
+        assertFalse(TransferNotificationIntents.isSummaryOrphan(listOf("a", "b"), "a"))
+        assertFalse(TransferNotificationIntents.isSummaryOrphan(listOf<String?>(null), "a"))
+    }
 }
+

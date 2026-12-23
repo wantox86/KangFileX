@@ -33,10 +33,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.OffsetMapping
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.input.TransformedText
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.wantox86.kangfilex.R
@@ -148,6 +152,10 @@ fun RenameDialog(
         )
     }
 
+    val hasBidi = DisplayNames.hasBidiControls(textFieldValue.text)
+    val bidiWarning = "Nama memuat karakter pembalik arah teks (ditandai ${DisplayNames.BIDI_MARKER}). " +
+        "Karakter itu tetap disimpan kecuali Anda menghapusnya."
+
     ImeSafeInputDialog(
         title = "Ubah Nama",
         confirmLabel = "Simpan",
@@ -163,20 +171,39 @@ fun RenameDialog(
             singleLine = true,
             label = { Text("Nama baru") },
             isError = state.error != null,
-            supportingText = state.error?.let { errorText ->
+            supportingText = if (state.error == null && !hasBidi) {
+                null
+            } else {
                 {
-                    Text(
-                        text = errorText,
-                        color = KangColors.ErrorRed,
-                        style = MaterialTheme.typography.bodySmall
-                    )
+                    Column {
+                        state.error?.let { errorText ->
+                            Text(
+                                text = DisplayNames.safe(errorText),
+                                color = KangColors.ErrorRed,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        if (hasBidi) {
+                            Text(
+                                text = bidiWarning,
+                                color = KangColors.AccentOrange,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                    }
                 }
             },
+            visualTransformation = BidiMarkerTransformation,
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
             keyboardActions = KeyboardActions(onDone = { onConfirm(textFieldValue.text) }),
             colors = dialogTextFieldColors()
         )
     }
+}
+
+/** Hanya mengubah tampilan; nilai field (dan yang disimpan) tidak disentuh. */
+private val BidiMarkerTransformation = VisualTransformation { text ->
+    TransformedText(AnnotatedString(DisplayNames.markBidiControls(text.text)), OffsetMapping.Identity)
 }
 
 @Composable

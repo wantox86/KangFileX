@@ -118,4 +118,22 @@ class DisplayNamesTest {
         assertEquals("a".repeat(4_900), result)
         assertTrue("Sanitasi 5.000 karakter harus cepat (aktual: ${elapsedMs}ms)", elapsedMs < 500L)
     }
+
+    @Test
+    fun markBidiControls_replacesOneToOneAndKeepsLength() {
+        val input = "foto\u202Egpj.exe"
+        val marked = DisplayNames.markBidiControls(input)
+
+        assertEquals("foto${DisplayNames.BIDI_MARKER}gpj.exe", marked)
+        assertEquals(input.length, marked.length)
+        assertTrue(DisplayNames.hasBidiControls(input))
+    }
+
+    @Test
+    fun markBidiControls_leavesOrdinaryAndRtlNamesUntouched() {
+        val input = "\u05E9\u05DC\u05D5\u05DD \u200D.txt"
+
+        assertEquals(input, DisplayNames.markBidiControls(input))
+        assertFalse(DisplayNames.hasBidiControls(input))
+    }
 }

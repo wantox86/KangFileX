@@ -605,6 +605,11 @@ class DualPaneViewModel(
 
     fun onRenameConfirm(newName: String) {
         val dialog = _uiState.value.fileOpDialog as? FileOpDialogState.Rename ?: return
+        // Tidak diedit = tidak diubah, termasuk nama berspasi di awal/akhir yang akan kena trim.
+        if (newName == dialog.file.name) {
+            _uiState.update { it.copy(fileOpDialog = null) }
+            return
+        }
         val validationError = FileNameValidator.validate(newName)
         if (validationError != null) {
             _uiState.update { it.copy(fileOpDialog = dialog.copy(error = validationError)) }

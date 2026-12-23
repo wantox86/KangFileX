@@ -50,6 +50,19 @@ object DisplayNames {
         return sb.toString()
     }
 
+    /** Penanda terlihat pengganti satu karakter kontrol bidi pada [markBidiControls]. */
+    const val BIDI_MARKER = '\u26A0'
+
+    fun hasBidiControls(name: String): Boolean = name.any(::isBidiControl)
+
+    /**
+     * Untuk tampilan field yang bisa diedit: tiap karakter kontrol bidi diganti TEPAT satu
+     * [BIDI_MARKER] sehingga panjang dan offset kursor tidak berubah, sementara nilai aslinya
+     * tetap utuh.
+     */
+    fun markBidiControls(name: String): String =
+        String(CharArray(name.length) { if (isBidiControl(name[it])) BIDI_MARKER else name[it] })
+
     private fun isBidiControl(c: Char): Boolean =
         c in '\u202A'..'\u202E' ||
             c in '\u2066'..'\u2069' ||
