@@ -1,6 +1,7 @@
 package com.wantox86.kangfilex.data.ftp
 
 import android.util.Log
+import com.wantox86.kangfilex.domain.vfs.AbortExecutor
 import com.wantox86.kangfilex.domain.vfs.AbortableStream
 import com.wantox86.kangfilex.domain.vfs.TransferStalledException
 import com.wantox86.kangfilex.domain.vfs.UploadUnverifiedException
@@ -11,8 +12,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.SocketTimeoutException
-import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -149,34 +149,29 @@ class FtpOutputStream(
     @Volatile
     private var writeStartNanos = 0L
 
-    private var watchdog: ScheduledFuture<*>? = null
-
-    init {
-        // Soket data tidak punya timeout tulis; pantau write yang menggantung dan putus paksa.
-        val timeoutNanos = TimeUnit.MILLISECONDS.toNanos(connection.dataTimeoutMs)
-        val checkMs = (connection.dataTimeoutMs / 4).coerceIn(50L, 5_000L)
-        watchdog = WATCHDOG.scheduleWithFixedDelay({
-            val start = writeStartNanos
-            if (start != 0L && System.nanoTime() - start > timeoutNanos && !aborted) {
-                stalled = true
-                aborted = true
-                // abort bisa blocking (tutup soket TLS); jangan menahan watchdog stream lain.
-                Thread({ runCatching { connection.abort() } }, "ftp-write-abort")
-                    .apply { isDaemon = true }
-                    .start()
-            }
-        }, checkMs, checkMs, TimeUnit.MILLISECONDS)
-    }
+    private val timeoutMs = connection.dataTimeoutMs
 
     /** Putus paksa dari thread lain (Cancel): write yang sedang blocking lepas dengan exception. */
     override fun abort() {
         aborted = true
-        watchdog?.cancel(false)
         connection.abort()
     }
 
+    /**
+     * Soket data tidak punya timeout tulis; tiap write dipantau timer sekali jalan yang dibatalkan saat write
+     * selesai, jadi tidak ada tugas yang tertinggal walau stream tidak pernah di-close.
+     */
     private inline fun guardedWrite(block: () -> Unit) {
-        writeStartNanos = System.nanoTime()
+        val start = System.nanoTime()
+        writeStartNanos = start
+        val timer = WATCHDOG.schedule({
+            if (writeStartNanos == start && !aborted) {
+                stalled = true
+                aborted = true
+                // abort bisa blocking; jangan menahan watchdog stream lain.
+                AbortExecutor.execute { connection.abort() }
+            }
+        }, timeoutMs, TimeUnit.MILLISECONDS)
         try {
             block()
         } catch (e: SocketTimeoutException) {
@@ -189,6 +184,7 @@ class FtpOutputStream(
             throw e
         } finally {
             writeStartNanos = 0L
+            timer.cancel(false)
         }
     }
 
@@ -209,7 +205,6 @@ class FtpOutputStream(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        watchdog?.cancel(false)
         if (aborted) {
             closeAborted()
             return
@@ -292,10 +287,13 @@ class FtpOutputStream(
         if (stalled) throw TransferStalledException(connection.dataTimeoutMs)
     }
 
-    private companion object {
-        const val TAG = "FtpOutputStream"
-        val WATCHDOG = Executors.newSingleThreadScheduledExecutor { r ->
+    internal companion object {
+        private const val TAG = "FtpOutputStream"
+        private val WATCHDOG = ScheduledThreadPoolExecutor(1) { r ->
             Thread(r, "ftp-write-watchdog").apply { isDaemon = true }
-        }
+        }.apply { removeOnCancelPolicy = true }
+
+        /** Jumlah timer write yang masih terjadwal (untuk tes kebocoran). */
+        val pendingWatchdogTasks: Int get() = WATCHDOG.queue.size
     }
 }

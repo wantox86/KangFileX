@@ -76,6 +76,34 @@ interface FtpConnection : Closeable {
 
 fun interface FtpConnector {
     fun open(config: ServerConfig, secret: String?): FtpConnection
+
+    /**
+     * Seperti [open] tetapi connect/login yang sedang blocking bisa diputus lewat [signal]. Default
+     * mengabaikan [signal] (untuk implementasi yang tidak blocking).
+     */
+    fun open(config: ServerConfig, secret: String?, signal: FtpAbortSignal): FtpConnection = open(config, secret)
+}
+
+/** Sinyal sekali pakai untuk memutus satu percobaan connect dari thread lain. */
+class FtpAbortSignal {
+    private var action: (() -> Unit)? = null
+
+    @get:Synchronized
+    var isAborted = false
+        private set
+
+    /** Daftarkan aksi pemutus; langsung dijalankan bila [abort] sudah dipanggil sebelumnya. */
+    @Synchronized
+    fun onAbort(block: () -> Unit) {
+        if (isAborted) block() else action = block
+    }
+
+    @Synchronized
+    fun abort() {
+        isAborted = true
+        action?.let { runCatching(it) }
+        action = null
+    }
 }
 
 object FtpTimeouts {

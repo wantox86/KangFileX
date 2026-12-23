@@ -5,6 +5,8 @@ import com.wantox86.kangfilex.domain.vfs.EntryNames
 import com.wantox86.kangfilex.domain.vfs.RecursionLimits
 import com.wantox86.kangfilex.domain.vfs.UploadUnverifiedException
 import com.wantox86.kangfilex.domain.vfs.VfsProvider
+import com.wantox86.kangfilex.domain.vfs.AbortExecutor
+import com.wantox86.kangfilex.domain.vfs.AbortIoOnCancel
 import com.wantox86.kangfilex.domain.vfs.AbortableStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.InternalCoroutinesApi
@@ -480,16 +482,16 @@ class TransferEngine(
      * Mengembalikan `true` jika file berhasil dihapus atau sudah tidak ada di tujuan.
      *
      * Total waktu dibatasi [cleanupTimeoutMs]. Karena I/O kontrol FTP blocking (tidak peka pembatalan coroutine),
-     * saat batas habis [VfsProvider.abortInFlightOperations] dipanggil agar thread yang masih memegang koneksi
-     * kontrol/mutex provider langsung gagal dan mutex terlepas; operasi tujuan berikutnya membuka koneksi baru.
-     * Selama jeda singkat itu operasi lain pada provider yang sama menunggu mutex. Hasil: file dicatat tertinggal.
+     * attempts berjalan dengan penanda [AbortIoOnCancel]: saat batas habis dan dibatalkan, provider memutus
+     * koneksi yang SEDANG DIPAKAI cleanup itu saja (bukan koneksi yang dipakai operasi lain). Hasil: file dicatat
+     * tertinggal.
      */
     private suspend fun cleanupPartial(destFilePath: String, displayName: String): Boolean {
         // Server mati total: delete bisa menunggu timeout kontrol berlapis (puluhan detik x percobaan).
         // Batasi total waktu; bila lewat, catat sebagai file parsial tertinggal.
         // Attempts dijalankan di coroutine terpisah: withContext(ioDispatcher) pada provider bisa berjalan inline
         // di thread pemanggil, dan I/O blocking di sana akan membuat withTimeout tak pernah sempat menembak.
-        val scope = CoroutineScope(ioDispatcher + SupervisorJob())
+        val scope = CoroutineScope(ioDispatcher + SupervisorJob() + AbortIoOnCancel)
         val attempts = scope.async { cleanupPartialAttempts(destFilePath) }
         val done = try {
             withTimeoutOrNull(cleanupTimeoutMs.coerceAtLeast(1L)) { attempts.await() }
@@ -498,7 +500,6 @@ class TransferEngine(
             scope.cancel()
         }
         if (done == true) return true
-        if (done == null) runCatching { destProvider.abortInFlightOperations() }
         _leftoverPartials.add("$displayName ($destFilePath)")
         return false
     }
@@ -1104,9 +1105,7 @@ class TransferEngine(
         private fun abortInBackground(vararg streams: Any) {
             val targets = streams.filterIsInstance<AbortableStream>()
             if (targets.isEmpty()) return
-            Thread({ targets.forEach { runCatching { it.abort() } } }, "transfer-abort")
-                .apply { isDaemon = true }
-                .start()
+            targets.forEach { target -> AbortExecutor.execute { target.abort() } }
         }
 
         private suspend fun resolveConflictAction(

@@ -19,6 +19,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.ConnectException
+import java.net.InetAddress
 import java.net.NoRouteToHostException
 import java.net.Socket
 import java.net.SocketException
@@ -35,6 +36,7 @@ import java.security.cert.CertificateNotYetValidException
 import java.text.Normalizer
 import java.time.Duration
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.SocketFactory
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLHandshakeException
 import javax.net.ssl.SSLSocket
@@ -55,19 +57,76 @@ internal fun platformTrustManager(): X509TrustManager {
 }
 
 /**
- * Subclass [FTPSClient] yang mencatat soket kanal data terakhir sehingga input soket TLS
- * dapat dikuras secara singkat sebelum ditutup pada akhir upload.
+ * Mencatat SEMUA soket yang dibuat client (kontrol dan data, termasuk yang masih connect, menunggu balasan 150,
+ * atau handshake TLS) supaya bisa ditutup dari thread lain.
+ *
+ * Soket kontrol selalu TCP mentah (lapisan TLS dipasang di atasnya, tak lewat factory). Soket data FTPS dibuat
+ * factory milik commons-net yang dipasang saat `PROT P` (langsung [SSLSocket]); karena itu factory tersebut juga
+ * dibungkus lewat [wrap].
  */
-internal interface DataSocketHolder {
-    val lastDataSocket: Socket?
+internal class SocketRegistry {
+    private val sockets = ArrayList<Socket>(2)
+    private var closed = false
+
+    @Synchronized
+    private fun track(socket: Socket): Socket {
+        sockets.removeAll { it.isClosed }
+        if (closed) socket.close() else sockets.add(socket)
+        return socket
+    }
+
+    /** Tutup semua soket; soket yang dibuat sesudahnya langsung tertutup sehingga connect-nya gagal. */
+    fun closeAll() {
+        val targets = synchronized(this) {
+            closed = true
+            sockets.toList().also { sockets.clear() }
+        }
+        targets.forEach { socket ->
+            // Tanpa linger 0, close() SSLSocket yang write-nya sedang blocking menahan pemanggil beberapa detik
+            // demi mengirim close_notify ke server yang tidak membaca.
+            if (socket is SSLSocket) runCatching { socket.setSoLinger(true, 0) }
+            runCatching { socket.close() }
+        }
+    }
+
+    fun wrap(delegate: SocketFactory): SocketFactory = object : SocketFactory() {
+        override fun createSocket(): Socket = track(delegate.createSocket())
+
+        override fun createSocket(host: String, port: Int): Socket = track(delegate.createSocket(host, port))
+
+        override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
+            track(delegate.createSocket(host, port, localHost, localPort))
+
+        override fun createSocket(host: InetAddress, port: Int): Socket = track(delegate.createSocket(host, port))
+
+        override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
+            track(delegate.createSocket(address, port, localAddress, localPort))
+    }
 }
 
-/** [FTPClient] polos yang mencatat soket kanal data terakhir agar bisa ditutup dari thread lain (abort). */
-internal class TrackingFtpClient : FTPClient(), DataSocketHolder {
+/** Client yang soketnya bisa diputus paksa; juga mencatat soket kanal data terakhir. */
+internal interface AbortableFtpClient {
+    val lastDataSocket: Socket?
+    val sockets: SocketRegistry
+}
+
+/** [FTPClient] polos yang soketnya bisa ditutup dari thread lain (abort). */
+internal class TrackingFtpClient : FTPClient(), AbortableFtpClient {
+
+    override val sockets = SocketRegistry()
 
     @Volatile
     override var lastDataSocket: Socket? = null
         private set
+
+    init {
+        setSocketFactory(SocketFactory.getDefault())
+    }
+
+    /** Semua factory yang dipasang (termasuk oleh commons-net saat `PROT P`) dibungkus pencatat. */
+    override fun setSocketFactory(factory: SocketFactory?) {
+        super.setSocketFactory(factory?.let { sockets.wrap(it) })
+    }
 
     @Throws(IOException::class)
     override fun _openDataConnection_(command: String, arg: String?): Socket? {
@@ -77,11 +136,22 @@ internal class TrackingFtpClient : FTPClient(), DataSocketHolder {
     }
 }
 
-internal class TrackingFtpsClient(implicit: Boolean) : FTPSClient(implicit), DataSocketHolder {
+internal class TrackingFtpsClient(implicit: Boolean) : FTPSClient(implicit), AbortableFtpClient {
+
+    override val sockets = SocketRegistry()
 
     @Volatile
     override var lastDataSocket: Socket? = null
         private set
+
+    init {
+        setSocketFactory(SocketFactory.getDefault())
+    }
+
+    /** Semua factory yang dipasang (termasuk oleh commons-net saat `PROT P`) dibungkus pencatat. */
+    override fun setSocketFactory(factory: SocketFactory?) {
+        super.setSocketFactory(factory?.let { sockets.wrap(it) })
+    }
 
     @Throws(IOException::class)
     override fun _openDataConnection_(command: String, arg: String?): Socket? {
@@ -185,7 +255,10 @@ class CommonsNetFtpConnector internal constructor(
     /** Konektor dengan batas diam kanal data kustom (ms). */
     constructor(dataTimeoutMs: Long) : this(null, dataTimeoutMs)
 
-    override fun open(config: ServerConfig, secret: String?): FtpConnection {
+    override fun open(config: ServerConfig, secret: String?): FtpConnection =
+        open(config, secret, FtpAbortSignal())
+
+    override fun open(config: ServerConfig, secret: String?, signal: FtpAbortSignal): FtpConnection {
         val rawHost = config.host.trim()
         if (rawHost.isEmpty()) {
             throw VfsConnectionException(
@@ -214,6 +287,9 @@ class CommonsNetFtpConnector internal constructor(
             )
         }
         val port = if (config.port > 0) config.port else config.protocol.defaultPort
+        // Hanya menutup soket: aman saat thread ini sedang blocking di connect/banner/login/handshake.
+        // Resolusi DNS tidak bisa diputus.
+        (client as? AbortableFtpClient)?.let { c -> signal.onAbort { c.sockets.closeAll() } }
 
         try {
             client.connect(asciiHost, port)
@@ -455,15 +531,23 @@ class CommonsNetFtpConnection(
     private var aborted = false
 
     /**
-     * Putus paksa dari thread mana pun: tutup soket data (melepas read/write yang blocking), lalu
-     * soket kontrol, tanpa QUIT. Tiap langkah dibungkus runCatching karena race dengan thread yang
-     * sedang blocking bisa melempar apa saja; yang penting soket tertutup.
+     * Putus paksa dari thread mana pun: tutup soket kontrol dan data, tanpa QUIT. Sengaja TIDAK
+     * memanggil `client.disconnect()`: itu men-null-kan field internal yang mungkin sedang dibaca thread
+     * blocking. Read/write yang menggantung lepas dengan IOException.
      */
     override fun abort() {
         aborted = true
         closed.set(true)
-        runCatching { (client as? DataSocketHolder)?.lastDataSocket?.close() }
-        runCatching { client.disconnect() }
+        val abortable = client as? AbortableFtpClient
+        if (abortable == null) {
+            runCatching { client.disconnect() }
+            return
+        }
+        abortable.sockets.closeAll()
+        // Mode aktif saja: soket data hasil accept() tidak dibuat factory.
+        if (client.dataConnectionMode == FTPClient.ACTIVE_LOCAL_DATA_CONNECTION_MODE) {
+            runCatching { abortable.lastDataSocket?.close() }
+        }
     }
 
     private val closed = AtomicBoolean(false)

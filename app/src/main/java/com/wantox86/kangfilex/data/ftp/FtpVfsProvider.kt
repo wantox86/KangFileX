@@ -3,6 +3,8 @@ package com.wantox86.kangfilex.data.ftp
 import com.wantox86.kangfilex.domain.model.ServerConfig
 import com.wantox86.kangfilex.domain.model.VfsFile
 import com.wantox86.kangfilex.domain.model.displayUri
+import com.wantox86.kangfilex.domain.vfs.AbortIoOnCancel
+import com.wantox86.kangfilex.domain.vfs.AbortableStream
 import com.wantox86.kangfilex.domain.vfs.ConnectionErrorKind
 import com.wantox86.kangfilex.domain.vfs.RecursionDepthExceededException
 import com.wantox86.kangfilex.domain.vfs.RecursionLimits
@@ -11,10 +13,16 @@ import com.wantox86.kangfilex.domain.vfs.VfsProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.InternalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.apache.commons.net.ftp.FTPConnectionClosedException
+import java.io.Closeable
 import java.io.EOFException
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -25,6 +33,7 @@ import java.net.SocketTimeoutException
 import java.nio.file.FileAlreadyExistsException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.coroutines.coroutineContext
 
 class FtpVfsProvider(
     private val config: ServerConfig,
@@ -41,25 +50,15 @@ class FtpVfsProvider(
     private var control: FtpConnection? = null
     private val dedicatedConnections = ConcurrentHashMap.newKeySet<FtpConnection>()
 
-    /** Naik tiap [abortInFlightOperations]; dipakai [withControl] agar tidak mengulang operasi yang sengaja diputus. */
-    private val abortEpoch = java.util.concurrent.atomic.AtomicInteger(0)
-
-    /**
-     * Putus paksa koneksi kontrol yang sedang dipakai (tanpa menunggu mutex): read blocking langsung gagal
-     * sehingga [controlMutex] terlepas cepat. Koneksi yang diputus ber-`isAlive() == false`, jadi operasi
-     * berikutnya di [withControl] membuka koneksi baru. Operasi yang diputus tidak di-retry.
-     */
-    override fun abortInFlightOperations() {
-        abortEpoch.incrementAndGet()
-        val conn = control ?: return
-        runCatching { conn.abort() }
-    }
+    /** Percobaan connect yang sedang blocking; diputus oleh [disconnect]. */
+    private val pendingConnects = ConcurrentHashMap.newKeySet<FtpAbortSignal>()
 
     override suspend fun connect(): Result<Unit> = withContext(ioDispatcher) {
         runCatchingSafe {
             ensureOpen()
+            val job = currentCoroutineContext().job
             controlMutex.withLock {
-                connectLocked()
+                connectLocked(job)
             }
             Unit
         }
@@ -68,6 +67,8 @@ class FtpVfsProvider(
     override suspend fun disconnect() {
         closed.set(true)
         withContext(ioDispatcher) {
+            // Lepas connect yang menggantung (server mati) supaya mutex tidak tertahan sampai connect timeout.
+            pendingConnects.toList().forEach { it.abort() }
             controlMutex.withLock {
                 val old = control
                 control = null
@@ -122,15 +123,8 @@ class FtpVfsProvider(
         if (normalized == "/") {
             throw IOException("Tidak dapat membuka root sebagai file")
         }
-        return withContext(ioDispatcher) {
-            val dedicated = openDedicatedConnection()
-            try {
-                val rawStream = dedicated.retrieveStream(normalized)
-                FtpInputStream(rawStream, dedicated, ownsConnection = true)
-            } catch (t: Throwable) {
-                runCatching { dedicated.close() }
-                throw t
-            }
+        return openDedicatedStream { dedicated ->
+            FtpInputStream(dedicated.retrieveStream(normalized), dedicated, ownsConnection = true)
         }
     }
 
@@ -140,15 +134,42 @@ class FtpVfsProvider(
         if (normalized == "/") {
             throw IOException("Tidak dapat menulis ke root sebagai file")
         }
-        return withContext(ioDispatcher) {
-            val dedicated = openDedicatedConnection()
-            try {
-                val rawStream = dedicated.storeStream(normalized, overwrite)
-                FtpOutputStream(rawStream, dedicated, ownsConnection = true, path = normalized)
-            } catch (t: Throwable) {
-                runCatching { dedicated.close() }
-                throw t
+        return openDedicatedStream { dedicated ->
+            val rawStream = dedicated.storeStream(normalized, overwrite)
+            FtpOutputStream(rawStream, dedicated, ownsConnection = true, path = normalized)
+        }
+    }
+
+    /**
+     * Membuka koneksi terdedikasi lalu stream-nya. Pembatalan coroutine memutus koneksi itu (juga saat masih
+     * connect/login atau menunggu balasan 150), tidak menunggu timeout kontrol.
+     */
+    private suspend fun <S> openDedicatedStream(open: (FtpConnection) -> S): S
+        where S : Closeable, S : AbortableStream {
+        var opened: S? = null
+        try {
+            return withContext(ioDispatcher) {
+                val job = coroutineContext.job
+                try {
+                    val dedicated = openDedicatedConnection(job)
+                    try {
+                        abortingOnCancel(job, dedicated::abort) { open(dedicated).also { opened = it } }
+                    } catch (t: Throwable) {
+                        runCatching { dedicated.close() }
+                        throw t
+                    }
+                } catch (t: Throwable) {
+                    job.ensureActive() // galat akibat diputus paksa = pembatalan, bukan kegagalan
+                    throw t
+                }
             }
+        } catch (e: CancellationException) {
+            // Dibatalkan setelah stream jadi tetapi sebelum sampai ke pemanggil: jangan bocorkan koneksi.
+            opened?.let { stream ->
+                runCatching { stream.abort() }
+                runCatching { stream.close() }
+            }
+            throw e
         }
     }
 
@@ -247,27 +268,34 @@ class FtpVfsProvider(
 
     private suspend fun <T> withControl(block: (FtpConnection) -> T): T = withContext(ioDispatcher) {
         ensureOpen()
+        val job = coroutineContext.job
+        val abortable = coroutineContext[AbortIoOnCancel.Key] != null
+        // Hanya berjalan sambil memegang controlMutex, jadi yang diputus pasti koneksi milik operasi ini.
+        fun <R> guarded(conn: FtpConnection, io: () -> R): R =
+            if (abortable) abortingOnCancel(job, conn::abort, io) else io()
+
         controlMutex.withLock {
             ensureOpen()
             var justReconnected = false
-            val epochAtStart = abortEpoch.get()
             val existing = control
-            val active = if (existing != null && runCatching { existing.isAlive() }.getOrDefault(false)) {
+            val active = if (existing != null &&
+                guarded(existing) { runCatching { existing.isAlive() }.getOrDefault(false) }
+            ) {
                 existing
             } else {
+                if (abortable) job.ensureActive()
                 justReconnected = true
-                connectLocked()
+                connectLocked(job)
             }
             try {
-                block(active)
+                guarded(active) { block(active) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: IOException) {
-                if (abortEpoch.get() != epochAtStart) {
-                    throw e // sengaja diputus (batas waktu cleanup): jangan reconnect/ulang
-                } else if (!justReconnected && !closed.get() && isConnectionDrop(e)) {
-                    val fresh = connectLocked()
-                    block(fresh)
+                if (abortable) job.ensureActive() // sengaja diputus: jangan reconnect/ulang
+                if (!justReconnected && !closed.get() && isConnectionDrop(e)) {
+                    val fresh = connectLocked(job)
+                    guarded(fresh) { block(fresh) }
                 } else {
                     throw e
                 }
@@ -275,14 +303,34 @@ class FtpVfsProvider(
         }
     }
 
-    private fun connectLocked(): FtpConnection {
+    /**
+     * Menjalankan I/O blocking [io]; bila [job] dibatalkan selagi berjalan, [abort] dipanggil. Setelah [io]
+     * selesai, [abort] dijamin tidak akan dipanggil lagi (koneksi aman dipakai operasi berikutnya).
+     */
+    @OptIn(InternalCoroutinesApi::class)
+    private fun <T> abortingOnCancel(job: Job, abort: () -> Unit, io: () -> T): T {
+        val lock = Any()
+        var running = true
+        val handle = job.invokeOnCompletion(onCancelling = true) { cause ->
+            if (cause != null) synchronized(lock) { if (running) runCatching(abort) }
+        }
+        try {
+            return io()
+        } finally {
+            synchronized(lock) { running = false }
+            handle.dispose()
+        }
+    }
+
+    private fun connectLocked(job: Job): FtpConnection {
         ensureOpen()
         val old = control
         control = null
         if (old != null) {
-            runCatching { old.close() }
+            // Logout ke server yang diam juga blocking; ikut bisa diputus.
+            abortingOnCancel(job, old::abort) { runCatching { old.close() } }
         }
-        val fresh = openRawConnection()
+        val fresh = openRawConnection(job)
         if (closed.get()) {
             runCatching { fresh.close() }
             throw IOException(CLOSED_MESSAGE)
@@ -291,9 +339,9 @@ class FtpVfsProvider(
         return fresh
     }
 
-    private fun openDedicatedConnection(): FtpConnection {
+    private fun openDedicatedConnection(job: Job): FtpConnection {
         ensureOpen()
-        val raw = openRawConnection()
+        val raw = openRawConnection(job)
         val tracked = TrackedFtpConnection(raw) { conn ->
             dedicatedConnections.remove(conn)
         }
@@ -305,23 +353,29 @@ class FtpVfsProvider(
         return tracked
     }
 
-    private fun openRawConnection(): FtpConnection {
+    /** Connect + login. Diputus bila [job] dibatalkan atau provider [disconnect]. */
+    private fun openRawConnection(job: Job): FtpConnection {
         ensureOpen()
         validateConfig()
+        val signal = FtpAbortSignal()
+        pendingConnects.add(signal)
         val conn = try {
-            connector.open(config, secret)
-        } catch (e: VfsConnectionException) {
-            throw e
-        } catch (e: CancellationException) {
-            throw e
+            ensureOpen() // disconnect() bisa menyapu pendingConnects tepat sebelum add di atas
+            abortingOnCancel(job, signal::abort) { connector.open(config, secret, signal) }
         } catch (e: Throwable) {
-            throw VfsConnectionException(
-                kind = ConnectionErrorKind.UNKNOWN,
-                message = VfsConnectionException.defaultMessage(ConnectionErrorKind.UNKNOWN),
-                cause = sanitizeCause(e)
-            )
+            ensureOpen()
+            when (e) {
+                is VfsConnectionException, is CancellationException -> throw e
+                else -> throw VfsConnectionException(
+                    kind = ConnectionErrorKind.UNKNOWN,
+                    message = VfsConnectionException.defaultMessage(ConnectionErrorKind.UNKNOWN),
+                    cause = sanitizeCause(e)
+                )
+            }
+        } finally {
+            pendingConnects.remove(signal)
         }
-        if (closed.get()) {
+        if (closed.get() || signal.isAborted) {
             runCatching { conn.close() }
             throw IOException(CLOSED_MESSAGE)
         }

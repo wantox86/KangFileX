@@ -47,7 +47,7 @@ class MainActivity : ComponentActivity() {
             providerFactory = container.providerFactory,
             hostKeyCoordinator = container.hostKeyPromptCoordinator,
             knownHostStore = container.knownHostStore,
-            openCache = OpenCache(java.io.File(cacheDir, "open")),
+            openCache = OpenCache(java.io.File(cacheDir, OpenCache.DIR_NAME)),
             primaryStorageRoot = Environment.getExternalStorageDirectory().path,
             mimeLookup = ExternalFileOpener::mimeFromExtension
         )

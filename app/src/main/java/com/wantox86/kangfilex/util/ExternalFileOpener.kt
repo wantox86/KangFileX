@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
+import com.wantox86.kangfilex.domain.open.OpenCache
 import com.wantox86.kangfilex.domain.open.OpenLaunchGuard
 import com.wantox86.kangfilex.domain.open.OpenLaunchResult
 import com.wantox86.kangfilex.domain.open.OpenRequest
@@ -24,6 +25,7 @@ object ExternalFileOpener {
         } catch (_: IllegalArgumentException) {
             return OpenLaunchResult.FAILED
         }
+        OpenCache(File(context.cacheDir, OpenCache.DIR_NAME)).touch(File(request.path))
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, request.mime)
             clipData = ClipData.newRawUri(request.displayName, uri)
@@ -38,6 +40,7 @@ object ExternalFileOpener {
         } catch (_: IllegalArgumentException) {
             return OpenLaunchResult.FAILED
         }
+        OpenCache(File(context.cacheDir, OpenCache.DIR_NAME)).touch(File(request.path))
         val send = Intent(Intent.ACTION_SEND).apply {
             type = request.mime
             putExtra(Intent.EXTRA_STREAM, uri)

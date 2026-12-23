@@ -19,7 +19,16 @@ class OpenCache(
         return File(dir, safeName(displayName))
     }
 
-    /** Hapus subfolder yang terakhir diubah lebih lama dari TTL. Mengembalikan jumlah folder terhapus. */
+    /** Catat pemakaian [file] (dibuka/dibagikan/dibaca aplikasi lain) sehingga TTL dihitung ulang dari sekarang. */
+    fun touch(file: File) {
+        val dir = file.parentFile ?: return
+        if (dir.parentFile?.canonicalPath == root.canonicalPath) dir.setLastModified(clock())
+    }
+
+    /**
+     * Hapus subfolder yang terakhir DIPAKAI lebih lama dari TTL. Waktu pakai = mtime folder (saat unduhan selesai,
+     * lalu diperbarui [touch]). Mengembalikan jumlah folder terhapus.
+     */
     fun purgeStale(): Int {
         val children = root.listFiles() ?: return 0
         val limit = clock() - ttlMillis
@@ -37,6 +46,17 @@ class OpenCache(
     }
 
     companion object {
+        /** Nama folder di bawah `cacheDir` (harus sama dengan `res/xml/file_paths.xml`). */
+        const val DIR_NAME = "open"
+        private const val URI_ROOT_NAME = "open_cache"
+
+        /** File cache yang dirujuk segmen URI FileProvider, atau `null` bila bukan milik folder cache ini. */
+        fun cachedFileFor(root: File, pathSegments: List<String>): File? {
+            if (pathSegments.size != 3 || pathSegments[0] != URI_ROOT_NAME) return null
+            if (pathSegments.any { it == ".." }) return null
+            return File(File(root, pathSegments[1]), pathSegments[2])
+        }
+
         const val DEFAULT_TTL_MILLIS: Long = 24L * 60 * 60 * 1000
 
         const val MAX_NAME_BYTES = 200
@@ -48,7 +68,9 @@ class OpenCache(
             displayName.codePoints().forEach { cp ->
                 val bad = cp == '/'.code || cp == '\\'.code || Character.isISOControl(cp) ||
                     Character.getType(cp) == Character.FORMAT.toInt() ||
-                    cp == 0x2028 || cp == 0x2029
+                    cp == 0x2028 || cp == 0x2029 ||
+                    // Surrogate tunggal: di UTF-8 jadi byte yang tak sesuai hitungan panjang nama.
+                    Character.getType(cp) == Character.SURROGATE.toInt()
                 sb.appendCodePoint(if (bad) '_'.code else cp)
             }
             val cleaned = sb.toString().trim()
