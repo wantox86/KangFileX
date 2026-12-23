@@ -38,6 +38,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.wantox86.kangfilex.presentation.ui.components.testFailureFooter
 import com.wantox86.kangfilex.data.repository.SecretRetypeRequiredException
 import com.wantox86.kangfilex.data.net.SmbScanBindException
 import com.wantox86.kangfilex.presentation.model.SMB_SCAN_BIND_MESSAGE
@@ -594,7 +595,11 @@ class DualPaneViewModelServerFormTest {
                     env.capturedSecrets.clear()
                     val result = vm.testServerConnection(config, null)
                     assertEquals(
-                        ServerTestResult.Failure(ConnectionErrorKind.CONFIG_INVALID, secretRetypeMessage(config)),
+                        ServerTestResult.Failure(
+                            ConnectionErrorKind.CONFIG_INVALID,
+                            secretRetypeMessage(config),
+                            canStillSave = false
+                        ),
                         result
                     )
                     assertTrue(env.capturedSecrets.isEmpty())
@@ -701,5 +706,11 @@ class DualPaneViewModelServerFormTest {
         } finally {
             env.close()
         }
+    }
+
+    @Test
+    fun rejectedTestDoesNotPromiseThatSaveWorks() {
+        assertTrue(testFailureFooter(canStillSave = true).contains("tetap dapat menyimpan"))
+        assertTrue(!testFailureFooter(canStillSave = false).contains("tetap dapat menyimpan"))
     }
 }

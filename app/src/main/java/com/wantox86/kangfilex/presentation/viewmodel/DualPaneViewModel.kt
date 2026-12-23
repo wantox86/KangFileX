@@ -1054,7 +1054,8 @@ class DualPaneViewModel(
                     if (withContext(ioDispatcher) { repo.requiresSecretRetype(config, password) }) {
                         return ServerTestResult.Failure(
                             kind = ConnectionErrorKind.CONFIG_INVALID,
-                            message = secretRetypeMessage(config)
+                            message = secretRetypeMessage(config),
+                            canStillSave = false
                         )
                     }
                     withContext(ioDispatcher) { repo.getPassword(config.id) }

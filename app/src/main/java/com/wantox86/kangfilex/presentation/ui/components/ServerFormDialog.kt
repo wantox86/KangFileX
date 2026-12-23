@@ -1276,6 +1276,13 @@ private fun FormSwitchRow(
     }
 }
 
+internal fun testFailureFooter(canStillSave: Boolean): String =
+    if (canStillSave) {
+        "Tes koneksi gagal. Anda tetap dapat menyimpan konfigurasi ini."
+    } else {
+        "Tes tidak dijalankan. Isi ulang secret sebelum Test atau Simpan."
+    }
+
 @Composable
 private fun TestConnectionResultBanner(
     result: ServerTestResult,
@@ -1315,7 +1322,7 @@ private fun TestConnectionResultBanner(
                     fontWeight = FontWeight.Medium
                 )
                 Text(
-                    text = "Tes koneksi gagal. Anda tetap dapat menyimpan konfigurasi ini.",
+                    text = testFailureFooter(result.canStillSave),
                     style = MaterialTheme.typography.labelSmall,
                     color = KangColors.TextSecondary
                 )

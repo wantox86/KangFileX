@@ -24,6 +24,7 @@ import java.util.EnumSet
 import javax.net.SocketFactory
 import kotlinx.coroutines.withTimeoutOrNull
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
@@ -39,7 +40,8 @@ interface SmbShareLister {
  */
 class SmbjShareLister(
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val totalTimeoutMillis: Long = TOTAL_TIMEOUT_MILLIS
+    private val totalTimeoutMillis: Long = TOTAL_TIMEOUT_MILLIS,
+    private val newSocket: () -> Socket = ::Socket
 ) : SmbShareLister {
 
     override suspend fun listShares(config: ServerConfig, secret: String?): List<String> = withContext(dispatcher) {
@@ -55,7 +57,7 @@ class SmbjShareLister(
         val host = HostNames.toAscii(config.host)
             ?: throw VfsConnectionException(ConnectionErrorKind.CONFIG_INVALID, "Host server tidak valid")
         val port = if (config.port > 0) config.port else ProtocolType.SMB.defaultPort
-        val sockets = TrackingSocketFactory()
+        val sockets = TrackingSocketFactory(CONNECT_TIMEOUT_MILLIS, newSocket)
         val client = SMBClient(
             SmbConfig.builder()
                 .withSocketFactory(sockets)
@@ -127,6 +129,7 @@ class SmbjShareLister(
 
     private companion object {
         const val TIMEOUT_SECONDS = 15L
+        const val CONNECT_TIMEOUT_MILLIS = 15_000
         const val SO_TIMEOUT_SECONDS = 20L
         const val TOTAL_TIMEOUT_MILLIS = 45_000L
     }
@@ -139,20 +142,54 @@ internal fun <C, S> connectThenAuthenticate(job: Job, connect: () -> C, authenti
     return authenticate(connection)
 }
 
-/** Mencatat socket yang dibuat smbj agar bisa ditutup dari luar. */
-private class TrackingSocketFactory : SocketFactory() {
-    private val delegate = getDefault()
+/**
+ * Socket untuk smbj yang bisa ditutup dari luar kapan pun. smbj 0.13.0 memanggil `createSocket(host, port)` yang
+ * sekaligus connect, jadi socket harus dicatat SEBELUM connect; menutupnya lalu membangunkan thread yang
+ * tertahan di connect. Connect juga diberi batas waktu (default OS bisa lebih dari 2 menit).
+ */
+private class TrackingSocketFactory(
+    private val connectTimeoutMillis: Int,
+    private val newSocket: () -> Socket
+) : SocketFactory() {
     private val sockets = CopyOnWriteArrayList<Socket>()
 
-    private fun track(socket: Socket) = socket.also { sockets.add(it) }
+    @Volatile
+    private var closed = false
 
-    fun closeAll() = sockets.forEach { runCatching { it.close() } }
+    fun closeAll() {
+        closed = true
+        sockets.forEach { runCatching { it.close() } }
+    }
 
-    override fun createSocket(): Socket = track(delegate.createSocket())
-    override fun createSocket(host: String, port: Int): Socket = track(delegate.createSocket(host, port))
+    private fun track(): Socket {
+        val socket = newSocket()
+        sockets.add(socket)
+        // Dibatalkan tepat sebelum socket tercatat: tutup di sini supaya connect langsung gagal.
+        if (closed) socket.close()
+        return socket
+    }
+
+    private fun connected(remote: InetSocketAddress, local: InetSocketAddress? = null): Socket {
+        val socket = track()
+        try {
+            if (local != null) socket.bind(local)
+            socket.connect(remote, connectTimeoutMillis)
+        } catch (e: Throwable) {
+            runCatching { socket.close() }
+            throw e
+        }
+        return socket
+    }
+
+    override fun createSocket(): Socket = track()
+
+    override fun createSocket(host: String, port: Int): Socket = connected(InetSocketAddress(host, port))
+
     override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket =
-        track(delegate.createSocket(host, port, localHost, localPort))
-    override fun createSocket(host: InetAddress, port: Int): Socket = track(delegate.createSocket(host, port))
+        connected(InetSocketAddress(host, port), InetSocketAddress(localHost, localPort))
+
+    override fun createSocket(host: InetAddress, port: Int): Socket = connected(InetSocketAddress(host, port))
+
     override fun createSocket(address: InetAddress, port: Int, localAddress: InetAddress, localPort: Int): Socket =
-        track(delegate.createSocket(address, port, localAddress, localPort))
+        connected(InetSocketAddress(address, port), InetSocketAddress(localAddress, localPort))
 }

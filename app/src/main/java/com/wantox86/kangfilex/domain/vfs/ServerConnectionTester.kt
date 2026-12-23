@@ -14,7 +14,12 @@ import java.util.UUID
 
 sealed interface ServerTestResult {
     data object Success : ServerTestResult
-    data class Failure(val kind: ConnectionErrorKind, val message: String) : ServerTestResult
+    /** [canStillSave] false bila Simpan juga akan menolak konfigurasi ini. */
+    data class Failure(
+        val kind: ConnectionErrorKind,
+        val message: String,
+        val canStillSave: Boolean = true
+    ) : ServerTestResult
 }
 
 class ServerConnectionTester(
