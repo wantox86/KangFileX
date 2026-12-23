@@ -14,7 +14,6 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -63,6 +62,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -142,14 +142,6 @@ internal fun compactActionsStacked(screenWidthDp: Int, fontScale: Float): Boolea
  * Saat keyboard (IME) terlihat, judul disembunyikan agar ruang vertikal area field lebih lega.
  */
 internal fun compactTitleVisible(imeVisible: Boolean): Boolean = !imeVisible
-
-/**
- * True bila tinggi dialog (dp, sesudah dikurangi IME) tidak cukup untuk header tetap (48dp) plus
- * satu field utuh (72dp x skala font). Header lalu ikut area gulir sehingga field tidak terpotong
- * dan tombol tetap bisa dicapai dengan menggulir ke atas.
- */
-internal fun compactHeaderScrolls(availableHeightDp: Float, fontScale: Float): Boolean =
-    availableHeightDp < 48f + 72f * maxOf(fontScale, 1f)
 
 @OptIn(ExperimentalFoundationApi::class, ExperimentalLayoutApi::class)
 @Composable
@@ -290,7 +282,6 @@ fun ServerFormDialog(
 
     val scrollState = rememberScrollState()
     val configuration = LocalConfiguration.current
-    val compact = isCompactFormHeight(configuration.screenHeightDp)
     val stackedActions = compactActionsStacked(configuration.screenWidthDp, configuration.fontScale)
 
     val context = LocalContext.current
@@ -897,6 +888,9 @@ fun ServerFormDialog(
                         }
     }
 
+    // Dibaca dari jendela Activity: di dalam Dialog inset bar belum benar pada komposisi pertama.
+    val usableHeightDp = rememberUsableScreenHeightDp()
+
     Dialog(
         onDismissRequest = {
             if (!isTesting) onDismiss()
@@ -913,7 +907,7 @@ fun ServerFormDialog(
         val onTestClick: () -> Unit = { performTest(hideIme) }
 
         CompositionLocalProvider(LocalFormScrollViewport provides scrollViewport) {
-            Box(
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxSize()
                     .clickable(
@@ -922,27 +916,34 @@ fun ServerFormDialog(
                     ) {
                         if (!isTesting) onDismiss()
                     }
-                    .windowInsetsPadding(WindowInsets.safeDrawing)
-                    .let { base ->
-                        if (compact) base.padding(horizontal = 8.dp) else base.padding(vertical = 8.dp)
-                    },
-                contentAlignment = if (!compact && imeVisible) Alignment.BottomCenter else Alignment.Center
+                    .windowInsetsPadding(WindowInsets.safeDrawing),
+                contentAlignment = Alignment.Center
             ) {
-                if (compact) {
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null
-                            ) { },
-                        shape = RoundedCornerShape(12.dp),
-                        color = KangColors.Surface,
-                        tonalElevation = 6.dp
-                    ) {
-                        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-                            val headerScrolls = compactHeaderScrolls(maxHeight.value, configuration.fontScale)
-                            val header: @Composable () -> Unit = {
+                val compact = useCompactForm(usableHeightDp, maxHeight.value)
+                Surface(
+                    modifier = (
+                        if (compact) Modifier.fillMaxSize().padding(horizontal = 8.dp)
+                        else Modifier.padding(vertical = 8.dp).fillMaxWidth(0.94f)
+                        )
+                        .align(if (!compact && imeVisible) Alignment.BottomCenter else Alignment.Center)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) { },
+                    shape = RoundedCornerShape(if (compact) 12.dp else 16.dp),
+                    color = KangColors.Surface,
+                    tonalElevation = 6.dp
+                ) {
+                    // Satu pohon untuk kedua layout: field tidak berpindah (fokus aman) saat keputusan berubah.
+                    BoxWithConstraints {
+                        var headerHeightPx by remember { mutableIntStateOf(0) }
+                        val headerScrolls = compact && compactHeaderScrolls(
+                            availableHeightDp = maxHeight.value,
+                            headerHeightDp = with(LocalDensity.current) { headerHeightPx.toDp().value },
+                            fontScale = configuration.fontScale
+                        )
+                        val header: @Composable () -> Unit = {
+                            Column(modifier = Modifier.onSizeChanged { headerHeightPx = it.height }) {
                                 CompactFormHeader(
                                     title = titleText,
                                     showTitle = compactTitleVisible(imeVisible),
@@ -958,76 +959,57 @@ fun ServerFormDialog(
                                     Spacer(modifier = Modifier.height(4.dp))
                                 }
                             }
-                            Column(
-                                modifier = Modifier
+                        }
+                        Column(
+                            modifier = if (compact) {
+                                Modifier
                                     .fillMaxSize()
                                     .padding(horizontal = 16.dp, vertical = 4.dp)
-                            ) {
-                                if (!headerScrolls) header()
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .weight(1f)
-                                        .onSizeChanged { scrollViewport.heightPx = it.height }
-                                        .verticalScroll(scrollState)
-                                        .padding(top = 8.dp, bottom = 4.dp),
-                                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    if (headerScrolls) Column { header() }
-                                    fieldsContent()
-                                }
+                            } else {
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp, vertical = 16.dp)
                             }
-                        }
-                    }
-                } else {
-                    Surface(
-                        modifier = Modifier
-                            .fillMaxWidth(0.94f)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null
-                            ) { },
-                        shape = RoundedCornerShape(16.dp),
-                        color = KangColors.Surface,
-                        tonalElevation = 6.dp
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 20.dp, vertical = 16.dp)
                         ) {
-                            Text(
-                                text = titleText,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = KangColors.TextPrimary
-                            )
-
-                            Spacer(modifier = Modifier.height(12.dp))
+                            if (compact) {
+                                if (!headerScrolls) header()
+                            } else {
+                                Text(
+                                    text = titleText,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = KangColors.TextPrimary
+                                )
+                                Spacer(modifier = Modifier.height(12.dp))
+                            }
 
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .weight(1f, fill = false)
+                                    .weight(1f, fill = compact)
                                     .onSizeChanged { scrollViewport.heightPx = it.height }
                                     .verticalScroll(scrollState)
                                     .padding(top = 8.dp, bottom = 4.dp),
-                                verticalArrangement = Arrangement.spacedBy(10.dp),
-                                content = fieldsContent
-                            )
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                if (headerScrolls) header()
+                                fieldsContent()
+                            }
 
-                            Spacer(modifier = Modifier.height(12.dp))
-                            HorizontalDivider(color = KangColors.Divider, thickness = 1.dp)
-                            Spacer(modifier = Modifier.height(10.dp))
+                            if (!compact) {
+                                Spacer(modifier = Modifier.height(12.dp))
+                                HorizontalDivider(color = KangColors.Divider, thickness = 1.dp)
+                                Spacer(modifier = Modifier.height(10.dp))
 
-                            ServerFormActions(
-                                isTesting = isTesting,
-                                saveEnabled = !errors.hasErrors && !isTesting,
-                                compact = false,
-                                onTest = onTestClick,
-                                onCancel = onDismiss,
-                                onSave = onSaveClick
-                            )
+                                ServerFormActions(
+                                    isTesting = isTesting,
+                                    saveEnabled = !errors.hasErrors && !isTesting,
+                                    compact = false,
+                                    onTest = onTestClick,
+                                    onCancel = onDismiss,
+                                    onSave = onSaveClick
+                                )
+                            }
                         }
                     }
                 }

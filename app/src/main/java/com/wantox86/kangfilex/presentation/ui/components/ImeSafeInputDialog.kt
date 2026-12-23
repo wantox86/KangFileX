@@ -31,11 +31,15 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -45,7 +49,7 @@ import com.wantox86.kangfilex.presentation.ui.theme.KangColors
 
 /**
  * Dialog satu-input yang tombol aksinya tetap tercapai saat keyboard tampil (pola form server,
- * KF-23): isi bisa digulir, tombol di luar area gulir; di layar pendek ([isCompactFormHeight])
+ * KF-23): isi bisa digulir, tombol di luar area gulir; bila ruang pendek ([useCompactForm])
  * tombol pindah ke baris judul, dan bila ruangnya sangat sempit ([compactHeaderScrolls]) baris itu
  * ikut digulir.
  */
@@ -58,6 +62,9 @@ internal fun ImeSafeInputDialog(
     onDismiss: () -> Unit,
     content: @Composable ColumnScope.() -> Unit
 ) {
+    // Dibaca dari jendela Activity: di dalam Dialog inset bar belum benar pada komposisi pertama.
+    val usableHeightDp = rememberUsableScreenHeightDp()
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(
@@ -67,7 +74,6 @@ internal fun ImeSafeInputDialog(
     ) {
         ConfigureDialogImeWindow()
         val configuration = LocalConfiguration.current
-        val compact = isCompactFormHeight(configuration.screenHeightDp)
         val imeVisible = WindowInsets.isImeVisible
         val scrollViewport = remember { FormScrollViewport() }
         val scrollState = rememberScrollState()
@@ -98,9 +104,12 @@ internal fun ImeSafeInputDialog(
                 Text(confirmLabel, fontWeight = FontWeight.SemiBold)
             }
         }
+        var headerHeightPx by remember { mutableIntStateOf(0) }
         val compactHeader: @Composable () -> Unit = {
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onSizeChanged { headerHeightPx = it.height },
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -123,13 +132,18 @@ internal fun ImeSafeInputDialog(
                         onClick = onDismiss
                     )
                     .windowInsetsPadding(WindowInsets.safeDrawing)
-                    .padding(horizontal = 12.dp, vertical = if (compact) 0.dp else 8.dp),
+                    .padding(horizontal = 12.dp),
                 contentAlignment = Alignment.Center
             ) {
-                val headerScrolls =
-                    compact && compactHeaderScrolls(maxHeight.value, configuration.fontScale)
+                val compact = useCompactForm(usableHeightDp, maxHeight.value)
+                val headerScrolls = compact && compactHeaderScrolls(
+                    availableHeightDp = maxHeight.value,
+                    headerHeightDp = with(LocalDensity.current) { headerHeightPx.toDp().value },
+                    fontScale = configuration.fontScale
+                )
                 Surface(
                     modifier = Modifier
+                        .padding(vertical = if (compact) 0.dp else 8.dp)
                         .widthIn(max = 560.dp)
                         .fillMaxWidth()
                         .clickable(
