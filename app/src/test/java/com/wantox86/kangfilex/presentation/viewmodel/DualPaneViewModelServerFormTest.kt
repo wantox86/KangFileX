@@ -38,6 +38,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import com.wantox86.kangfilex.data.repository.SecretRetypeRequiredException
 import com.wantox86.kangfilex.data.net.SmbScanBindException
 import com.wantox86.kangfilex.presentation.model.SMB_SCAN_BIND_MESSAGE
 import com.wantox86.kangfilex.presentation.model.secretRetypeMessage
@@ -684,6 +685,19 @@ class DualPaneViewModelServerFormTest {
             advanceUntilIdle()
             assertEquals(DualPaneViewModel.MAX_LISTED_SHARES, env.viewModel.smbShares.value.shares.size)
             assertEquals(SmbScanState(message = SMB_SCAN_BIND_MESSAGE), env.viewModel.smbScan.value)
+        } finally {
+            env.close()
+        }
+    }
+
+    @Test
+    fun repositoryItselfRefusesToKeepSecretForNewEndpoint() = runTest {
+        val env = createEnv(StandardTestDispatcher(testScheduler))
+        try {
+            env.repository.save(smbConfig, "secret-lama")
+            val error = runCatching { env.repository.save(smbConfig.copy(port = 1445), null) }.exceptionOrNull()
+            assertTrue(error is SecretRetypeRequiredException)
+            assertEquals(445, env.repository.getServer(smbConfig.id)?.port)
         } finally {
             env.close()
         }
