@@ -15,20 +15,55 @@ data class ServerTestState(
 )
 
 /**
- * True bila secret yang pernah diisi di form sudah tidak ada lagi (activity di-recreate: secret sengaja hanya di
- * memori, tidak pernah masuk Bundle). Parameter `*Entered` hanyalah penanda boolean yang aman disimpan.
+ * Penanda "secret pernah diisi di form ini". Hanya boolean (aman masuk Bundle); nilai secret tidak pernah disimpan
+ * di sini. Secret sengaja hanya di memori, sehingga setelah activity di-recreate penanda dipakai untuk mendeteksi
+ * bahwa isinya hilang.
  */
-fun isEnteredSecretLost(
-    anonymous: Boolean,
-    usesKey: Boolean,
-    passwordEntered: Boolean,
-    password: String,
-    keyEntered: Boolean,
-    keyPresent: Boolean,
-    passphraseEntered: Boolean,
-    passphrase: String
-): Boolean = when {
-    anonymous -> false
-    usesKey -> (keyEntered && !keyPresent) || (passphraseEntered && passphrase.isEmpty())
-    else -> passwordEntered && password.isEmpty()
+data class EnteredSecretMarks(
+    val password: Boolean = false,
+    val key: Boolean = false,
+    val passphrase: Boolean = false
+) {
+    fun onPasswordChanged(value: String) = copy(password = value.isNotEmpty())
+
+    fun onPassphraseChanged(value: String) = copy(passphrase = value.isNotEmpty())
+
+    /**
+     * Memilih file key TIDAK menyentuh penanda passphrase: setelah recreate field passphrase kosong, dan memilih
+     * ulang key tidak boleh menghapus jejak bahwa passphrase belum diisi ulang.
+     */
+    fun onKeyPicked() = copy(key = true)
+
+    fun isLost(
+        anonymous: Boolean,
+        usesKey: Boolean,
+        password: String,
+        keyPresent: Boolean,
+        passphrase: String
+    ): Boolean = when {
+        anonymous -> false
+        usesKey -> (key && !keyPresent) || (this.passphrase && passphrase.isEmpty())
+        else -> this.password && password.isEmpty()
+    }
+
+    fun toBits(): Int = (if (password) 1 else 0) or (if (key) 2 else 0) or (if (passphrase) 4 else 0)
+
+    companion object {
+        fun fromBits(bits: Int) = EnteredSecretMarks(bits and 1 != 0, bits and 2 != 0, bits and 4 != 0)
+    }
+}
+
+/**
+ * Teks peringatan secret hilang. [hasStoredSecret] = server yang diedit punya secret tersimpan untuk metode auth
+ * yang sedang dipilih.
+ */
+fun lostSecretWarning(usesKey: Boolean, keyPresent: Boolean, hasStoredSecret: Boolean): String {
+    val consequence = when {
+        // Key baru sudah dipilih: yang tersimpan adalah key itu, bukan secret lama.
+        usesKey && keyPresent -> "Bila dilanjutkan tanpa diisi ulang, key yang dipilih dipakai TANPA passphrase."
+        hasStoredSecret -> "Bila dilanjutkan tanpa diisi ulang, yang dipakai adalah secret LAMA yang tersimpan."
+        else -> "Bila dilanjutkan tanpa diisi ulang, server tidak memakai secret tersebut."
+    }
+    return "Password/private key/passphrase yang tadi diisi sudah tidak ada (mis. layar diputar). " +
+        "Isi ulang sebelum Test atau Simpan. " + consequence
 }

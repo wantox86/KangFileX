@@ -1,6 +1,8 @@
 package com.wantox86.kangfilex.presentation.ui.components
 
-import com.wantox86.kangfilex.presentation.model.isEnteredSecretLost
+import androidx.compose.runtime.saveable.Saver
+import com.wantox86.kangfilex.presentation.model.lostSecretWarning
+import com.wantox86.kangfilex.presentation.model.EnteredSecretMarks
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -198,18 +200,16 @@ fun ServerFormDialog(
         onDispose { keyBytes?.fill(0) }
     }
     // HANYA penanda boolean "pernah diisi" (bukan secretnya) agar kehilangan secret akibat recreate terdeteksi.
-    var passwordEntered by rememberSaveable(formKey) { mutableStateOf(false) }
-    var keyEntered by rememberSaveable(formKey) { mutableStateOf(false) }
-    var passphraseEntered by rememberSaveable(formKey) { mutableStateOf(false) }
+    var secretMarks by rememberSaveable(formKey, stateSaver = EnteredSecretMarksSaver) {
+        mutableStateOf(EnteredSecretMarks())
+    }
     var blockedByLostSecret by remember(formKey) { mutableStateOf(0) }
-    val secretLost = isEnteredSecretLost(
+    val usesKey = isSftp && authTypeName == AuthType.PRIVATE_KEY.name
+    val secretLost = secretMarks.isLost(
         anonymous = anonymous && !isSftp,
-        usesKey = isSftp && authTypeName == AuthType.PRIVATE_KEY.name,
-        passwordEntered = passwordEntered,
+        usesKey = usesKey,
         password = password,
-        keyEntered = keyEntered,
         keyPresent = keyBytes != null,
-        passphraseEntered = passphraseEntered,
         passphrase = passphrase
     )
     var passiveMode by rememberSaveable(formKey) { mutableStateOf(editing?.passiveMode ?: true) }
@@ -243,7 +243,8 @@ fun ServerFormDialog(
         editingAuthType = editing?.authType,
         passwordEntered = password.isNotBlank(),
         keySelected = keyBytes != null,
-        passphraseEntered = passphrase.isNotEmpty()
+        passphraseEntered = passphrase.isNotEmpty(),
+        passwordOnlyWhitespace = password.isNotEmpty() && password.isBlank()
     )
     val errors = remember(formInput) { ServerFormValidation.validate(formInput) }
 
@@ -252,7 +253,7 @@ fun ServerFormDialog(
     val visiblePortError = if (attemptedSubmit || portText.isNotEmpty()) errors.port else null
     val visibleShareError = if (attemptedSubmit || shareTouched) errors.shareName else null
     val visibleUsernameError = if (attemptedSubmit) errors.username else null
-    val visiblePasswordError = if (attemptedSubmit) errors.password else null
+    val visiblePasswordError = if (attemptedSubmit || password.isNotEmpty()) errors.password else null
     val visibleKeyError = keyError ?: if (attemptedSubmit) errors.privateKey else null
     val visibleRootPathError = if (attemptedSubmit || rootPath.isNotEmpty()) errors.rootPath else null
 
@@ -281,8 +282,7 @@ fun ServerFormDialog(
                         keyBytes = loaded.bytes
                         keyFileName = loaded.displayName
                         keyError = null
-                        keyEntered = true
-                        passphraseEntered = passphrase.isNotEmpty()
+                        secretMarks = secretMarks.onKeyPicked()
                     }
                     is KeyFileResult.Error -> keyError = loaded.message
                 }
@@ -618,7 +618,7 @@ fun ServerFormDialog(
                                     value = password,
                                     onValueChange = {
                                         password = it
-                                        passwordEntered = it.isNotEmpty()
+                                        secretMarks = secretMarks.onPasswordChanged(it)
                                         clearTestResult()
                                     },
                                     modifier = Modifier
@@ -708,7 +708,7 @@ fun ServerFormDialog(
                                     value = passphrase,
                                     onValueChange = {
                                         passphrase = it
-                                        passphraseEntered = it.isNotEmpty()
+                                        secretMarks = secretMarks.onPassphraseChanged(it)
                                         clearTestResult()
                                     },
                                     modifier = Modifier
@@ -792,17 +792,18 @@ fun ServerFormDialog(
                                     .padding(horizontal = 12.dp, vertical = 10.dp)
                             ) {
                                 Text(
-                                    text = "Password/private key/passphrase yang tadi diisi sudah tidak ada " +
-                                        "(mis. layar diputar). Isi ulang sebelum Test atau Simpan." +
-                                        if (isEdit) " Tanpa diisi ulang, yang dipakai adalah secret LAMA." else "",
+                                    text = lostSecretWarning(
+                                        usesKey = usesKey,
+                                        keyPresent = keyBytes != null,
+                                        hasStoredSecret = editing?.authType ==
+                                            if (usesKey) AuthType.PRIVATE_KEY else AuthType.PASSWORD
+                                    ),
                                     style = MaterialTheme.typography.bodySmall,
                                     color = KangColors.ErrorRed
                                 )
                                 TextButton(
                                     onClick = {
-                                        passwordEntered = false
-                                        keyEntered = false
-                                        passphraseEntered = false
+                                        secretMarks = EnteredSecretMarks()
                                         clearTestResult()
                                     }
                                 ) {
@@ -1255,6 +1256,11 @@ private fun serverFormTextFieldColors() = OutlinedTextFieldDefaults.colors(
     focusedLabelColor = KangColors.AccentOrange,
     unfocusedLabelColor = KangColors.TextSecondary,
     errorLabelColor = KangColors.ErrorRed
+)
+
+private val EnteredSecretMarksSaver = Saver<EnteredSecretMarks, Int>(
+    save = { it.toBits() },
+    restore = { EnteredSecretMarks.fromBits(it) }
 )
 
 private sealed interface KeyFileResult {
