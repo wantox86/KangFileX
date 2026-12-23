@@ -791,7 +791,7 @@ class DualPaneViewModel(
     }
 
     fun onAddServerClick(section: RootNetworkSection) {
-        onServerTestClear(cancelRunning = true)
+        onServerTestClear()
         _uiState.update { it.copy(serverForm = ServerFormState(section)) }
     }
 
@@ -802,12 +802,12 @@ class DualPaneViewModel(
             return
         }
         val section = RootNetworkSection.entries.first { it.matches(config.protocol) }
-        onServerTestClear(cancelRunning = true)
+        onServerTestClear()
         _uiState.update { it.copy(serverForm = ServerFormState(section, config)) }
     }
 
     fun onServerFormDismiss() {
-        onServerTestClear(cancelRunning = true)
+        onServerTestClear()
         _uiState.update { it.copy(serverForm = null) }
     }
 
@@ -876,15 +876,14 @@ class DualPaneViewModel(
         }
     }
 
-    /** Hapus hasil tes (mis. field form berubah). Tes yang sedang jalan hanya dibatalkan bila [cancelRunning]. */
-    fun onServerTestClear(cancelRunning: Boolean = false) {
-        if (cancelRunning) {
-            serverTestJob?.cancel()
-            serverTestJob = null
-            _serverTest.value = ServerTestState()
-        } else {
-            _serverTest.update { it.copy(result = null) }
-        }
+    /**
+     * Membuang hasil tes dan membatalkan tes yang masih jalan (field form berubah, form ditutup/diganti), supaya
+     * hasil konfigurasi lama tidak pernah muncul.
+     */
+    fun onServerTestClear() {
+        serverTestJob?.cancel()
+        serverTestJob = null
+        _serverTest.value = ServerTestState()
     }
 
     suspend fun testServerConnection(config: ServerConfig, password: String?): ServerTestResult {
@@ -1060,7 +1059,7 @@ class DualPaneViewModel(
                 }
                 withContext(ioDispatcher) { repo.save(config, password) }
                 rebuildServerState()
-                onServerTestClear(cancelRunning = true)
+                onServerTestClear()
                 _uiState.update { it.copy(serverForm = null) }
                 _events.tryEmit(UiEvent.ShowSnackbar("Server '${config.label}' disimpan"))
                 onSaved()

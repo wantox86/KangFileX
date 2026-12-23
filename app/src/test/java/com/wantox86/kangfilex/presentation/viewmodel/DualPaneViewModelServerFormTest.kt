@@ -381,12 +381,32 @@ class DualPaneViewModelServerFormTest {
             runCurrent()
             assertEquals(ServerTestState(running = true), vm.serverTest.value)
 
-            vm.onServerTestClear() // field diubah: tes yang jalan tidak dibatalkan
             gate.complete(Unit)
             advanceUntilIdle()
 
             assertEquals(ServerTestState(result = ServerTestResult.Success), vm.serverTest.value)
             vm.onServerTestClear()
+            assertEquals(ServerTestState(), vm.serverTest.value)
+        } finally {
+            env.close()
+        }
+    }
+
+    @Test
+    fun editingFieldWhileTestingCancelsSoOldResultNeverAppears() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val env = createEnv(StandardTestDispatcher(testScheduler), connectGate = gate)
+        val vm = env.viewModel
+        try {
+            vm.onAddServerClick(RootNetworkSection.SMB)
+            vm.onServerTestRequested(smbConfig, "rahasia")
+            runCurrent()
+
+            vm.onServerTestClear() // field form berubah
+            assertEquals(ServerTestState(), vm.serverTest.value)
+            gate.complete(Unit)
+            advanceUntilIdle()
+
             assertEquals(ServerTestState(), vm.serverTest.value)
         } finally {
             env.close()

@@ -1,5 +1,6 @@
 package com.wantox86.kangfilex.presentation.ui.components
 
+import com.wantox86.kangfilex.presentation.model.isEnteredSecretLost
 import android.content.Context
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -196,6 +197,21 @@ fun ServerFormDialog(
     DisposableEffect(formKey) {
         onDispose { keyBytes?.fill(0) }
     }
+    // HANYA penanda boolean "pernah diisi" (bukan secretnya) agar kehilangan secret akibat recreate terdeteksi.
+    var passwordEntered by rememberSaveable(formKey) { mutableStateOf(false) }
+    var keyEntered by rememberSaveable(formKey) { mutableStateOf(false) }
+    var passphraseEntered by rememberSaveable(formKey) { mutableStateOf(false) }
+    var blockedByLostSecret by remember(formKey) { mutableStateOf(0) }
+    val secretLost = isEnteredSecretLost(
+        anonymous = anonymous && !isSftp,
+        usesKey = isSftp && authTypeName == AuthType.PRIVATE_KEY.name,
+        passwordEntered = passwordEntered,
+        password = password,
+        keyEntered = keyEntered,
+        keyPresent = keyBytes != null,
+        passphraseEntered = passphraseEntered,
+        passphrase = passphrase
+    )
     var passiveMode by rememberSaveable(formKey) { mutableStateOf(editing?.passiveMode ?: true) }
     var rootPath by rememberSaveable(formKey) { mutableStateOf(editing?.rootPath ?: "/") }
 
@@ -206,7 +222,8 @@ fun ServerFormDialog(
 
     // Tes berjalan di ViewModel sehingga rotasi tidak membatalkan atau menghilangkan hasilnya.
     val isTesting = testState.running
-    val testResult = testState.result
+    // Hasil tes disembunyikan bila secret yang diuji sudah hilang dari form: Simpan tidak akan memakainya.
+    val testResult = testState.result.takeUnless { secretLost }
 
     val scope = rememberCoroutineScope()
 
@@ -264,6 +281,8 @@ fun ServerFormDialog(
                         keyBytes = loaded.bytes
                         keyFileName = loaded.displayName
                         keyError = null
+                        keyEntered = true
+                        passphraseEntered = passphrase.isNotEmpty()
                     }
                     is KeyFileResult.Error -> keyError = loaded.message
                 }
@@ -284,7 +303,10 @@ fun ServerFormDialog(
 
     val performTest: (hideIme: () -> Unit) -> Unit = { hideIme ->
         attemptedSubmit = true
-        if (!errors.hasErrors) {
+        if (secretLost) {
+            hideIme()
+            blockedByLostSecret++
+        } else if (!errors.hasErrors) {
             val config = ServerFormValidation.buildConfig(formInput, serverId, editing)
             val pwd = buildSecret()
             hideIme()
@@ -294,7 +316,9 @@ fun ServerFormDialog(
 
     val onSaveClick: () -> Unit = {
         attemptedSubmit = true
-        if (!errors.hasErrors) {
+        if (secretLost) {
+            blockedByLostSecret++
+        } else if (!errors.hasErrors) {
             val config = ServerFormValidation.buildConfig(formInput, serverId, editing)
             val pwd = buildSecret()
             onSave(config, pwd)
@@ -594,6 +618,7 @@ fun ServerFormDialog(
                                     value = password,
                                     onValueChange = {
                                         password = it
+                                        passwordEntered = it.isNotEmpty()
                                         clearTestResult()
                                     },
                                     modifier = Modifier
@@ -683,6 +708,7 @@ fun ServerFormDialog(
                                     value = passphrase,
                                     onValueChange = {
                                         passphrase = it
+                                        passphraseEntered = it.isNotEmpty()
                                         clearTestResult()
                                     },
                                     modifier = Modifier
@@ -747,6 +773,42 @@ fun ServerFormDialog(
                                 ),
                                 colors = serverFormTextFieldColors()
                             )
+                        }
+
+                        if (secretLost) {
+                            val warningRequester = remember { BringIntoViewRequester() }
+                            LaunchedEffect(blockedByLostSecret) {
+                                if (blockedByLostSecret > 0) {
+                                    withFrameNanos { }
+                                    warningRequester.bringIntoView()
+                                }
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .bringIntoViewRequester(warningRequester)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(KangColors.ErrorRed.copy(alpha = 0.14f))
+                                    .padding(horizontal = 12.dp, vertical = 10.dp)
+                            ) {
+                                Text(
+                                    text = "Password/private key/passphrase yang tadi diisi sudah tidak ada " +
+                                        "(mis. layar diputar). Isi ulang sebelum Test atau Simpan." +
+                                        if (isEdit) " Tanpa diisi ulang, yang dipakai adalah secret LAMA." else "",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = KangColors.ErrorRed
+                                )
+                                TextButton(
+                                    onClick = {
+                                        passwordEntered = false
+                                        keyEntered = false
+                                        passphraseEntered = false
+                                        clearTestResult()
+                                    }
+                                ) {
+                                    Text("Lanjut tanpa isi ulang", color = KangColors.TextPrimary)
+                                }
+                            }
                         }
 
                         val testResultRequester = remember { BringIntoViewRequester() }
