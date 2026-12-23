@@ -1,9 +1,13 @@
 package com.wantox86.kangfilex.data.ftp
 
+import android.os.ParcelFileDescriptor
+import android.system.Os
+import android.system.OsConstants
 import android.util.Log
 import com.wantox86.kangfilex.data.net.HostNames
 import com.wantox86.kangfilex.domain.model.ProtocolType
 import com.wantox86.kangfilex.domain.model.ServerConfig
+import com.wantox86.kangfilex.domain.vfs.AbortExecutor
 import com.wantox86.kangfilex.domain.vfs.ConnectionErrorKind
 import com.wantox86.kangfilex.domain.vfs.VfsConnectionException
 import org.apache.commons.net.ftp.FTP
@@ -57,6 +61,28 @@ internal fun platformTrustManager(): X509TrustManager {
 }
 
 /**
+ * `shutdown(2)` pada fd TCP soket: seketika, tidak lewat lapisan TLS, dan membangunkan read/write yang blocking.
+ *
+ * Perlu karena soket data FTPS adalah [SSLSocket] itu sendiri (tak ada soket mentah terpisah), dan `close()`
+ * milik Conscrypt lebih dulu menguras antrean TLS dengan write blocking tanpa batas (linger 0 tidak berpengaruh):
+ * bila server berhenti membaca, `close()` menggantung dan penulis tidak pernah lepas.
+ */
+internal fun shutdownTcp(socket: Socket) {
+    ParcelFileDescriptor.fromSocket(socket)?.use { Os.shutdown(it.fileDescriptor, OsConstants.SHUT_RDWR) }
+}
+
+/**
+ * Putus satu soket tanpa pernah memblok pemanggil: [shutdown] TCP dulu (sinkron), lalu `close()` di
+ * [AbortExecutor] karena close soket TLS bisa blocking.
+ */
+internal fun forceClose(socket: Socket, shutdown: (Socket) -> Unit = ::shutdownTcp) {
+    runCatching { shutdown(socket) }
+    // Linger 0: close() membuang data yang belum terkirim, bukan menunggunya.
+    runCatching { socket.setSoLinger(true, 0) }
+    AbortExecutor.execute { socket.close() }
+}
+
+/**
  * Mencatat SEMUA soket yang dibuat client (kontrol dan data, termasuk yang masih connect, menunggu balasan 150,
  * atau handshake TLS) supaya bisa ditutup dari thread lain.
  *
@@ -64,7 +90,7 @@ internal fun platformTrustManager(): X509TrustManager {
  * factory milik commons-net yang dipasang saat `PROT P` (langsung [SSLSocket]); karena itu factory tersebut juga
  * dibungkus lewat [wrap].
  */
-internal class SocketRegistry {
+internal class SocketRegistry(private val shutdown: (Socket) -> Unit = ::shutdownTcp) {
     private val sockets = ArrayList<Socket>(2)
     private var closed = false
 
@@ -81,12 +107,7 @@ internal class SocketRegistry {
             closed = true
             sockets.toList().also { sockets.clear() }
         }
-        targets.forEach { socket ->
-            // Tanpa linger 0, close() SSLSocket yang write-nya sedang blocking menahan pemanggil beberapa detik
-            // demi mengirim close_notify ke server yang tidak membaca.
-            if (socket is SSLSocket) runCatching { socket.setSoLinger(true, 0) }
-            runCatching { socket.close() }
-        }
+        targets.forEach { forceClose(it, shutdown) }
     }
 
     fun wrap(delegate: SocketFactory): SocketFactory = object : SocketFactory() {
@@ -546,7 +567,7 @@ class CommonsNetFtpConnection(
         abortable.sockets.closeAll()
         // Mode aktif saja: soket data hasil accept() tidak dibuat factory.
         if (client.dataConnectionMode == FTPClient.ACTIVE_LOCAL_DATA_CONNECTION_MODE) {
-            runCatching { abortable.lastDataSocket?.close() }
+            abortable.lastDataSocket?.let { forceClose(it) }
         }
     }
 

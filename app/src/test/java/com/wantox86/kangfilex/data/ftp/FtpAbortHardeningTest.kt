@@ -215,6 +215,108 @@ class FtpAbortHardeningTest {
         assertTrue("soket yang dibuat setelah abort harus langsung tertutup", factory.createSocket().isClosed)
     }
 
+    // ---------- QA: close() TLS Conscrypt blocking ----------
+
+    /** Meniru ConscryptEngineSocket: close() menggantung menguras antrean TLS; hanya shutdown TCP yang membebaskan. */
+    private class DrainingSocket(private val drain: CountDownLatch) : Socket() {
+        val closeEntered = CountDownLatch(1)
+        override fun close() { closeEntered.countDown(); drain.await() }
+    }
+
+    private fun factoryOf(socket: Socket) = object : javax.net.SocketFactory() {
+        override fun createSocket(): Socket = socket
+        override fun createSocket(host: String, port: Int): Socket = socket
+        override fun createSocket(host: String, port: Int, localHost: InetAddress, localPort: Int): Socket = socket
+        override fun createSocket(host: InetAddress, port: Int): Socket = socket
+        override fun createSocket(a: InetAddress, port: Int, l: InetAddress, localPort: Int): Socket = socket
+    }
+
+    @Test(timeout = 15000)
+    fun hangingCloseNeverBlocksAbortAndShutdownComesFirst() {
+        val never = CountDownLatch(1)
+        try {
+            val shutdowns = Collections.synchronizedList(mutableListOf<Socket>())
+            // Lebih banyak close menggantung daripada jumlah thread pool lama (2).
+            val hung = List(4) { DrainingSocket(never) }
+            for (socket in hung) {
+                val registry = SocketRegistry(shutdown = { shutdowns.add(it) })
+                registry.wrap(factoryOf(socket)).createSocket()
+                registry.closeAll() // tidak boleh blocking
+                assertTrue("shutdown TCP sinkron sebelum close", socket in shutdowns)
+                socket.closeEntered.awaitOrFail()
+            }
+            val other = CountDownLatch(1)
+            com.wantox86.kangfilex.domain.vfs.AbortExecutor.execute { other.countDown() }
+            other.awaitOrFail()
+        } finally {
+            never.countDown()
+        }
+    }
+
+    @Test(timeout = 15000)
+    fun uploadAbortedWithoutFailureNeverClosesAsSuccess() {
+        val conn = Conn()
+        val stream = FtpOutputStream(ByteArrayOutputStream(), conn, ownsConnection = true, path = "/x")
+        stream.write(ByteArray(8))
+        stream.abort()
+        try {
+            stream.close()
+            throw AssertionError("close setelah abort tidak boleh tampak sukses")
+        } catch (e: IOException) {
+            assertTrue(conn.closed)
+        }
+    }
+
+    @Test(timeout = 15000)
+    fun writeThatReturnsNormallyAfterAbortStillFails() {
+        lateinit var stream: FtpOutputStream
+        val swallowing = object : OutputStream() {
+            override fun write(b: Int) = Unit
+            override fun write(b: ByteArray, off: Int, len: Int) { stream.abort() } // shutdown "ditelan"
+        }
+        stream = FtpOutputStream(swallowing, Conn(), ownsConnection = true)
+        try {
+            stream.write(ByteArray(8), 0, 8)
+            throw AssertionError("harus gagal")
+        } catch (_: IOException) {
+        }
+    }
+
+    @Test(timeout = 15000)
+    fun eofCausedByAbortIsNotReportedAsEndOfFile() {
+        lateinit var stream: FtpInputStream
+        val shutdownEof = object : InputStream() {
+            override fun read(): Int = -1
+            override fun read(b: ByteArray, off: Int, len: Int): Int { stream.abort(); return -1 }
+        }
+        stream = FtpInputStream(shutdownEof, Conn(), ownsConnection = true)
+        try {
+            stream.read(ByteArray(8), 0, 8)
+            throw AssertionError("EOF akibat abort tidak boleh dianggap selesai")
+        } catch (_: IOException) {
+        }
+    }
+
+    @Test(timeout = 15000)
+    fun closeThatHangsIsReleasedByWatchdog() {
+        val gate = CountDownLatch(1)
+        val conn = object : FtpConnection by Conn() {
+            override val dataTimeoutMs: Long get() = 300L
+            override fun abort() { gate.countDown() }
+        }
+        val draining = object : ByteArrayOutputStream() {
+            override fun close() { gate.await() } // server berhenti membaca saat close_notify
+        }
+        val stream = FtpOutputStream(draining, conn, ownsConnection = true)
+        stream.write(ByteArray(8))
+        try {
+            stream.close()
+            throw AssertionError("close yang stall harus gagal")
+        } catch (e: IOException) {
+            assertTrue("$e", e is com.wantox86.kangfilex.domain.vfs.TransferStalledException)
+        }
+    }
+
     // ---------- item 4: watchdog tidak bocor ----------
 
     @Test(timeout = 30000)

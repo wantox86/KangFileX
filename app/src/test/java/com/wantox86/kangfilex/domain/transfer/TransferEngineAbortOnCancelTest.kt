@@ -144,4 +144,40 @@ class TransferEngineAbortOnCancelTest {
         assertEquals(1, engine.leftoverPartials.size)
         assertTrue(engine.leftoverPartials[0].contains("/dest/a.bin"))
     }
+
+    /** KF-38: close() upload yang menggantung (kuras TLS) masih bisa dibatalkan. */
+    @Test(timeout = 30000)
+    fun cancelWhileOutputCloseHangsStillAborts() = runBlocking {
+        val closing = CountDownLatch(1)
+        val gate = CountDownLatch(1)
+        val src = object : VfsProvider by StallingSource(CountDownLatch(0), AtomicInteger()) {
+            override suspend fun openInputStream(path: String): InputStream = java.io.ByteArrayInputStream(ByteArray(10))
+        }
+        val dst = object : VfsProvider by SinkDest() {
+            override suspend fun openOutputStream(path: String, overwrite: Boolean): OutputStream =
+                object : OutputStream(), AbortableStream {
+                    override fun write(b: Int) {}
+                    override fun close() {
+                        closing.countDown()
+                        gate.await()
+                        throw IOException("diputus")
+                    }
+                    override fun abort() { gate.countDown() }
+                }
+        }
+        val engine = TransferEngine(src, dst, ioDispatcher = Dispatchers.IO, cleanupBackoffMs = listOf(10L))
+        val file = VfsFile("a.bin", "/s/a.bin", false, 10L, 0L, "src")
+        val job = async(Dispatchers.Default) {
+            engine.execute(TransferRequest("j", TransferOperation.COPY, listOf(file), "/dest")) {
+                ConflictDecision(ConflictAction.OVERWRITE)
+            }
+        }
+        assertTrue(closing.await(10, TimeUnit.SECONDS))
+        job.cancel()
+        try {
+            withTimeout(5_000) { job.await() }
+            throw AssertionError("Harus dibatalkan")
+        } catch (e: CancellationException) {
+        }
+    }
 }

@@ -37,14 +37,17 @@ class FtpInputStream(
     }
 
     private inline fun <T> guarded(block: () -> T): T {
-        try {
-            return block()
+        val result = try {
+            block()
         } catch (e: SocketTimeoutException) {
             // Server diam melewati batas: koneksi dianggap mati, jangan tunggu balasan kontrol lagi.
             aborted = true
             runCatching { connection.abort() }
             throw TransferStalledException(connection.dataTimeoutMs, e)
         }
+        // Soket yang di-shutdown membuat read mengembalikan EOF; jangan sampai dianggap file selesai.
+        if (aborted) throw IOException("Transfer FTP diputus")
+        return result
     }
 
     override fun read(): Int {
@@ -145,6 +148,10 @@ class FtpOutputStream(
     @Volatile
     private var stalled = false
 
+    /** `true` bila kegagalan sudah dilempar ke pemanggil; bila belum, close() setelah abort WAJIB melempar. */
+    @Volatile
+    private var failureReported = false
+
     /** Nanotime awal write yang sedang berjalan; 0 = tidak ada write blocking. */
     @Volatile
     private var writeStartNanos = 0L
@@ -173,14 +180,22 @@ class FtpOutputStream(
             }
         }, timeoutMs, TimeUnit.MILLISECONDS)
         try {
-            block()
-        } catch (e: SocketTimeoutException) {
-            stalled = true
-            aborted = true
-            runCatching { connection.abort() }
-            throw TransferStalledException(connection.dataTimeoutMs, e)
+            try {
+                block()
+            } catch (e: SocketTimeoutException) {
+                stalled = true
+                aborted = true
+                runCatching { connection.abort() }
+                throw TransferStalledException(connection.dataTimeoutMs, e)
+            } catch (e: IOException) {
+                if (stalled) throw TransferStalledException(connection.dataTimeoutMs, e)
+                throw e
+            }
+            // Soket yang diputus bisa membuat write/close kembali "normal": data tidak boleh dianggap terkirim.
+            if (stalled) throw TransferStalledException(connection.dataTimeoutMs)
+            if (aborted) throw IOException("Transfer FTP diputus")
         } catch (e: IOException) {
-            if (stalled) throw TransferStalledException(connection.dataTimeoutMs, e)
+            failureReported = true
             throw e
         } finally {
             writeStartNanos = 0L
@@ -203,6 +218,10 @@ class FtpOutputStream(
         bytesWritten += len
     }
 
+    override fun flush() {
+        guardedWrite { out.flush() }
+    }
+
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         if (aborted) {
@@ -211,14 +230,15 @@ class FtpOutputStream(
         }
         var firstError: Throwable? = null
         try {
+            // flush/close juga menulis ke soket data (TLS menguras antrean), jadi ikut dipantau watchdog.
             try {
-                out.flush()
+                guardedWrite { out.flush() }
             } catch (t: Throwable) {
                 firstError = t
             }
             runCatching { connection.prepareDataClose() }
             try {
-                out.close()
+                guardedWrite { out.close() }
             } catch (t: Throwable) {
                 if (firstError == null) firstError = t else firstError.addSuppressed(t)
             }
@@ -285,6 +305,7 @@ class FtpOutputStream(
         runCatching { out.close() }
         runCatching { if (ownsConnection) connection.close() }
         if (stalled) throw TransferStalledException(connection.dataTimeoutMs)
+        if (!failureReported) throw IOException("Upload FTP diputus sebelum selesai")
     }
 
     internal companion object {

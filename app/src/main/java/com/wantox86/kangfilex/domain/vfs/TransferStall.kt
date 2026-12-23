@@ -1,9 +1,7 @@
 package com.wantox86.kangfilex.domain.vfs
 
 import java.net.SocketTimeoutException
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.ThreadPoolExecutor
-import java.util.concurrent.TimeUnit
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
@@ -42,13 +40,15 @@ object AbortIoOnCancel : AbstractCoroutineContextElement(Key) {
     object Key : CoroutineContext.Key<AbortIoOnCancel>
 }
 
-/** Executor kecil bersama untuk abort paksa (penutupan soket bisa blocking; jangan di thread UI/watchdog). */
+/**
+ * Executor bersama untuk abort paksa (penutupan soket bisa blocking; jangan di thread UI/watchdog). Thread dibuat
+ * sesuai kebutuhan sehingga satu penutupan yang menggantung tidak menyumbat abort lain.
+ */
 object AbortExecutor {
-    private const val THREADS = 2
     private val counter = AtomicInteger()
-    private val pool = ThreadPoolExecutor(THREADS, THREADS, 10L, TimeUnit.SECONDS, LinkedBlockingQueue()) { r ->
+    private val pool = Executors.newCachedThreadPool { r ->
         Thread(r, "transfer-abort-${counter.incrementAndGet()}").apply { isDaemon = true }
-    }.apply { allowCoreThreadTimeOut(true) }
+    }
 
     fun execute(action: () -> Unit) {
         pool.execute { runCatching(action) }

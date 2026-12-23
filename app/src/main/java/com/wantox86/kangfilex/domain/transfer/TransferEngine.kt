@@ -13,6 +13,7 @@ import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.job
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
@@ -1013,6 +1014,7 @@ class TransferEngine(
             var outputOpened = false
             var copiedBytesForFile = 0L
             val displayName = ConflictResolver.fileName(destFilePath).ifEmpty { source.name }
+            var abortHandle: DisposableHandle? = null
             try {
                 sourceProvider.openInputStream(source.path).use { input ->
                     destProvider.openOutputStream(destFilePath, overwrite).use { output ->
@@ -1020,26 +1022,23 @@ class TransferEngine(
                         val buffer = ByteArray(bufferSize)
                         // Read/write soket yang menggantung tidak peka terhadap pembatalan coroutine;
                         // saat dibatalkan, putus paksa stream yang mendukungnya supaya langsung lepas.
-                        val abortHandle = coroutineContext.job.invokeOnCompletion(onCancelling = true) { cause ->
+                        // Dilepas SETELAH stream ditutup: close() juga bisa menggantung (kuras TLS, balasan 226).
+                        abortHandle = coroutineContext.job.invokeOnCompletion(onCancelling = true) { cause ->
                             if (cause != null) abortInBackground(input, output)
                         }
-                        try {
-                            while (true) {
-                                coroutineContext.ensureActive()
-                                val read = input.read(buffer)
-                                if (read == -1) break
-                                coroutineContext.ensureActive()
-                                output.write(buffer, 0, read)
-                                val readLong = read.toLong()
-                                copiedBytesForFile += readLong
-                                transferredBytes += readLong
-                                progressBytes += readLong
-                                emitProgress(currentFileName = source.name, force = false)
-                            }
-                            output.flush()
-                        } finally {
-                            abortHandle.dispose()
+                        while (true) {
+                            coroutineContext.ensureActive()
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            coroutineContext.ensureActive()
+                            output.write(buffer, 0, read)
+                            val readLong = read.toLong()
+                            copiedBytesForFile += readLong
+                            transferredBytes += readLong
+                            progressBytes += readLong
+                            emitProgress(currentFileName = source.name, force = false)
                         }
+                        output.flush()
                     }
                 }
             } catch (ce: CancellationException) {
@@ -1073,6 +1072,8 @@ class TransferEngine(
                     errors.add("File parsial tertinggal di tujuan: ${safeDisplayName(displayName)}")
                 }
                 return false
+            } finally {
+                abortHandle?.dispose()
             }
 
             if (request.operation == TransferOperation.MOVE) {
