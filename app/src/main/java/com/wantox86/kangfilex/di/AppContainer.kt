@@ -14,8 +14,11 @@ import com.wantox86.kangfilex.data.sftp.JschSftpConnector
 import com.wantox86.kangfilex.data.ssh.HostKeyPromptCoordinator
 import com.wantox86.kangfilex.data.ssh.KnownHostStore
 import com.wantox86.kangfilex.data.ssh.RoomKnownHostStore
+import com.wantox86.kangfilex.data.transfer.FileTransferReportStore
+import com.wantox86.kangfilex.data.transfer.TransferReportStore
 import com.wantox86.kangfilex.domain.vfs.VfsProviderFactory
 import com.wantox86.kangfilex.domain.vfs.VfsProviderRegistry
+import java.io.File
 
 class AppContainer(context: Context) {
 
@@ -31,6 +34,10 @@ class AppContainer(context: Context) {
             )
         }
     }
+
+    /** noBackupFilesDir: laporan memuat nama berkas, tidak ikut backup/device transfer. */
+    val transferReportStore: TransferReportStore =
+        FileTransferReportStore({ File(appContext.noBackupFilesDir, FileTransferReportStore.FILE_NAME) })
 
     val serverRepository: ServerRepository by lazy {
         ServerRepository(database.serverDao(), credentialVault)

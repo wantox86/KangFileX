@@ -33,7 +33,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import java.util.Locale
-import java.util.concurrent.atomic.AtomicInteger
 
 class TransferForegroundService : Service() {
 
@@ -116,7 +115,8 @@ class TransferForegroundService : Service() {
         val batch = mutableListOf<TransferOutcome>()
         while (true) {
             val outcome = manager.pollNotificationOutcome() ?: break
-            notifySafe(nextResultNotificationId(), buildResultNotification(outcome))
+            // Tag per job: id tetap tidak menimpa hasil lama, juga setelah proses baru.
+            notifySafe(NOTIFICATION_ID_RESULT, buildResultNotification(outcome), tag = outcome.jobId)
             batch += outcome
         }
         if (batch.isEmpty()) return
@@ -135,7 +135,7 @@ class TransferForegroundService : Service() {
             .map {
                 val extras = it.notification.extras
                 extras.getString(TransferNotificationIntents.EXTRA_TRANSFER_JOB_ID) to
-                    extras.getBoolean(EXTRA_HAS_REPORT)
+                    extras.getBoolean(TransferNotificationIntents.EXTRA_HAS_REPORT)
             }
     }
 
@@ -154,7 +154,7 @@ class TransferForegroundService : Service() {
                 if (detailJobId != null) "Ketuk untuk detail transfer bermasalah" else "Ketuk untuk membuka aplikasi"
             )
             .setContentIntent(
-                detailJobId?.let { createResultPendingIntent(it) } ?: createMainActivityPendingIntent()
+                detailJobId?.let { createResultPendingIntent(it, hasReport = true) } ?: createMainActivityPendingIntent()
             )
             .setGroup(GROUP_KEY_RESULT)
             .setGroupSummary(true)
@@ -315,17 +315,19 @@ class TransferForegroundService : Service() {
             is TransferOutcome.Cancelled -> android.R.drawable.ic_menu_close_clear_cancel
         }
 
+        val hasReport = TransferNotificationIntents.hasReport(outcome)
+
         return NotificationCompat.Builder(this, CHANNEL_ID_RESULT)
             .setSmallIcon(icon)
             .setContentTitle(text.title)
             .setContentText(text.collapsed)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text.expanded))
-            .setContentIntent(createResultPendingIntent(outcome.jobId))
+            .setContentIntent(createResultPendingIntent(outcome.jobId, hasReport))
             .setGroup(GROUP_KEY_RESULT)
             .addExtras(
                 Bundle().apply {
                     putString(TransferNotificationIntents.EXTRA_TRANSFER_JOB_ID, outcome.jobId)
-                    putBoolean(EXTRA_HAS_REPORT, TransferOutcomeTexts.report(outcome) != null)
+                    putBoolean(TransferNotificationIntents.EXTRA_HAS_REPORT, hasReport)
                 }
             )
             .setAutoCancel(true)
@@ -369,10 +371,11 @@ class TransferForegroundService : Service() {
      * jobId (tanpa nama berkas maupun alasan kegagalan) agar tap notifikasi membuka dialog
      * detail untuk job terkait.
      */
-    private fun createResultPendingIntent(jobId: String): PendingIntent {
+    private fun createResultPendingIntent(jobId: String, hasReport: Boolean): PendingIntent {
         val openIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             putExtra(TransferNotificationIntents.EXTRA_TRANSFER_JOB_ID, jobId)
+            putExtra(TransferNotificationIntents.EXTRA_HAS_REPORT, hasReport)
             // Data unik per job: filterEquals mengabaikan extras, jadi tanpa ini tabrakan hash
             // requestCode bisa membuat tap job A membuka job B. MainActivity tetap baca dari extra.
             TransferNotificationIntents.jobUriString(jobId)?.let { data = Uri.parse(it) }
@@ -386,7 +389,7 @@ class TransferForegroundService : Service() {
     }
 
     @SuppressLint("MissingPermission")
-    private fun notifySafe(id: Int, notification: Notification) {
+    private fun notifySafe(id: Int, notification: Notification, tag: String? = null) {
         val nm = NotificationManagerCompat.from(this)
         if (!nm.areNotificationsEnabled()) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -396,7 +399,7 @@ class TransferForegroundService : Service() {
             ) == PackageManager.PERMISSION_GRANTED
             if (!granted) return
         }
-        nm.notify(id, notification)
+        nm.notify(tag, id, notification)
     }
 
     private fun formatSpeed(bytesPerSec: Long): String {
@@ -417,16 +420,12 @@ class TransferForegroundService : Service() {
         const val CHANNEL_ID_RESULT = "kangfilex_transfer_result"
         const val NOTIFICATION_ID_PROGRESS = 1001
         private const val NOTIFICATION_ID_RESULT_SUMMARY = 1002
-        private const val EXTRA_HAS_REPORT = "com.wantox86.kangfilex.extra.HAS_REPORT"
+        private const val NOTIFICATION_ID_RESULT = 2000
         private const val GROUP_KEY_RESULT = "com.wantox86.kangfilex.group.TRANSFER_RESULT"
 
         private const val REQUEST_CODE_CANCEL = 101
         private const val REQUEST_CODE_OPEN_APP = 102
         private const val NOTIFICATION_THROTTLE_MS = 500L
-
-        private val resultNotificationCounter = AtomicInteger(2000)
-
-        private fun nextResultNotificationId(): Int = resultNotificationCounter.incrementAndGet()
 
         private fun resultChildren(nm: NotificationManager) = nm.activeNotifications
             .filter { it.id != NOTIFICATION_ID_RESULT_SUMMARY && it.notification.group == GROUP_KEY_RESULT }
