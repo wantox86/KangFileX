@@ -1,5 +1,8 @@
 package com.wantox86.kangfilex.service
 
+import com.wantox86.kangfilex.data.transfer.TransferOutcome
+import com.wantox86.kangfilex.data.transfer.TransferOutcomeTexts
+
 /**
  * Helper murni untuk intent notifikasi hasil transfer agar logika validasi dan
  * pemetaan request code dapat diuji di JVM tanpa ketergantungan kelas Android.
@@ -51,6 +54,22 @@ object TransferNotificationIntents {
      */
     fun jobIdToOpen(rawExtra: String?, isRecreated: Boolean): String? =
         if (isRecreated) null else parseJobId(rawExtra)
+
+    /** True bila tidak ada notifikasi anak selain milik job yang baru dibuka. */
+    fun isSummaryOrphan(childJobIds: List<String?>, openedJobId: String): Boolean =
+        childJobIds.all { it == openedJobId }
+
+    /**
+     * Job yang Detail-nya dibuka ringkasan grup: yang terbaru di antara yang punya laporan.
+     * [activeChildren] (terlama dulu) adalah notifikasi yang masih tampil; [batch] adalah outcome
+     * yang baru saja di-post sehingga lebih baru. Null bila tak satu pun punya laporan.
+     */
+    fun summaryDetailJobId(
+        activeChildren: List<Pair<String?, Boolean>>,
+        batch: List<TransferOutcome>
+    ): String? =
+        batch.lastOrNull { TransferOutcomeTexts.report(it) != null }?.jobId
+            ?: activeChildren.lastOrNull { (jobId, hasReport) -> hasReport && jobId != null }?.first
 
     private fun isAllowedJobIdChar(ch: Char): Boolean =
         ch in 'A'..'Z' ||

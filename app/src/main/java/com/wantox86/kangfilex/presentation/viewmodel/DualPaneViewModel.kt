@@ -1,5 +1,6 @@
 package com.wantox86.kangfilex.presentation.viewmodel
 
+import com.wantox86.kangfilex.presentation.model.DisplayNames
 import com.wantox86.kangfilex.presentation.model.ServerTestState
 import com.wantox86.kangfilex.data.net.DiscoveredSmbServer
 import com.wantox86.kangfilex.data.net.SmbDiscovery
@@ -632,6 +633,11 @@ class DualPaneViewModel(
 
     fun onRenameConfirm(newName: String) {
         val dialog = _uiState.value.fileOpDialog as? FileOpDialogState.Rename ?: return
+        // Tidak diedit = tidak diubah, termasuk nama berspasi di awal/akhir yang akan kena trim.
+        if (newName == dialog.file.name) {
+            _uiState.update { it.copy(fileOpDialog = null) }
+            return
+        }
         val validationError = FileNameValidator.validate(newName)
         if (validationError != null) {
             _uiState.update { it.copy(fileOpDialog = dialog.copy(error = validationError)) }
@@ -674,7 +680,7 @@ class DualPaneViewModel(
                     _uiState.update { it.copy(fileOpDialog = null) }
                     treeFor(activePane).clearSelection()
                     refreshBothPanesInternal()
-                    _events.tryEmit(UiEvent.ShowSnackbar("Berhasil diubah menjadi '$trimmedName'"))
+                    _events.tryEmit(UiEvent.ShowSnackbar("Berhasil diubah menjadi '${DisplayNames.safe(trimmedName)}'"))
                 },
                 onFailure = { error ->
                     val message = error.message ?: "Gagal mengubah nama"

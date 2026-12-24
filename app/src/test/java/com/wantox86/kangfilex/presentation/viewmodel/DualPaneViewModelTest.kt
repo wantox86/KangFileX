@@ -121,7 +121,8 @@ class DualPaneViewModelTest {
 
     private fun createTestEnv(
         scope: CoroutineScope,
-        dispatcher: CoroutineDispatcher
+        dispatcher: CoroutineDispatcher,
+        rootExtra: List<VfsFile> = emptyList()
     ): TestEnv {
         val root = volume.rootPath
         val download = "$root/Download"
@@ -130,7 +131,7 @@ class DualPaneViewModelTest {
                 root to listOf(
                     VfsFile("Download", download, true, 0L, 0L, "local", childDirCount = 0, childFileCount = 1),
                     VfsFile("notes.txt", "$root/notes.txt", false, 512L, 1000L, "local")
-                ),
+                ) + rootExtra,
                 download to listOf(
                     VfsFile("app.apk", "$download/app.apk", false, 2048L, 2000L, "local")
                 )
@@ -161,6 +162,33 @@ class DualPaneViewModelTest {
             queueScope = queueScope,
             serviceStartCount = { startCount }
         )
+    }
+
+    @Test
+    fun renameConfirmWithoutEditKeepsNameThatTrimWouldChange() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val name = " foto\u202Egpj.txt "
+        val env = createTestEnv(
+            backgroundScope,
+            dispatcher,
+            listOf(VfsFile(name, "${volume.rootPath}/$name", false, 1L, 1L, "local"))
+        )
+        val vm = env.viewModel
+        try {
+            vm.onPermissionChanged(true)
+            advanceUntilIdle()
+            val node = vm.uiState.value.leftPane.nodes.first { it.file.name == name }
+            vm.onNodeCheckboxToggle(PaneId.LEFT, node.id)
+            vm.onRenameClick()
+
+            vm.onRenameConfirm(name)
+            advanceUntilIdle()
+
+            assertNull(vm.uiState.value.fileOpDialog)
+            assertTrue(env.provider.renamedPaths.isEmpty())
+        } finally {
+            env.close()
+        }
     }
 
     @Test

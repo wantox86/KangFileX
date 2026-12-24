@@ -130,6 +130,7 @@ class MainActivity : ComponentActivity() {
         val jobId = TransferNotificationIntents.jobIdToOpen(rawJobId, isRecreated)
         if (jobId != null) {
             viewModel.onTransferDetailOpen(jobId)
+            TransferForegroundService.dismissOrphanResultSummary(this, jobId)
         }
         intent?.removeExtra(TransferNotificationIntents.EXTRA_TRANSFER_JOB_ID)
     }
