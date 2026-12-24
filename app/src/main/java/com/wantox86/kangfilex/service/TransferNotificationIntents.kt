@@ -11,6 +11,9 @@ object TransferNotificationIntents {
 
     const val EXTRA_TRANSFER_JOB_ID = "com.wantox86.kangfilex.extra.TRANSFER_JOB_ID"
 
+    /** True bila job punya laporan Detail; dipasang di extras notifikasi dan Intent tap-nya. */
+    const val EXTRA_HAS_REPORT = "com.wantox86.kangfilex.extra.HAS_REPORT"
+
     private const val MAX_JOB_ID_LENGTH = 64
 
     /** Skema URI pembeda Intent notifikasi hasil per job. */
@@ -56,6 +59,22 @@ object TransferNotificationIntents {
     fun jobIdToOpen(rawExtra: String?, isRecreated: Boolean, fromHistory: Boolean = false): String? =
         if (isRecreated || fromHistory) null else parseJobId(rawExtra)
 
+    fun hasReport(outcome: TransferOutcome): Boolean = TransferOutcomeTexts.report(outcome) != null
+
+    /**
+     * Tindakan saat notifikasi hasil di-tap. Detail hanya dibuka bila memang pernah ada laporan
+     * (sukses/batal bersih cukup membuka aplikasi), sedangkan ringkasan yatim selalu dibereskan.
+     */
+    fun handleResultTap(
+        jobId: String,
+        hasReport: Boolean,
+        openDetail: (String) -> Unit,
+        dismissOrphanSummary: (String) -> Unit
+    ) {
+        if (hasReport) openDetail(jobId)
+        dismissOrphanSummary(jobId)
+    }
+
     /** True bila tidak ada notifikasi anak selain milik job yang baru dibuka. */
     fun isSummaryOrphan(childJobIds: List<String?>, openedJobId: String): Boolean =
         childJobIds.all { it == openedJobId }
@@ -69,7 +88,7 @@ object TransferNotificationIntents {
         activeChildren: List<Pair<String?, Boolean>>,
         batch: List<TransferOutcome>
     ): String? =
-        batch.lastOrNull { TransferOutcomeTexts.report(it) != null }?.jobId
+        batch.lastOrNull(::hasReport)?.jobId
             ?: activeChildren.lastOrNull { (jobId, hasReport) -> hasReport && jobId != null }?.first
 
     private fun isAllowedJobIdChar(ch: Char): Boolean =

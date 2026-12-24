@@ -142,4 +142,16 @@ class TransferNotificationIntentsTest {
         assertNull(TransferNotificationIntents.jobIdToOpen("job-1", isRecreated = false, fromHistory = true))
         assertEquals("job-1", TransferNotificationIntents.jobIdToOpen("job-1", isRecreated = false, fromHistory = false))
     }
+
+    @Test
+    fun resultTapOpensDetailOnlyWhenReportExists() {
+        for (hasReport in listOf(true, false)) {
+            val opened = mutableListOf<String>()
+            val dismissed = mutableListOf<String>()
+            TransferNotificationIntents.handleResultTap("job-1", hasReport, { opened.add(it) }, { dismissed.add(it) })
+
+            assertEquals(if (hasReport) listOf("job-1") else emptyList<String>(), opened)
+            assertEquals(listOf("job-1"), dismissed)
+        }
+    }
 }

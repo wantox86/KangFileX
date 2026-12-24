@@ -1,5 +1,7 @@
 package com.wantox86.kangfilex.data.transfer
 
+import com.wantox86.kangfilex.domain.transfer.TransferOperation
+import com.wantox86.kangfilex.domain.transfer.TransferResult
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -86,6 +88,30 @@ class FileTransferReportStoreTest {
             jobId = "job-rahasia",
             message = "Gagal ke ftp://budi:sup3rRahasia@nas.local/data password=kunciLain",
             leftoverPartials = listOf("smb://budi:parsialRahasia@nas/x.bin")
+        )
+        store().save(TransferOutcomeTexts.report(outcome)!!)
+
+        val raw = file.readBytes().decodeToString()
+        assertTrue(raw.contains("nas.local"))
+        listOf("sup3rRahasia", "kunciLain", "parsialRahasia").forEach {
+            assertFalse("Bocor: $it", raw.contains(it))
+        }
+    }
+
+    @Test
+    fun persistedCompletedErrorsContainNoCredentials() {
+        val outcome = TransferOutcome.Completed(
+            jobId = "job-sebagian",
+            operation = TransferOperation.COPY,
+            result = TransferResult(
+                filesTransferred = 1,
+                filesSkipped = 0,
+                bytesTransferred = 1L,
+                errors = listOf(
+                    "Gagal ke ftp://budi:sup3rRahasia@nas.local/data password=kunciLain",
+                    TransferOutcomeTexts.PARTIAL_PREFIX + "smb://budi:parsialRahasia@nas/x.bin"
+                )
+            )
         )
         store().save(TransferOutcomeTexts.report(outcome)!!)
 

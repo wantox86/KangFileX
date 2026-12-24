@@ -11,6 +11,7 @@ import com.wantox86.kangfilex.domain.model.VfsFile
 import com.wantox86.kangfilex.domain.transfer.TransferOperation
 import com.wantox86.kangfilex.domain.transfer.TransferRequest
 import com.wantox86.kangfilex.domain.vfs.VfsProvider
+import com.wantox86.kangfilex.service.TransferNotificationIntents
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -20,6 +21,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -255,9 +257,8 @@ class DualPaneViewModelTransferDetailTest {
             assertNull(snackbar?.detailJobId)
             assertEquals("1 file selesai", snackbar?.message)
 
-            vm.onTransferDetailOpen("job-ok")
-            advanceUntilIdle()
-            assertUnavailable(vm, "job-ok")
+            // Tap notifikasi sukses: tanpa dialog, ringkasan yatim tetap dibereskan.
+            assertTapOpensNothing(env, "job-ok")
         } finally {
             eventsJob?.cancelAndJoin()
             env.close()
@@ -434,9 +435,7 @@ class DualPaneViewModelTransferDetailTest {
             assertNull(cleanSnackbar?.detailJobId)
             assertEquals("Transfer dibatalkan", cleanSnackbar?.message)
 
-            vm.onTransferDetailOpen("job-cancel-clean")
-            advanceUntilIdle()
-            assertUnavailable(vm, "job-cancel-clean")
+            assertTapOpensNothing(env, "job-cancel-clean")
         } finally {
             eventsJob?.cancelAndJoin()
             env.close()
@@ -565,6 +564,22 @@ class DualPaneViewModelTransferDetailTest {
         } finally {
             env.close()
         }
+    }
+
+    /** Meniru tap notifikasi: outcome diambil dari antrean yang dikonsumsi service. */
+    private fun TestScope.assertTapOpensNothing(env: TestEnv, jobId: String) {
+        val outcome = generateSequence { env.queueManager.pollNotificationOutcome() }
+            .first { it.jobId == jobId }
+        val dismissed = mutableListOf<String>()
+        TransferNotificationIntents.handleResultTap(
+            jobId = jobId,
+            hasReport = TransferNotificationIntents.hasReport(outcome),
+            openDetail = env.viewModel::onTransferDetailOpen,
+            dismissOrphanSummary = { dismissed.add(it) }
+        )
+        advanceUntilIdle()
+        assertNull(env.viewModel.transferDetail.value)
+        assertEquals(listOf(jobId), dismissed)
     }
 
     private fun failingRequest(jobId: String) = TransferRequest(
