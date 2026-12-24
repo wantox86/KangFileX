@@ -143,18 +143,16 @@ $ANDROID_HOME/cmdline-tools/latest/bin/retrace mapping-1.0.0-<sha7>.txt stacktra
 
 ## 7. Keterbatasan yang diketahui / belum diverifikasi
 
-- Ed25519 (host key & user key) di Android < 13 (API < 33) belum teruji; AVD yang tersedia hanya API 34.
-- Belum ada pengujian di perangkat fisik atau di API selain 34; Android 15/16 (timeout `dataSync` FGS, edge-to-edge) belum diuji.
+- Ed25519 (host key & user key) di Android < 13 (API < 33) belum teruji.
+- Belum ada pengujian di perangkat fisik. Smoke release baru di emulator API 34 (rilis sebelumnya) dan API 35 (0.5.0);
+  timeout `dataSync` FGS dan edge-to-edge Android 15/16 belum diuji khusus.
 - Symlink: pada SFTP/lokal symlink tidak ditelusuri rekursif (aman dari loop); alias/symlink Samba sisi server tidak dideteksi klien SMB.
 - Hardlink tidak dikenali (diperlakukan sebagai berkas biasa; salinan = duplikat).
-- FTPES/FTPS (TLS Conscrypt), SMB signing/encryption, key RSA/ECDSA, dan host key RSA/ECDSA: di rilis ini smoke minified baru
-  menguji SFTP (host key ed25519, password, key ed25519+passphrase), SMB (NTLM dengan Samba default), FTP plain; sisanya aman
-  secara aturan (jsch dikeep penuh, TLS pakai JSSE/Conscrypt Android) tetapi belum dijalankan end-to-end pada build minified.
-- Hasil QA-S (rilis minified, ronde review): FTPES/FTPS, SFTP RSA/ECDSA, SMB signing, dan persistensi lulus; pesan TLS identik dengan debug.
-  Belum diuji: SMB encrypt-required (AES-CCM/GCM via BouncyCastle belum terverifikasi di build minified), migrasi Room 1->2 dari data lama,
-  API selain 34, skenario "chain terlalu banyak".
-- Temuan terpisah (bukan R8, tiket lanjutan): transfer FTP yang stall karena server mati tanpa RST (mis. `docker stop` di Docker Desktop) menggantung
-  tanpa batas dan tombol Cancel tidak menghentikannya (tidak ada data-channel read timeout). Pesan FTPS ditolak menyesatkan dan mismatch tipe key SFTP: KF-35.
+- FTPES/FTPS hanya menerima sertifikat yang dipercaya trust store sistem (smoke 0.5.0 memakai CA uji yang dipasang di emulator).
+  Server yang mewajibkan TLS session reuse (vsftpd `require_ssl_reuse=YES`) belum didukung, lihat `docs/FTPS_SESSION_REUSE.md`.
+- Belum diuji pada smoke 0.5.0: SFTP key RSA dan host key RSA/ECDSA, SMB signing, SMB encrypt-required (AES-CCM/GCM via
+  BouncyCastle belum terverifikasi di build minified), migrasi Room 1->2 dari data lama, skenario "chain terlalu banyak",
+  scan jaringan SMB, buka berkas dengan aplikasi lain, dan pesan FTPS ditolak / mismatch tipe key SFTP (KF-35).
 - Tes unit tidak menjalankan R8 (hanya `testDebugUnitTest`); regresi R8 hanya tertangkap lewat smoke manual di atas.
 
 ## 8. Rollback
@@ -166,21 +164,29 @@ $ANDROID_HOME/cmdline-tools/latest/bin/retrace mapping-1.0.0-<sha7>.txt stacktra
 
 ## 9. Tabel QA release (isi per rilis)
 
-Status: `OK` / `GAGAL` / `-` (belum diuji). Baris di bawah = kondisi verifikasi 2026-12-11 (KF-32, emulator API 34, build debug-sign).
+Status: `OK` / `GAGAL` / `-` (belum diuji). Baris di bawah = verifikasi rilis 0.5.0 (versionCode 5), 2026-12-24,
+emulator API 35, APK release minified bertanda tangan debug. Server uji: container sementara. Pesan jalur kegagalan
+dicocokkan dengan teks yang diharapkan di bagian 4; build debug TIDAK dijalankan sebagai pembanding.
 
-| Protokol / fitur | Emulator API 34 | Perangkat fisik | Catatan |
+| Protokol / fitur | Emulator API 35 | Perangkat fisik | Catatan |
 |---|---|---|---|
-| App start + UI Compose | OK | - | |
-| SFTP password + TOFU (ed25519) | OK | - | md5 upload cocok |
+| App start + UI Compose, izin All Files + notifikasi | OK | - | |
+| SFTP password + TOFU (ed25519) | OK | - | fingerprint cocok; md5 upload cocok |
 | SFTP key ed25519 + passphrase (SAF) | OK | - | connect juga OK setelah restart app |
+| SFTP host key berubah (ed25519) | OK | - | dialog peringatan; Tolak = pesan MITM |
 | SFTP key RSA / host key ecdsa,rsa | - | - | belum diuji |
-| SMB (Samba, NTLM) | OK | - | md5 upload cocok |
+| SMB (Samba, NTLM) + daftar share | OK | - | md5 upload cocok |
+| SMB scan jaringan | - | - | belum diuji |
 | SMB signing/encryption wajib | - | - | belum diuji |
 | FTP plain | OK | - | md5 upload cocok |
-| FTPES / FTPS | - | - | belum diuji pada build minified |
+| FTPES (explicit) / FTPS (implicit) | OK | - | md5 upload cocok; CA uji di trust store sistem, `require_ssl_reuse=NO` |
 | Room (server + known_hosts) setelah restart | OK | - | |
-| Vault (kredensial + blob private key) setelah restart | OK | - | |
-| Foreground service transfer + notifikasi | OK | - | notifikasi hasil terkonfirmasi lewat dumpsys |
-| Jalur kegagalan SMB/FTP/SFTP (pesan debug = release) | OK | - | lihat bagian 4; ronde fix 2 (KF-32) |
+| Vault (kredensial + blob private key) setelah restart | OK | - | password/passphrase tidak ditemukan plaintext di data app |
+| Foreground service transfer + notifikasi, Cancel | OK | - | tap notifikasi hasil membuka Detail |
+| Jalur kegagalan SFTP (password, key ditolak, port tertutup) | OK | - | |
+| Jalur kegagalan SMB (password, port tertutup, pause, mati di tengah transfer) | OK | - | |
+| Jalur kegagalan FTP (password, port tertutup, 421, sesi diputus) | OK | - | |
+| FTP transfer stall (server di-pause) | OK | - | Cancel berhenti; tanpa Cancel gagal dengan pesan timeout 45 detik |
+| Buka berkas dengan aplikasi lain | - | - | belum diuji |
 | Android < 13 (Ed25519 tanpa dukungan JCA) | - | - | belum diuji |
-| Android 15/16 | - | - | belum diuji |
+| Android 16 | - | - | belum diuji |
