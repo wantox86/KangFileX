@@ -4,6 +4,8 @@ import androidx.lifecycle.viewModelScope
 import com.wantox86.kangfilex.data.local.StorageVolumeProvider
 import com.wantox86.kangfilex.data.transfer.TransferOutcomeTexts
 import com.wantox86.kangfilex.data.transfer.TransferQueueManager
+import com.wantox86.kangfilex.data.transfer.TransferReport
+import com.wantox86.kangfilex.data.transfer.TransferReportStore
 import com.wantox86.kangfilex.domain.model.StorageVolumeInfo
 import com.wantox86.kangfilex.domain.model.VfsFile
 import com.wantox86.kangfilex.domain.transfer.TransferOperation
@@ -111,7 +113,8 @@ class DualPaneViewModelTransferDetailTest {
         val viewModel: DualPaneViewModel,
         val provider: FakeVfsProvider,
         val queueManager: TransferQueueManager,
-        val queueScope: CoroutineScope
+        val queueScope: CoroutineScope,
+        val newViewModel: (CoroutineDispatcher) -> DualPaneViewModel
     ) {
         suspend fun close() {
             viewModel.viewModelScope.coroutineContext[Job]?.cancelAndJoin()
@@ -119,7 +122,10 @@ class DualPaneViewModelTransferDetailTest {
         }
     }
 
-    private fun createEnv(dispatcher: CoroutineDispatcher): TestEnv {
+    private fun createEnv(
+        dispatcher: CoroutineDispatcher,
+        reportStore: TransferReportStore? = null
+    ): TestEnv {
         val provider = FakeVfsProvider(setOf(rootPath, dstPath))
         val volumeProvider = object : StorageVolumeProvider {
             override fun getVolumes(): List<StorageVolumeInfo> = listOf(volume)
@@ -129,20 +135,25 @@ class DualPaneViewModelTransferDetailTest {
             vfsProvider = provider,
             scope = queueScope,
             ioDispatcher = dispatcher,
-            providerResolver = { id -> provider.takeIf { it.providerId == id } }
+            providerResolver = { id -> provider.takeIf { it.providerId == id } },
+            reportStore = reportStore
         )
-        val viewModel = DualPaneViewModel(
-            vfsProvider = provider,
-            storageVolumeProvider = volumeProvider,
-            transferQueueManager = queueManager,
-            mainDispatcher = dispatcher,
-            ioDispatcher = dispatcher
-        )
+        val newViewModel = { main: CoroutineDispatcher ->
+            DualPaneViewModel(
+                vfsProvider = provider,
+                storageVolumeProvider = volumeProvider,
+                transferQueueManager = queueManager,
+                mainDispatcher = main,
+                ioDispatcher = main
+            )
+        }
+        val viewModel = newViewModel(dispatcher)
         return TestEnv(
             viewModel = viewModel,
             provider = provider,
             queueManager = queueManager,
-            queueScope = queueScope
+            queueScope = queueScope,
+            newViewModel = newViewModel
         )
     }
 
@@ -201,15 +212,12 @@ class DualPaneViewModelTransferDetailTest {
             assertEquals(opened, vm.transferDetail.value)
             assertEquals(opened, vm.transferDetail.first())
 
-            // Membuka jobId tidak dikenal tidak mengubah state yang sedang tampil
+            // Membuka jobId tidak dikenal tidak diam: tampil pesan tidak tersedia
             vm.onTransferDetailOpen("tidak-ada")
-            assertEquals(opened, vm.transferDetail.value)
+            advanceUntilIdle()
+            assertUnavailable(vm, "tidak-ada")
 
             vm.onTransferDetailDismiss()
-            assertNull(vm.transferDetail.value)
-
-            // Membuka jobId tidak dikenal saat null tetap null
-            vm.onTransferDetailOpen("tidak-ada")
             assertNull(vm.transferDetail.value)
         } finally {
             eventsJob?.cancelAndJoin()
@@ -248,7 +256,8 @@ class DualPaneViewModelTransferDetailTest {
             assertEquals("1 file selesai", snackbar?.message)
 
             vm.onTransferDetailOpen("job-ok")
-            assertNull(vm.transferDetail.value)
+            advanceUntilIdle()
+            assertUnavailable(vm, "job-ok")
         } finally {
             eventsJob?.cancelAndJoin()
             env.close()
@@ -280,10 +289,12 @@ class DualPaneViewModelTransferDetailTest {
             assertEquals(DualPaneViewModel.MAX_STORED_REPORTS, vm.transferReports.value.size)
 
             vm.onTransferDetailOpen("job-1")
-            assertNull(vm.transferDetail.value)
+            advanceUntilIdle()
+            assertUnavailable(vm, "job-1")
 
             vm.onTransferDetailOpen("job-5")
-            assertNull(vm.transferDetail.value)
+            advanceUntilIdle()
+            assertUnavailable(vm, "job-5")
 
             vm.onTransferDetailOpen("job-6")
             assertEquals("job-6", vm.transferDetail.value?.jobId)
@@ -424,7 +435,8 @@ class DualPaneViewModelTransferDetailTest {
             assertEquals("Transfer dibatalkan", cleanSnackbar?.message)
 
             vm.onTransferDetailOpen("job-cancel-clean")
-            assertNull(vm.transferDetail.value)
+            advanceUntilIdle()
+            assertUnavailable(vm, "job-cancel-clean")
         } finally {
             eventsJob?.cancelAndJoin()
             env.close()
@@ -470,19 +482,113 @@ class DualPaneViewModelTransferDetailTest {
     }
 
     @Test
-    fun onTransferDetailOpenWithUnknownJobIdWhenEmptyKeepsNull() = runTest {
+    fun newViewModelReadsPersistedReportAfterOldOneIsGone() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
-        val env = createEnv(dispatcher)
-        val vm = env.viewModel
+        val store = InMemoryReportStore()
+        val env = createEnv(dispatcher, store)
 
         try {
             advanceUntilIdle()
+            // ViewModel pertama mati sebelum job selesai (task dibuang saat transfer jalan).
+            env.viewModel.viewModelScope.coroutineContext[Job]?.cancelAndJoin()
+            env.queueManager.enqueue(failingRequest("job-yatim"))
+            advanceUntilIdle()
 
-            assertNull(vm.transferDetail.value)
-            vm.onTransferDetailOpen("job-tidak-dikenal")
-            assertNull(vm.transferDetail.value)
+            val vm = env.newViewModel(dispatcher)
+            advanceUntilIdle()
+            assertTrue(vm.transferReports.value.isEmpty())
+
+            vm.onTransferDetailOpen("job-yatim")
+            advanceUntilIdle()
+            assertEquals("job-yatim", vm.transferDetail.value?.jobId)
+            assertEquals("Transfer gagal", vm.transferDetail.value?.title)
+            vm.viewModelScope.coroutineContext[Job]?.cancelAndJoin()
         } finally {
             env.close()
         }
+    }
+
+    @Test
+    fun dismissBeforeStoredReportLoadedDoesNotReopenDialog() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val env = createEnv(dispatcher, InMemoryReportStore())
+
+        try {
+            advanceUntilIdle()
+            env.viewModel.onTransferDetailOpen("belum-dimuat")
+            env.viewModel.onTransferDetailDismiss()
+            advanceUntilIdle()
+            assertNull(env.viewModel.transferDetail.value)
+        } finally {
+            env.close()
+        }
+    }
+
+    @Test
+    fun reportIsSavedBeforeOutcomeReachesNotificationQueue() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        var manager: TransferQueueManager? = null
+        val outcomeAlreadyQueued = mutableListOf<Boolean>()
+        val store = object : TransferReportStore {
+            override fun save(report: TransferReport) {
+                outcomeAlreadyQueued.add(manager?.pollNotificationOutcome() != null)
+            }
+
+            override fun find(jobId: String): TransferReport? = null
+        }
+        val env = createEnv(dispatcher, store)
+        manager = env.queueManager
+
+        try {
+            env.queueManager.enqueue(failingRequest("job-urut"))
+            advanceUntilIdle()
+
+            assertEquals(listOf(false), outcomeAlreadyQueued)
+            assertEquals("job-urut", env.queueManager.pollNotificationOutcome()?.jobId)
+        } finally {
+            env.close()
+        }
+    }
+
+    @Test
+    fun queuedJobDroppedByDisconnectIsPersistedToo() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val store = InMemoryReportStore()
+        val env = createEnv(dispatcher, store)
+
+        try {
+            env.queueManager.enqueue(failingRequest("job-antre"))
+            env.queueManager.cancelJobsUsing("server-tidak-ada")
+            advanceUntilIdle()
+
+            assertNotNull(store.find("job-antre"))
+        } finally {
+            env.close()
+        }
+    }
+
+    private fun failingRequest(jobId: String) = TransferRequest(
+        jobId = jobId,
+        operation = TransferOperation.COPY,
+        sources = listOf(okFile),
+        destDirPath = dstPath,
+        destProviderId = "server-tidak-ada"
+    )
+
+    private fun assertUnavailable(vm: DualPaneViewModel, jobId: String) {
+        val report = vm.transferDetail.value
+        assertEquals(jobId, report?.jobId)
+        assertEquals("Detail sudah tidak tersedia", report?.title)
+        assertEquals(emptyList<String>(), report?.items)
+    }
+
+    private class InMemoryReportStore : TransferReportStore {
+        private val reports = mutableMapOf<String, TransferReport>()
+
+        override fun save(report: TransferReport) {
+            reports[report.jobId] = report
+        }
+
+        override fun find(jobId: String): TransferReport? = reports[jobId]
     }
 }

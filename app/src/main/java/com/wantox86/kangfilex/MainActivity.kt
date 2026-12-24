@@ -127,7 +127,9 @@ class MainActivity : ComponentActivity() {
 
     private fun handleTransferDetailIntent(intent: Intent?, isRecreated: Boolean) {
         val rawJobId = intent?.getStringExtra(TransferNotificationIntents.EXTRA_TRANSFER_JOB_ID)
-        val jobId = TransferNotificationIntents.jobIdToOpen(rawJobId, isRecreated)
+        val fromHistory = intent != null &&
+            intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0
+        val jobId = TransferNotificationIntents.jobIdToOpen(rawJobId, isRecreated, fromHistory)
         if (jobId != null) {
             viewModel.onTransferDetailOpen(jobId)
             TransferForegroundService.dismissOrphanResultSummary(this, jobId)

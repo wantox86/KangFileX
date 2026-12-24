@@ -136,4 +136,10 @@ class TransferNotificationIntentsTest {
 
         assertNull(TransferNotificationIntents.summaryDetailJobId(listOf("x" to false, null to true), listOf(clean)))
     }
+
+    @Test
+    fun jobIdToOpenIgnoresIntentReplayedFromRecents() {
+        assertNull(TransferNotificationIntents.jobIdToOpen("job-1", isRecreated = false, fromHistory = true))
+        assertEquals("job-1", TransferNotificationIntents.jobIdToOpen("job-1", isRecreated = false, fromHistory = false))
+    }
 }

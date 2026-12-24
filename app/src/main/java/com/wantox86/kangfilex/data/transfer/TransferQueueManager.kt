@@ -80,7 +80,9 @@ class TransferQueueManager(
      * Resolver provider berdasarkan providerId (mis. dari [com.wantox86.kangfilex.domain.vfs.VfsProviderRegistry]).
      * Bila null, semua job memakai [vfsProvider] (perilaku Phase 2 / satu provider).
      */
-    private val providerResolver: ((String) -> VfsProvider?)? = null
+    private val providerResolver: ((String) -> VfsProvider?)? = null,
+    /** Laporan Detail dipersist di sini sebelum outcome diumumkan ke notifikasi/UI. */
+    private val reportStore: TransferReportStore? = null
 ) {
 
     private val lock = Any()
@@ -283,8 +285,7 @@ class TransferQueueManager(
                 jobId = removed.jobId,
                 message = "Transfer dibatalkan: server dilepas/diputus sebelum transfer dimulai"
             )
-            _notificationOutcomes.trySend(failedOutcome)
-            outcomeSignal.trySend(Unit)
+            publishNotificationOutcome(failedOutcome)
             _outcomes.emit(failedOutcome)
         }
 
@@ -295,6 +296,21 @@ class TransferQueueManager(
         }
         return finished == true
     }
+
+    /**
+     * Laporan ditulis SEBELUM outcome masuk antrean notifikasi, sehingga tap notifikasi selalu
+     * menemukannya. Sinkron (tanpa titik suspend) agar service tidak bisa berhenti di antaranya.
+     */
+    private fun publishNotificationOutcome(outcome: TransferOutcome) {
+        TransferOutcomeTexts.report(outcome)?.let { report ->
+            runCatching { reportStore?.save(report) }
+        }
+        _notificationOutcomes.trySend(outcome)
+        outcomeSignal.trySend(Unit)
+    }
+
+    /** Laporan tersimpan untuk [jobId]; membaca disk, panggil di luar main thread. */
+    fun findStoredReport(jobId: String): TransferReport? = reportStore?.find(jobId)
 
     private fun requestUsesProvider(request: TransferRequest, providerId: String): Boolean {
         if (request.sources.any { it.providerId == providerId }) {
@@ -545,8 +561,7 @@ class TransferQueueManager(
         }
 
         if (finalOutcome != null) {
-            _notificationOutcomes.trySend(finalOutcome)
-            outcomeSignal.trySend(Unit)
+            publishNotificationOutcome(finalOutcome)
             _outcomes.emit(finalOutcome)
         }
     }
@@ -581,7 +596,8 @@ class TransferQueueManager(
                 instance ?: TransferQueueManager(
                     vfsProvider = LocalVfsProvider(),
                     scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
-                    providerResolver = { id -> AppContainer.instance?.providerRegistry?.findProvider(id) }
+                    providerResolver = { id -> AppContainer.instance?.providerRegistry?.findProvider(id) },
+                    reportStore = AppContainer.instance?.transferReportStore
                 ).also { instance = it }
             }
         }

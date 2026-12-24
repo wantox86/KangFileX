@@ -49,11 +49,12 @@ object TransferNotificationIntents {
 
     /**
      * Menentukan jobId yang perlu dibuka dialog detailnya dari extra intent.
-     * Mengembalikan null saat Activity sedang di-recreate (misalnya rotasi layar)
-     * agar extra yang sama tidak diproses ulang.
+     * Mengembalikan null saat Activity sedang di-recreate (misalnya rotasi layar) atau dibuka
+     * lagi dari Recents (Intent lama beserta extra-nya diputar ulang oleh sistem), agar extra
+     * yang sama tidak diproses ulang.
      */
-    fun jobIdToOpen(rawExtra: String?, isRecreated: Boolean): String? =
-        if (isRecreated) null else parseJobId(rawExtra)
+    fun jobIdToOpen(rawExtra: String?, isRecreated: Boolean, fromHistory: Boolean = false): String? =
+        if (isRecreated || fromHistory) null else parseJobId(rawExtra)
 
     /** True bila tidak ada notifikasi anak selain milik job yang baru dibuka. */
     fun isSummaryOrphan(childJobIds: List<String?>, openedJobId: String): Boolean =

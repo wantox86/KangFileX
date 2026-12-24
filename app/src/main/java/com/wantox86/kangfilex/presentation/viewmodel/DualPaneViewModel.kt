@@ -152,6 +152,8 @@ class DualPaneViewModel(
     private val _transferDetail = MutableStateFlow<TransferReport?>(null)
     val transferDetail: StateFlow<TransferReport?> = _transferDetail.asStateFlow()
 
+    private var transferDetailJob: Job? = null
+
     private val connectingIds = MutableStateFlow<Set<String>>(emptySet())
 
     private val _serverTest = MutableStateFlow(ServerTestState())
@@ -545,11 +547,27 @@ class DualPaneViewModel(
     }
 
     fun onTransferDetailOpen(jobId: String) {
-        val found = storedReports.value.firstOrNull { it.jobId == jobId } ?: return
-        _transferDetail.value = found
+        transferDetailJob?.cancel()
+        val inMemory = storedReports.value.firstOrNull { it.jobId == jobId }
+        if (inMemory != null) {
+            _transferDetail.value = inMemory
+            return
+        }
+        // ViewModel baru (Activity/proses mati): baca laporan yang dipersist queue manager.
+        transferDetailJob = viewModelScope.launch(mainDispatcher) {
+            val stored = withContext(ioDispatcher) { transferQueueManager.findStoredReport(jobId) }
+            // State, bukan event: saat cold start belum ada collector snackbar.
+            _transferDetail.value = stored ?: TransferReport(
+                jobId = jobId,
+                title = DETAIL_UNAVAILABLE_MESSAGE,
+                summary = DETAIL_UNAVAILABLE_MESSAGE,
+                items = emptyList()
+            )
+        }
     }
 
     fun onTransferDetailDismiss() {
+        transferDetailJob?.cancel()
         _transferDetail.value = null
     }
 
@@ -1710,6 +1728,7 @@ class DualPaneViewModel(
 
     companion object {
         const val MAX_STORED_REPORTS = 20
+        internal const val DETAIL_UNAVAILABLE_MESSAGE = "Detail sudah tidak tersedia"
         private const val OPEN_PROGRESS_INTERVAL_NANOS = 150_000_000L
         internal const val MAX_DELETE_REASON_CHARS = 150
         internal const val MAX_LISTED_SHARES = 200
