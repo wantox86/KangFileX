@@ -1,6 +1,23 @@
 package com.wantox86.kangfilex.presentation.viewmodel
 
 import com.wantox86.kangfilex.presentation.model.ServerTestState
+import com.wantox86.kangfilex.data.net.DiscoveredSmbServer
+import com.wantox86.kangfilex.data.net.SmbDiscovery
+import com.wantox86.kangfilex.data.net.SmbScanEvent
+import com.wantox86.kangfilex.data.net.SmbScanBindException
+import com.wantox86.kangfilex.presentation.model.SMB_SCAN_BIND_MESSAGE
+import com.wantox86.kangfilex.presentation.model.SMB_SCAN_NO_HOSTS_MESSAGE
+import com.wantox86.kangfilex.presentation.model.secretRetypeMessage
+import com.wantox86.kangfilex.data.smb.SmbShareLister
+import com.wantox86.kangfilex.presentation.model.SmbScanState
+import com.wantox86.kangfilex.presentation.model.SmbShareListState
+import com.wantox86.kangfilex.presentation.model.sortByAddress
+import com.wantox86.kangfilex.presentation.model.SMB_SCAN_EMPTY_MESSAGE
+import com.wantox86.kangfilex.presentation.model.SMB_SCAN_FAILED_MESSAGE
+import com.wantox86.kangfilex.presentation.model.SMB_SCAN_NO_LAN_MESSAGE
+import com.wantox86.kangfilex.presentation.model.SMB_SHARES_EMPTY_MESSAGE
+import com.wantox86.kangfilex.presentation.model.SMB_SHARES_MANUAL_SUFFIX
+import com.wantox86.kangfilex.presentation.model.SMB_SHARES_RETYPE_PASSWORD_MESSAGE
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -110,7 +127,9 @@ class DualPaneViewModel(
     /** Pencari MIME dari ekstensi (default Android MimeTypeMap disuntikkan dari Activity). */
     private val mimeLookup: (String) -> String? = { null },
     /** Ambang konfirmasi unduh file besar (default 100MB); bisa disuntikkan untuk tes. */
-    private val largeFileThreshold: Long = OpenPlanner.LARGE_FILE_BYTES
+    private val largeFileThreshold: Long = OpenPlanner.LARGE_FILE_BYTES,
+    private val smbDiscovery: SmbDiscovery? = null,
+    private val smbShareLister: SmbShareLister? = null
 ) : ViewModel() {
 
     private val leftTree = TreeStateManager(vfsProvider.providerId)
@@ -137,6 +156,14 @@ class DualPaneViewModel(
     private val _serverTest = MutableStateFlow(ServerTestState())
     val serverTest: StateFlow<ServerTestState> = _serverTest.asStateFlow()
     private var serverTestJob: Job? = null
+
+    private val _smbScan = MutableStateFlow(SmbScanState())
+    val smbScan: StateFlow<SmbScanState> = _smbScan.asStateFlow()
+    private var smbScanJob: Job? = null
+
+    private val _smbShares = MutableStateFlow(SmbShareListState())
+    val smbShares: StateFlow<SmbShareListState> = _smbShares.asStateFlow()
+    private var smbSharesJob: Job? = null
 
     /** Prompt TOFU host key yang sedang menunggu jawaban pengguna (null = tidak ada). */
     val hostKeyPrompt: StateFlow<PendingHostKeyPrompt?> =
@@ -793,6 +820,7 @@ class DualPaneViewModel(
 
     fun onAddServerClick(section: RootNetworkSection) {
         onServerTestClear()
+        resetSmbDiscovery()
         _uiState.update { it.copy(serverForm = ServerFormState(section)) }
     }
 
@@ -804,11 +832,13 @@ class DualPaneViewModel(
         }
         val section = RootNetworkSection.entries.first { it.matches(config.protocol) }
         onServerTestClear()
+        resetSmbDiscovery()
         _uiState.update { it.copy(serverForm = ServerFormState(section, config)) }
     }
 
     fun onServerFormDismiss() {
         onServerTestClear()
+        resetSmbDiscovery()
         _uiState.update { it.copy(serverForm = null) }
     }
 
@@ -887,6 +917,129 @@ class DualPaneViewModel(
         _serverTest.value = ServerTestState()
     }
 
+    // ---- KF-39: scan jaringan dan daftar share SMB ----
+
+    fun onSmbScanRequested() {
+        val discovery = smbDiscovery ?: return
+        smbScanJob?.cancel()
+        _smbScan.value = SmbScanState(running = true)
+        smbScanJob = viewModelScope.launch(mainDispatcher) {
+            // Nama bisa datang lebih dulu daripada hasil probe (mDNS), jadi ditampung terpisah.
+            val names = HashMap<String, String>()
+            var message: String? = null
+            try {
+                discovery.scan().collect { event ->
+                    ensureActive()
+                    when (event) {
+                        is SmbScanEvent.Progress ->
+                            _smbScan.update { it.copy(scanned = event.scanned, total = event.total) }
+                        is SmbScanEvent.Found -> _smbScan.update { state ->
+                            val server = DiscoveredSmbServer(event.address, names[event.address])
+                            state.copy(
+                                servers = sortByAddress(
+                                    state.servers.filterNot { it.address == event.address } + server
+                                )
+                            )
+                        }
+                        is SmbScanEvent.Named -> {
+                            // Nama pertama yang menang supaya daftar tidak berkedip antar sumber.
+                            val name = names.getOrPut(event.address) { event.name }
+                            _smbScan.update { state ->
+                                state.copy(
+                                    servers = state.servers.map {
+                                        if (it.address == event.address) it.copy(name = name) else it
+                                    }
+                                )
+                            }
+                        }
+                        SmbScanEvent.NoLan -> message = SMB_SCAN_NO_LAN_MESSAGE
+                        SmbScanEvent.NoHosts -> message = SMB_SCAN_NO_HOSTS_MESSAGE
+                    }
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: SmbScanBindException) {
+                message = SMB_SCAN_BIND_MESSAGE
+            } catch (_: Exception) {
+                message = SMB_SCAN_FAILED_MESSAGE
+            }
+            ensureActive()
+            _smbScan.update {
+                it.copy(
+                    running = false,
+                    message = message ?: SMB_SCAN_EMPTY_MESSAGE.takeIf { _ -> it.servers.isEmpty() }
+                )
+            }
+        }
+    }
+
+    /** Menghentikan scan; server yang sudah ditemukan tetap ditampilkan. */
+    fun onSmbScanCancel() {
+        smbScanJob?.cancel()
+        smbScanJob = null
+        _smbScan.update { it.copy(running = false) }
+    }
+
+    /**
+     * Mengambil daftar share untuk [config]. Secret hanya diteruskan ke [SmbShareLister] dan tidak disimpan di
+     * state. Password tersimpan hanya dipakai bila endpoint masih sama ([ServerRepository.requiresSecretRetype]).
+     */
+    fun onSmbSharesRequested(config: ServerConfig, password: String?) {
+        val lister = smbShareLister ?: return
+        smbSharesJob?.cancel()
+        _smbShares.value = SmbShareListState(running = true)
+        smbSharesJob = viewModelScope.launch(mainDispatcher) {
+            val state = try {
+                val retype = withContext(ioDispatcher) {
+                    serverRepository?.requiresSecretRetype(config, password) == true
+                }
+                // Username kosong = guest: tidak ada secret yang dikirim, jadi boleh lanjut tanpa secret.
+                if (retype && !config.username.isNullOrBlank()) {
+                    SmbShareListState(message = SMB_SHARES_RETYPE_PASSWORD_MESSAGE)
+                } else {
+                    val secret = when {
+                        config.anonymous || retype -> null
+                        !password.isNullOrBlank() -> password
+                        else -> withContext(ioDispatcher) { serverRepository?.getPassword(config.id) }
+                    }
+                    val shares = lister.listShares(config, secret)
+                    SmbShareListState(
+                        shares = shares.take(MAX_LISTED_SHARES),
+                        message = when {
+                            shares.isEmpty() -> SMB_SHARES_EMPTY_MESSAGE
+                            shares.size > MAX_LISTED_SHARES ->
+                                "Menampilkan $MAX_LISTED_SHARES dari ${shares.size} share. $SMB_SHARES_MANUAL_SUFFIX"
+                            else -> null
+                        }
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: VfsConnectionException) {
+                SmbShareListState(message = "${e.message}. $SMB_SHARES_MANUAL_SUFFIX")
+            } catch (_: CredentialUnavailableException) {
+                SmbShareListState(message = "Kunci enkripsi tidak bisa dibuka, masukkan ulang password")
+            } catch (_: Throwable) {
+                SmbShareListState(message = "Gagal mengambil daftar share. $SMB_SHARES_MANUAL_SUFFIX")
+            }
+            ensureActive()
+            _smbShares.value = state
+        }
+    }
+
+    /** Membuang daftar share (kredensial/host berubah atau dibatalkan). */
+    fun onSmbSharesClear() {
+        smbSharesJob?.cancel()
+        smbSharesJob = null
+        _smbShares.value = SmbShareListState()
+    }
+
+    private fun resetSmbDiscovery() {
+        onSmbScanCancel()
+        _smbScan.value = SmbScanState()
+        onSmbSharesClear()
+    }
+
     suspend fun testServerConnection(config: ServerConfig, password: String?): ServerTestResult {
         val factory = providerFactory
             ?: return ServerTestResult.Failure(
@@ -898,6 +1051,13 @@ class DualPaneViewModel(
             !password.isNullOrBlank() -> password
             else -> serverRepository?.let { repo ->
                 try {
+                    if (withContext(ioDispatcher) { repo.requiresSecretRetype(config, password) }) {
+                        return ServerTestResult.Failure(
+                            kind = ConnectionErrorKind.CONFIG_INVALID,
+                            message = secretRetypeMessage(config),
+                            canStillSave = false
+                        )
+                    }
                     withContext(ioDispatcher) { repo.getPassword(config.id) }
                 } catch (ce: CancellationException) {
                     throw ce
@@ -1052,6 +1212,12 @@ class DualPaneViewModel(
         val registry = providerRegistry ?: return
         viewModelScope.launch(mainDispatcher) {
             try {
+                // Diperiksa sebelum memutus koneksi: Simpan yang ditolak tidak boleh berdampak apa pun.
+                if (withContext(ioDispatcher) { repo.requiresSecretRetype(config, password) }) {
+                    onServerTestClear()
+                    _serverTest.value = ServerTestState(saveError = secretRetypeMessage(config))
+                    return@launch
+                }
                 if (registry.isServerConnected(config.id)) {
                     withContext(ioDispatcher) {
                         transferQueueManager.cancelJobsUsing(config.id)
@@ -1061,6 +1227,7 @@ class DualPaneViewModel(
                 withContext(ioDispatcher) { repo.save(config, password) }
                 rebuildServerState()
                 onServerTestClear()
+                resetSmbDiscovery()
                 _uiState.update { it.copy(serverForm = null) }
                 _events.tryEmit(UiEvent.ShowSnackbar("Server '${config.label}' disimpan"))
                 onSaved()
@@ -1510,7 +1677,9 @@ class DualPaneViewModel(
         private val knownHostStore: KnownHostStore? = null,
         private val openCache: OpenCache? = null,
         private val primaryStorageRoot: String? = null,
-        private val mimeLookup: (String) -> String? = { null }
+        private val mimeLookup: (String) -> String? = { null },
+        private val smbDiscovery: SmbDiscovery? = null,
+        private val smbShareLister: SmbShareLister? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1526,7 +1695,9 @@ class DualPaneViewModel(
                 knownHostStore = knownHostStore,
                 openCache = openCache,
                 primaryStorageRoot = primaryStorageRoot,
-                mimeLookup = mimeLookup
+                mimeLookup = mimeLookup,
+                smbDiscovery = smbDiscovery,
+                smbShareLister = smbShareLister
             ) as T
         }
     }
@@ -1535,6 +1706,7 @@ class DualPaneViewModel(
         const val MAX_STORED_REPORTS = 20
         private const val OPEN_PROGRESS_INTERVAL_NANOS = 150_000_000L
         internal const val MAX_DELETE_REASON_CHARS = 150
+        internal const val MAX_LISTED_SHARES = 200
         private const val CHILD_COUNT_CONCURRENCY = 4
         private const val CHILD_COUNT_BATCH = 32
         internal const val CHILD_COUNT_SYNC_MIN_INTERVAL_MS = 200L

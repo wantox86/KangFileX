@@ -1,5 +1,7 @@
 package com.wantox86.kangfilex.presentation.model
 
+import com.wantox86.kangfilex.domain.model.AuthType
+import com.wantox86.kangfilex.domain.model.ProtocolType
 import com.wantox86.kangfilex.domain.model.ServerConfig
 import com.wantox86.kangfilex.domain.vfs.ServerTestResult
 
@@ -11,8 +13,21 @@ data class ServerFormState(
 /** Status Test Connection form server; disimpan di ViewModel agar bertahan saat activity di-recreate. */
 data class ServerTestState(
     val running: Boolean = false,
-    val result: ServerTestResult? = null
+    val result: ServerTestResult? = null,
+    /** Alasan Simpan ditolak; ikut terhapus saat field berubah, seperti hasil tes. */
+    val saveError: String? = null
 )
+
+/** Pesan saat host/port/protokol berubah dan secret harus diisi ulang. */
+fun secretRetypeMessage(config: ServerConfig): String {
+    val action = when {
+        config.authType == AuthType.PRIVATE_KEY -> "Pilih ulang file key (dan isi passphrase)"
+        config.protocol == ProtocolType.SFTP -> "Ketik ulang password"
+        else -> "Ketik ulang password (atau aktifkan Anonymous / Guest)"
+    }
+    return "Host, port, atau protokol berubah dari yang tersimpan. $action supaya secret lama tidak " +
+        "terkirim ke server lain."
+}
 
 /**
  * Penanda "secret pernah diisi di form ini". Hanya boolean (aman masuk Bundle); nilai secret tidak pernah disimpan
