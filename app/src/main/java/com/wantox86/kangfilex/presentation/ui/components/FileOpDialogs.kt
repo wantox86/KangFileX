@@ -27,6 +27,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -83,70 +84,45 @@ fun NewFolderDialog(
     onConfirm: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
-    var folderName by remember(state.parentPath) { mutableStateOf("") }
+    var folderName by rememberSaveable(state.parentPath) { mutableStateOf("") }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = KangColors.Surface,
-        titleContentColor = KangColors.TextPrimary,
-        textContentColor = KangColors.TextSecondary,
-        title = {
-            Text(
-                text = "Folder Baru",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = KangColors.TextPrimary
-            )
-        },
-        text = {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                Text(
-                    text = "Lokasi: ${DisplayNames.safe(state.parentPath)}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = KangColors.TextSecondary,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                OutlinedTextField(
-                    value = folderName,
-                    onValueChange = { folderName = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    label = { Text("Nama folder") },
-                    isError = state.error != null,
-                    supportingText = state.error?.let { errorText ->
-                        {
-                            Text(
-                                text = errorText,
-                                color = KangColors.ErrorRed,
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                        }
-                    },
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { onConfirm(folderName) }),
-                    colors = dialogTextFieldColors()
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onConfirm(folderName) },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = KangColors.AccentOrange,
-                    contentColor = KangColors.Background
-                )
-            ) {
-                Text("Buat", fontWeight = FontWeight.SemiBold)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Batal", color = KangColors.TextSecondary)
-            }
-        }
-    )
+    ImeSafeInputDialog(
+        title = "Folder Baru",
+        confirmLabel = "Buat",
+        onConfirm = { onConfirm(folderName) },
+        onDismiss = onDismiss
+    ) {
+        Text(
+            text = "Lokasi: ${DisplayNames.safe(state.parentPath)}",
+            style = MaterialTheme.typography.bodySmall,
+            color = KangColors.TextSecondary,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis
+        )
+        Spacer(modifier = Modifier.height(10.dp))
+        OutlinedTextField(
+            value = folderName,
+            onValueChange = { folderName = it },
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(rememberBringIntoViewOnFocusModifier(hasError = state.error != null)),
+            singleLine = true,
+            label = { Text("Nama folder") },
+            isError = state.error != null,
+            supportingText = state.error?.let { errorText ->
+                {
+                    Text(
+                        text = errorText,
+                        color = KangColors.ErrorRed,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            },
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { onConfirm(folderName) }),
+            colors = dialogTextFieldColors()
+        )
+    }
 }
 
 @Composable
@@ -163,7 +139,7 @@ fun RenameDialog(
             if (dotIndex > 0) dotIndex else state.file.name.length
         }
     }
-    var textFieldValue by remember(state.file.path) {
+    var textFieldValue by rememberSaveable(state.file.path, stateSaver = TextFieldValue.Saver) {
         mutableStateOf(
             TextFieldValue(
                 text = state.file.name,
@@ -172,60 +148,35 @@ fun RenameDialog(
         )
     }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = KangColors.Surface,
-        titleContentColor = KangColors.TextPrimary,
-        textContentColor = KangColors.TextSecondary,
-        title = {
-            Text(
-                text = "Ubah Nama",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = KangColors.TextPrimary
-            )
-        },
-        text = {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                OutlinedTextField(
-                    value = textFieldValue,
-                    onValueChange = { textFieldValue = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    singleLine = true,
-                    label = { Text("Nama baru") },
-                    isError = state.error != null,
-                    supportingText = state.error?.let { errorText ->
-                        {
-                            Text(
-                                text = errorText,
-                                color = KangColors.ErrorRed,
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                        }
-                    },
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { onConfirm(textFieldValue.text) }),
-                    colors = dialogTextFieldColors()
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onConfirm(textFieldValue.text) },
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = KangColors.AccentOrange,
-                    contentColor = KangColors.Background
-                )
-            ) {
-                Text("Simpan", fontWeight = FontWeight.SemiBold)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Batal", color = KangColors.TextSecondary)
-            }
-        }
-    )
+    ImeSafeInputDialog(
+        title = "Ubah Nama",
+        confirmLabel = "Simpan",
+        onConfirm = { onConfirm(textFieldValue.text) },
+        onDismiss = onDismiss
+    ) {
+        OutlinedTextField(
+            value = textFieldValue,
+            onValueChange = { textFieldValue = it },
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(rememberBringIntoViewOnFocusModifier(hasError = state.error != null)),
+            singleLine = true,
+            label = { Text("Nama baru") },
+            isError = state.error != null,
+            supportingText = state.error?.let { errorText ->
+                {
+                    Text(
+                        text = errorText,
+                        color = KangColors.ErrorRed,
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            },
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { onConfirm(textFieldValue.text) }),
+            colors = dialogTextFieldColors()
+        )
+    }
 }
 
 @Composable

@@ -14,7 +14,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -57,10 +57,12 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -110,7 +112,7 @@ import kotlinx.coroutines.withContext
  * Di dalam mode kompak, keputusan apakah tombol aksi ditaruh di bawah judul (stacked) ditentukan
  * oleh lebar efektif layar (`screenWidthDp / max(fontScale, 1f) < 420dp`) lewat
  * [compactActionsStacked] agar tombol tidak terpotong pada layar sempit atau skala font besar.
- * Pada mode kompak yang tidak stacked, judul disembunyikan saat keyboard (IME) terlihat lewat
+ * Pada mode kompak (stacked maupun tidak), judul disembunyikan saat keyboard (IME) terlihat lewat
  * [compactTitleVisible] untuk menghemat ruang vertikal bagi area field.
  */
 internal const val COMPACT_FORM_SCREEN_HEIGHT_DP = 600
@@ -134,7 +136,7 @@ internal fun compactActionsStacked(screenWidthDp: Int, fontScale: Float): Boolea
 }
 
 /**
- * Menentukan apakah judul ditampilkan pada header mode kompak yang tidak stacked.
+ * Menentukan apakah judul ditampilkan pada header mode kompak.
  * Saat keyboard (IME) terlihat, judul disembunyikan agar ruang vertikal area field lebih lega.
  */
 internal fun compactTitleVisible(imeVisible: Boolean): Boolean = !imeVisible
@@ -268,7 +270,6 @@ fun ServerFormDialog(
 
     val scrollState = rememberScrollState()
     val configuration = LocalConfiguration.current
-    val compact = isCompactFormHeight(configuration.screenHeightDp)
     val stackedActions = compactActionsStacked(configuration.screenWidthDp, configuration.fontScale)
 
     val context = LocalContext.current
@@ -833,6 +834,9 @@ fun ServerFormDialog(
                         }
     }
 
+    // Dibaca dari jendela Activity: di dalam Dialog inset bar belum benar pada komposisi pertama.
+    val usableHeightDp = rememberUsableScreenHeightDp()
+
     Dialog(
         onDismissRequest = {
             if (!isTesting) onDismiss()
@@ -842,165 +846,170 @@ fun ServerFormDialog(
             decorFitsSystemWindows = false
         )
     ) {
-        DisableDialogWindowPan()
+        ConfigureDialogImeWindow()
         val imeVisible = WindowInsets.isImeVisible
         val scrollViewport = remember { FormScrollViewport() }
         val hideIme = rememberDialogImeHider()
         val onTestClick: () -> Unit = { performTest(hideIme) }
 
-        androidx.compose.runtime.CompositionLocalProvider(LocalFormScrollViewport provides scrollViewport) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null
-                ) {
-                    if (!isTesting) onDismiss()
-                }
-                .windowInsetsPadding(WindowInsets.safeDrawing)
-                .let { base ->
-                    if (compact) base.padding(horizontal = 8.dp) else base.padding(vertical = 8.dp)
-                },
-            contentAlignment = if (!compact && imeVisible) Alignment.BottomCenter else Alignment.Center
-        ) {
-            if (compact) {
+        CompositionLocalProvider(LocalFormScrollViewport provides scrollViewport) {
+            BoxWithConstraints(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) {
+                        if (!isTesting) onDismiss()
+                    }
+                    .windowInsetsPadding(WindowInsets.safeDrawing),
+                contentAlignment = Alignment.Center
+            ) {
+                val compact = useCompactForm(usableHeightDp, maxHeight.value)
                 Surface(
-                    modifier = Modifier
-                        .fillMaxSize()
+                    modifier = (
+                        if (compact) Modifier.fillMaxSize().padding(horizontal = 8.dp)
+                        else Modifier.padding(vertical = 8.dp).fillMaxWidth(0.94f)
+                        )
+                        .align(if (!compact && imeVisible) Alignment.BottomCenter else Alignment.Center)
                         .clickable(
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null
                         ) { },
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(if (compact) 12.dp else 16.dp),
                     color = KangColors.Surface,
                     tonalElevation = 6.dp
                 ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 16.dp, vertical = 4.dp)
-                    ) {
-                        if (stackedActions) {
-                            Text(
-                                text = titleText,
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.SemiBold,
-                                color = KangColors.TextPrimary,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                            ServerFormActions(
-                                isTesting = isTesting,
-                                saveEnabled = !errors.hasErrors && !isTesting,
-                                compact = true,
-                                stacked = true,
-                                onTest = onTestClick,
-                                onCancel = onDismiss,
-                                onSave = onSaveClick
-                            )
-                        } else {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                if (compactTitleVisible(imeVisible)) {
-                                    Text(
-                                        text = titleText,
-                                        style = MaterialTheme.typography.titleMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = KangColors.TextPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                } else {
-                                    Spacer(modifier = Modifier.weight(1f))
+                    // Satu pohon untuk kedua layout: field tidak berpindah (fokus aman) saat keputusan berubah.
+                    BoxWithConstraints {
+                        var headerHeightPx by remember { mutableIntStateOf(0) }
+                        val headerScrolls = compact && compactHeaderScrolls(
+                            availableHeightDp = maxHeight.value,
+                            headerHeightDp = with(LocalDensity.current) { headerHeightPx.toDp().value },
+                            fontScale = configuration.fontScale
+                        )
+                        val header: @Composable () -> Unit = {
+                            Column(modifier = Modifier.onSizeChanged { headerHeightPx = it.height }) {
+                                CompactFormHeader(
+                                    title = titleText,
+                                    showTitle = compactTitleVisible(imeVisible),
+                                    stacked = stackedActions,
+                                    isTesting = isTesting,
+                                    saveEnabled = !errors.hasErrors && !isTesting,
+                                    onTest = onTestClick,
+                                    onCancel = onDismiss,
+                                    onSave = onSaveClick
+                                )
+                                if (!imeVisible) {
+                                    HorizontalDivider(color = KangColors.Divider, thickness = 1.dp)
+                                    Spacer(modifier = Modifier.height(4.dp))
                                 }
+                            }
+                        }
+                        Column(
+                            modifier = if (compact) {
+                                Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 16.dp, vertical = 4.dp)
+                            } else {
+                                Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp, vertical = 16.dp)
+                            }
+                        ) {
+                            if (compact) {
+                                if (!headerScrolls) header()
+                            } else {
+                                Text(
+                                    text = titleText,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = KangColors.TextPrimary
+                                )
+                                Spacer(modifier = Modifier.height(12.dp))
+                            }
+
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f, fill = compact)
+                                    .onSizeChanged { scrollViewport.heightPx = it.height }
+                                    .verticalScroll(scrollState)
+                                    .padding(top = 8.dp, bottom = 4.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                if (headerScrolls) header()
+                                fieldsContent()
+                            }
+
+                            if (!compact) {
+                                Spacer(modifier = Modifier.height(12.dp))
+                                HorizontalDivider(color = KangColors.Divider, thickness = 1.dp)
+                                Spacer(modifier = Modifier.height(10.dp))
+
                                 ServerFormActions(
                                     isTesting = isTesting,
                                     saveEnabled = !errors.hasErrors && !isTesting,
-                                    compact = true,
-                                    stacked = false,
+                                    compact = false,
                                     onTest = onTestClick,
                                     onCancel = onDismiss,
                                     onSave = onSaveClick
                                 )
                             }
                         }
-
-                        if (!imeVisible) {
-                            HorizontalDivider(color = KangColors.Divider, thickness = 1.dp)
-                            Spacer(modifier = Modifier.height(4.dp))
-                        }
-
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .weight(1f)
-                                .onSizeChanged { scrollViewport.heightPx = it.height }
-                                .verticalScroll(scrollState)
-                                .padding(top = 8.dp, bottom = 4.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                            content = fieldsContent
-                        )
-                    }
-                }
-            } else {
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth(0.94f)
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null
-                        ) { },
-                    shape = RoundedCornerShape(16.dp),
-                    color = KangColors.Surface,
-                    tonalElevation = 6.dp
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 20.dp, vertical = 16.dp)
-                    ) {
-                        Text(
-                            text = titleText,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold,
-                            color = KangColors.TextPrimary
-                        )
-
-                        Spacer(modifier = Modifier.height(12.dp))
-
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .weight(1f, fill = false)
-                                .onSizeChanged { scrollViewport.heightPx = it.height }
-                                .verticalScroll(scrollState)
-                                .padding(top = 8.dp, bottom = 4.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
-                            content = fieldsContent
-                        )
-
-                        Spacer(modifier = Modifier.height(12.dp))
-                        HorizontalDivider(color = KangColors.Divider, thickness = 1.dp)
-                        Spacer(modifier = Modifier.height(10.dp))
-
-                        ServerFormActions(
-                            isTesting = isTesting,
-                            saveEnabled = !errors.hasErrors && !isTesting,
-                            compact = false,
-                            onTest = onTestClick,
-                            onCancel = onDismiss,
-                            onSave = onSaveClick
-                        )
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CompactFormHeader(
+    title: String,
+    showTitle: Boolean,
+    stacked: Boolean,
+    isTesting: Boolean,
+    saveEnabled: Boolean,
+    onTest: () -> Unit,
+    onCancel: () -> Unit,
+    onSave: () -> Unit
+) {
+    val titleLabel: @Composable (Modifier, Int) -> Unit = { modifier, lines ->
+        Text(
+            text = title,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = KangColors.TextPrimary,
+            maxLines = lines,
+            overflow = TextOverflow.Ellipsis,
+            modifier = modifier
+        )
+    }
+    val actions: @Composable () -> Unit = {
+        ServerFormActions(
+            isTesting = isTesting,
+            saveEnabled = saveEnabled,
+            compact = true,
+            stacked = stacked,
+            onTest = onTest,
+            onCancel = onCancel,
+            onSave = onSave
+        )
+    }
+    if (stacked) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            if (showTitle) titleLabel(Modifier.fillMaxWidth(), 2)
+            actions()
+        }
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (showTitle) titleLabel(Modifier.weight(1f), 1) else Spacer(modifier = Modifier.weight(1f))
+            actions()
         }
     }
 }
