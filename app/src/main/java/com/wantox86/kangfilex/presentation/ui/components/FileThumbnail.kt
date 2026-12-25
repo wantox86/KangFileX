@@ -24,6 +24,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 import com.wantox86.kangfilex.data.thumbnail.Thumbnail
 import com.wantox86.kangfilex.domain.thumbnail.MediaKind
 import com.wantox86.kangfilex.domain.thumbnail.ThumbnailRepository
@@ -36,14 +37,32 @@ val THUMBNAIL_HEIGHT = 44.dp
 /** `null` (preview/tes) = thumbnail nonaktif, semua berkas memakai ikon biasa. */
 val LocalThumbnailRepository = staticCompositionLocalOf<ThumbnailRepository<Thumbnail>?> { null }
 
+/** Thumbnail berkas jaringan beserta toggle-nya. */
+class NetworkThumbnails(
+    val enabled: Boolean,
+    val onEnabledChange: (Boolean) -> Unit,
+    val repository: ThumbnailRepository<Thumbnail>,
+    val sourceIdFor: (providerId: String) -> String?
+)
+
+val LocalNetworkThumbnails = staticCompositionLocalOf<NetworkThumbnails?> { null }
+
+/** Baris yang hanya lewat saat fling tidak sempat membuka berkas di server. */
+private const val NETWORK_SETTLE_MS = 150L
+
 /** Lazy: coroutine hidup selama baris ada di komposisi, jadi otomatis batal saat baris tergulung. */
 @Composable
 fun rememberThumbnail(request: ThumbnailRequest?): Thumbnail? {
-    val repository = LocalThumbnailRepository.current
+    val local = LocalThumbnailRepository.current
+    val network = LocalNetworkThumbnails.current
+    val repository = if (request?.remoteProviderId == null) local else network?.repository
     if (request == null || repository == null) return null
     var result by remember(request) { mutableStateOf(repository.peek(request.key)) }
     LaunchedEffect(request, repository) {
-        if (result == null) result = repository.load(request)
+        if (result == null) {
+            if (request.remoteProviderId != null) delay(NETWORK_SETTLE_MS)
+            result = repository.load(request)
+        }
     }
     return (result as? ThumbnailResult.Ready)?.value
 }

@@ -13,6 +13,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -49,6 +50,7 @@ fun KangTopBar(
     onKnownHostsClick: () -> Unit = {}
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
+    val networkThumbnails = LocalNetworkThumbnails.current
 
     TopAppBar(
         colors = TopAppBarDefaults.topAppBarColors(
@@ -136,6 +138,18 @@ fun KangTopBar(
                             onKnownHostsClick()
                         }
                     )
+                    if (networkThumbnails != null) {
+                        DropdownMenuItem(
+                            text = { Text("Thumbnail Jaringan") },
+                            trailingIcon = {
+                                Checkbox(checked = networkThumbnails.enabled, onCheckedChange = null)
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                networkThumbnails.onEnabledChange(!networkThumbnails.enabled)
+                            }
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text("Tentang KangFileX") },
                         onClick = {

@@ -32,7 +32,7 @@ class PreparedDecode<T>(val heavy: Boolean = false, val run: () -> T?)
 class ThumbnailRepository<T : Any>(
     private val maxBytes: Long,
     private val sizeOf: (T) -> Long,
-    private val prepare: (ThumbnailRequest) -> PreparedDecode<T>,
+    private val prepare: suspend (ThumbnailRequest) -> PreparedDecode<T>,
     maxConcurrent: Int = 2,
     private val maxFailures: Int = 500,
     private val dispatcher: CoroutineDispatcher = Dispatchers.IO
@@ -92,6 +92,8 @@ class ThumbnailRepository<T : Any>(
             block()
         } catch (e: CancellationException) {
             throw e
+        } catch (_: ThumbnailTransientException) {
+            ThumbnailResult.Unavailable
         } catch (_: Exception) {
             store(request.key, null)
         } catch (_: OutOfMemoryError) {

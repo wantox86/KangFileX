@@ -3,6 +3,9 @@ package com.wantox86.kangfilex.data.smb
 import com.wantox86.kangfilex.domain.model.ServerConfig
 import com.wantox86.kangfilex.domain.model.VfsFile
 import com.wantox86.kangfilex.domain.model.displayUri
+import com.wantox86.kangfilex.domain.thumbnail.RemoteFile
+import com.wantox86.kangfilex.domain.thumbnail.RemoteThumbnailSource
+import com.wantox86.kangfilex.domain.thumbnail.ThumbnailTransientException
 import com.wantox86.kangfilex.domain.vfs.ConnectionErrorKind
 import com.wantox86.kangfilex.domain.vfs.VfsConnectionException
 import com.wantox86.kangfilex.domain.vfs.VfsProvider
@@ -26,8 +29,9 @@ class SmbVfsProvider(
     private val config: ServerConfig,
     @Volatile private var secret: String?,
     private val connector: SmbSessionConnector = SmbjSessionConnector(),
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO
-) : VfsProvider {
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    thumbnailConnector: SmbThumbnailConnector = SmbjThumbnailConnector()
+) : VfsProvider, RemoteThumbnailSource {
 
     override val providerId: String = config.id
 
@@ -39,6 +43,29 @@ class SmbVfsProvider(
 
     @Volatile
     private var currentSession: SmbShareSession? = null
+
+    private val thumbnails = SmbThumbnailChannel({ thumbnailConnector.connect(config, secret) })
+
+    override val thumbnailSourceId: String =
+        "smb://${config.host.trim()}:${config.port}/${config.shareName?.trim().orEmpty()}#${config.id}"
+
+    /** Lewat koneksi terpisah: tidak memakai [sessionMutex] maupun sesi utama. */
+    override suspend fun <T> readForThumbnail(path: String, block: suspend (RemoteFile) -> T): T {
+        val relPath = toRelativePath(path)
+        require(relPath.isNotEmpty()) { "Path tidak valid" }
+        val session = thumbnails.acquire()
+        try {
+            return session.open(relPath).use { block(it) }.also { thumbnails.succeeded() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!session.isConnected || SmbThumbnailChannel.isChannelError(e)) {
+                thumbnails.failed(session)
+                throw ThumbnailTransientException("koneksi thumbnail terputus")
+            }
+            throw e
+        }
+    }
 
     override suspend fun connect(): Result<Unit> = withContext(ioDispatcher) {
         runCatchingSafe {
@@ -52,6 +79,7 @@ class SmbVfsProvider(
 
     override suspend fun disconnect() {
         closed.set(true)
+        thumbnails.close()
         withContext(ioDispatcher) {
             sessionMutex.withLock {
                 val old = currentSession

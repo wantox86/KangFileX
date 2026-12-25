@@ -16,13 +16,18 @@ import com.wantox86.kangfilex.data.ssh.HostKeyPromptCoordinator
 import com.wantox86.kangfilex.data.ssh.KnownHostStore
 import com.wantox86.kangfilex.data.ssh.RoomKnownHostStore
 import com.wantox86.kangfilex.data.thumbnail.AndroidThumbnailDecoder
+import com.wantox86.kangfilex.data.thumbnail.RemoteThumbnailDecoder
 import com.wantox86.kangfilex.data.thumbnail.Thumbnail
 import com.wantox86.kangfilex.data.transfer.FileTransferReportStore
 import com.wantox86.kangfilex.data.transfer.TransferReportStore
 import com.wantox86.kangfilex.domain.thumbnail.ImageDecodeLimits
+import com.wantox86.kangfilex.domain.thumbnail.RemoteThumbnailSource
 import com.wantox86.kangfilex.domain.thumbnail.ThumbnailRepository
 import com.wantox86.kangfilex.domain.vfs.VfsProviderFactory
 import com.wantox86.kangfilex.domain.vfs.VfsProviderRegistry
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import java.io.File
 
 class AppContainer(context: Context) {
@@ -61,6 +66,39 @@ class AppContainer(context: Context) {
         )
     }
 
+    /** Cache dan antrean terpisah dari lokal: server macet tidak menahan thumbnail lokal. */
+    val networkThumbnailRepository: ThumbnailRepository<Thumbnail> by lazy {
+        val density = appContext.resources.displayMetrics.density
+        val activityManager = appContext.getSystemService(ActivityManager::class.java)
+        val memory = ActivityManager.MemoryInfo().also { activityManager.getMemoryInfo(it) }
+        val decoder = RemoteThumbnailDecoder(
+            maxWidthPx = (56 * density).toInt(),
+            maxHeightPx = (44 * density).toInt(),
+            bufferBudgetBytes = ImageDecodeLimits.bufferBudget(memory.totalMem, activityManager.isLowRamDevice),
+            sourceFor = { providerRegistry.findProvider(it) as? RemoteThumbnailSource }
+        )
+        ThumbnailRepository(
+            maxBytes = minOf(Runtime.getRuntime().maxMemory() / 16, THUMBNAIL_CACHE_MAX_BYTES / 2),
+            sizeOf = { it.bitmap?.allocationByteCount?.toLong() ?: 64L },
+            prepare = decoder::prepare,
+            maxConcurrent = 2,
+            // Utas sendiri agar baca yang macet tidak menghabiskan Dispatchers.IO milik transfer.
+            dispatcher = Dispatchers.IO.limitedParallelism(2)
+        )
+    }
+
+    private val preferences by lazy { appContext.getSharedPreferences("settings", Context.MODE_PRIVATE) }
+
+    private val _networkThumbnailsEnabled by lazy {
+        MutableStateFlow(preferences.getBoolean(KEY_NETWORK_THUMBNAILS, true))
+    }
+    val networkThumbnailsEnabled: StateFlow<Boolean> get() = _networkThumbnailsEnabled
+
+    fun setNetworkThumbnailsEnabled(enabled: Boolean) {
+        preferences.edit().putBoolean(KEY_NETWORK_THUMBNAILS, enabled).apply()
+        _networkThumbnailsEnabled.value = enabled
+    }
+
     val serverRepository: ServerRepository by lazy {
         ServerRepository(database.serverDao(), credentialVault)
     }
@@ -78,6 +116,7 @@ class AppContainer(context: Context) {
 
     companion object {
         private const val THUMBNAIL_CACHE_MAX_BYTES = 24L * 1024 * 1024
+        private const val KEY_NETWORK_THUMBNAILS = "network_thumbnails"
 
         @Volatile
         var instance: AppContainer? = null

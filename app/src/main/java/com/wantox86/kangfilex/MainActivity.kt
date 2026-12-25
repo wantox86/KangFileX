@@ -17,6 +17,12 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.wantox86.kangfilex.domain.thumbnail.RemoteThumbnailSource
+import com.wantox86.kangfilex.presentation.ui.components.LocalNetworkThumbnails
+import com.wantox86.kangfilex.presentation.ui.components.NetworkThumbnails
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.lifecycle.Lifecycle
@@ -113,8 +119,21 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                val container = AppContainer.requireInstance()
+                val networkEnabled by container.networkThumbnailsEnabled.collectAsStateWithLifecycle()
+                val networkThumbnails = remember(networkEnabled) {
+                    NetworkThumbnails(
+                        enabled = networkEnabled,
+                        onEnabledChange = container::setNetworkThumbnailsEnabled,
+                        repository = container.networkThumbnailRepository,
+                        sourceIdFor = {
+                            (container.providerRegistry.findProvider(it) as? RemoteThumbnailSource)?.thumbnailSourceId
+                        }
+                    )
+                }
                 CompositionLocalProvider(
-                    LocalThumbnailRepository provides AppContainer.requireInstance().thumbnailRepository
+                    LocalThumbnailRepository provides container.thumbnailRepository,
+                    LocalNetworkThumbnails provides networkThumbnails
                 ) {
                     DualPaneScreen(
                         viewModel = viewModel,
