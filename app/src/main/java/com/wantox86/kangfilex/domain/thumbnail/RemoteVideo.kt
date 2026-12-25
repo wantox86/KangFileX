@@ -1,5 +1,6 @@
 package com.wantox86.kangfilex.domain.thumbnail
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.Semaphore
@@ -56,6 +57,11 @@ class RemoteMediaReader(
     private val tailBytes: Long = RemoteVideoLimits.MATROSKA_TAIL_BYTES
 ) {
     private val deadline = now() + timeoutMs
+
+    /** `true` bila ada permintaan yang ditolak karena batas waktu atau [abort]: hasil decode tidak bisa dipercaya. */
+    @Volatile
+    var interrupted = false
+        private set
     private val blocks = object : LinkedHashMap<Long, ByteArray>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, ByteArray>?) = size > cachedBlocks
     }
@@ -76,7 +82,14 @@ class RemoteMediaReader(
         aborted = true
     }
 
-    private val stopped: Boolean get() = aborted || failure != null || now() >= deadline
+    private var overBudget = false
+
+    private val stopped: Boolean
+        get() {
+            // Batas byte = sifat berkas (permanen); batas waktu/abort = bisa berhasil di lain waktu.
+            if (!overBudget && (aborted || now() >= deadline)) interrupted = true
+            return aborted || overBudget || failure != null || now() >= deadline
+        }
 
     /** Kontrak `MediaDataSource.readAt`: jumlah byte tersalin, 0 bila diminta 0, -1 bila EOF atau dihentikan. */
     @Synchronized
@@ -111,7 +124,7 @@ class RemoteMediaReader(
         while (filled < data.size) {
             if (stopped) return null
             if (bytesFetched + (data.size - filled) > maxBytes) {
-                aborted = true
+                overBudget = true
                 return null
             }
             val count = try {
@@ -127,6 +140,70 @@ class RemoteMediaReader(
         val result = if (filled == data.size) data else data.copyOf(filled)
         blocks[index] = result
         return result
+    }
+}
+
+/** Video tidak selesai dalam batas waktu: bukan sifat berkas, boleh dicoba lagi (dibatasi [TimeoutRetries]). */
+class VideoTimeoutException : ThumbnailTransientException("thumbnail video habis waktu")
+
+/**
+ * Decode satu video di thread sendiri. `null` = berkas memang tidak menghasilkan thumbnail (permanen).
+ * Habis waktu melempar [VideoTimeoutException] (dari dalam blok pembacaan, sehingga koneksi tidak dihitung
+ * sukses), apa pun yang sempat dikembalikan [decode] dari bacaan yang terpotong.
+ */
+suspend fun <T : Any> AbandonableCalls.decodeVideo(
+    reader: RemoteMediaReader,
+    timeoutMs: Long = RemoteVideoLimits.TIMEOUT_MS,
+    decode: () -> T?
+): T? {
+    class Decoded(val value: T?)
+
+    val result = runCatching { run(timeoutMs, reader::abort) { Decoded(decode()) } }
+    val error = result.exceptionOrNull()
+    if (error is CancellationException) throw error
+    // Kegagalan baca lebih penting daripada keluhan retriever yang diakibatkannya.
+    reader.failure?.let { throw it }
+    if (error != null && !reader.interrupted) throw error
+    val decoded = result.getOrNull()
+    if (decoded == null || reader.interrupted) throw VideoTimeoutException()
+    return decoded.value
+}
+
+/**
+ * Membatasi unduh ulang video yang habis waktu: jeda yang membesar antar percobaan, dan setelah
+ * [maxAttempts] kali menyerah selama proses hidup.
+ */
+class TimeoutRetries(
+    private val maxAttempts: Int = 3,
+    private val backoffMs: Long = 30_000,
+    private val maxEntries: Int = 500,
+    private val now: () -> Long = { System.nanoTime() / 1_000_000 }
+) {
+    private class Entry(val attempts: Int, val notBefore: Long)
+
+    private val entries = LinkedHashMap<ThumbnailKey, Entry>(16, 0.75f, true)
+
+    /** `false` = sudah menyerah. Masih dalam jeda = [ThumbnailTransientException], tanpa menyentuh server. */
+    @Synchronized
+    fun allow(key: ThumbnailKey): Boolean {
+        val entry = entries[key] ?: return true
+        if (entry.attempts >= maxAttempts) return false
+        if (now() < entry.notBefore) throw ThumbnailTransientException("menunggu sebelum mencoba video lagi")
+        return true
+    }
+
+    /** @return `true` bila masih boleh dicoba lagi nanti. */
+    @Synchronized
+    fun timedOut(key: ThumbnailKey): Boolean {
+        val attempts = (entries[key]?.attempts ?: 0) + 1
+        entries[key] = Entry(attempts, now() + backoffMs * attempts)
+        if (entries.size > maxEntries) entries.remove(entries.keys.first())
+        return attempts < maxAttempts
+    }
+
+    @Synchronized
+    fun succeeded(key: ThumbnailKey) {
+        entries.remove(key)
     }
 }
 

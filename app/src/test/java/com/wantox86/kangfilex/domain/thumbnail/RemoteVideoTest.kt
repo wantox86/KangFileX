@@ -205,3 +205,88 @@ class AbandonableCallsTest {
         assertEquals(0, aborted.count)
     }
 }
+
+class VideoRetryTest {
+    private var time = 0L
+    private val file = BytesFile(DATA)
+    private fun reader(maxBytes: Long = 10_000) =
+        RemoteMediaReader(file, DATA.size.toLong(), 100, 8, maxBytes, 1_000, { time })
+
+    private val key = ThumbnailKey("/v.mp4", 1L, 1L, "smb")
+
+    /** Meniru retriever: baca, lalu kembalikan null bila bacaan ditolak. */
+    private fun RemoteMediaReader.frame(position: Long = 0): String? =
+        if (readAt(position, ByteArray(10), 0, 10) < 0) null else "frame"
+
+    private fun decode(reader: RemoteMediaReader, block: () -> String?): Result<String?> = runBlocking {
+        runCatching { AbandonableCalls(1).decodeVideo(reader, 5_000, block) }
+    }
+
+    @Test
+    fun `decode normal dan codec tidak mampu diteruskan apa adanya`() {
+        reader().let { assertEquals("frame", decode(it) { it.frame() }.getOrThrow()) }
+        assertNull(decode(reader()) { null }.getOrThrow())
+        val broken = decode(reader()) { error("rusak") }.exceptionOrNull()
+        assertTrue(broken is IllegalStateException)
+    }
+
+    @Test
+    fun `batas waktu di tengah decode bukan sukses tanpa gambar maupun gagal permanen`() {
+        // Retriever tetap mengembalikan resolusi tanpa frame, atau melempar.
+        listOf<() -> String>({ "ikon" }, { error("setDataSource gagal") }).forEach { after ->
+            val reader = reader()
+            val result = decode(reader) {
+                time += 1_000
+                reader.frame()
+                after()
+            }
+            assertTrue(result.exceptionOrNull() is VideoTimeoutException)
+        }
+    }
+
+    @Test
+    fun `retriever menggantung dihitung habis waktu`() = runBlocking {
+        val release = CountDownLatch(1)
+        val result = runCatching {
+            AbandonableCalls(1).decodeVideo(reader(), 50) { release.await(); "telat" }
+        }
+        release.countDown()
+        assertTrue(result.exceptionOrNull() is VideoTimeoutException)
+    }
+
+    @Test
+    fun `batas byte tetap sifat berkas`() {
+        val reader = reader(maxBytes = 50)
+        // Retriever terus membaca setelah ditolak; tetap bukan "habis waktu".
+        assertNull(decode(reader) { reader.frame() ?: reader.frame() }.getOrThrow())
+        assertFalse(reader.interrupted)
+    }
+
+    @Test
+    fun `habis waktu dicoba lagi setelah jeda, paling banyak tiga kali`() {
+        val retries = TimeoutRetries(maxAttempts = 3, backoffMs = 100, now = { time })
+        assertTrue(retries.allow(key))
+        assertTrue(retries.timedOut(key))
+        assertThrows(ThumbnailTransientException::class.java) { retries.allow(key) }
+        time += 100
+        assertTrue(retries.allow(key))
+        assertTrue(retries.timedOut(key))
+        time += 199
+        assertThrows(ThumbnailTransientException::class.java) { retries.allow(key) }
+        time += 1
+        assertTrue(retries.allow(key))
+        assertFalse(retries.timedOut(key))
+        time += 1_000_000
+        assertFalse(retries.allow(key))
+        assertTrue(retries.allow(key.copy(size = 2)))
+    }
+
+    @Test
+    fun `sukses menghapus hitungan`() {
+        val retries = TimeoutRetries(maxAttempts = 2, backoffMs = 100, now = { time })
+        retries.timedOut(key)
+        retries.succeeded(key)
+        assertTrue(retries.allow(key))
+        assertTrue(retries.timedOut(key))
+    }
+}

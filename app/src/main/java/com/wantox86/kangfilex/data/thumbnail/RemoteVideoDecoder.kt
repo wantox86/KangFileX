@@ -9,6 +9,9 @@ import com.wantox86.kangfilex.domain.thumbnail.RemoteThumbnailSource
 import com.wantox86.kangfilex.domain.thumbnail.RemoteVideoLimits
 import com.wantox86.kangfilex.domain.thumbnail.ThumbnailRequest
 import com.wantox86.kangfilex.domain.thumbnail.ThumbnailTransientException
+import com.wantox86.kangfilex.domain.thumbnail.TimeoutRetries
+import com.wantox86.kangfilex.domain.thumbnail.VideoTimeoutException
+import com.wantox86.kangfilex.domain.thumbnail.decodeVideo
 
 /** Satu frame video dari jaringan lewat [MediaDataSource], tanpa mengunduh seluruh berkas. */
 class RemoteVideoDecoder(
@@ -17,22 +20,25 @@ class RemoteVideoDecoder(
     private val sourceFor: (String) -> RemoteThumbnailSource?
 ) {
     private val calls = AbandonableCalls()
+    private val retries = TimeoutRetries()
 
     suspend fun prepare(request: ThumbnailRequest): PreparedDecode<Thumbnail> {
         val source = request.remoteProviderId?.let(sourceFor)
             ?.takeIf { it.thumbnailSourceId == request.key.source }
             ?: throw ThumbnailTransientException("server tidak terhubung")
-        val thumbnail = source.readForThumbnail(request.key.path) { file ->
-            val reader = RemoteMediaReader(
-                file, request.key.size, headLimit = RemoteVideoLimits.headLimit(request.key.path)
-            )
-            val result = runCatching {
-                calls.run(RemoteVideoLimits.TIMEOUT_MS, reader::abort) { decode(reader) }
+        if (!retries.allow(request.key)) return PreparedDecode { null }
+        val thumbnail = try {
+            source.readForThumbnail(request.key.path) { file ->
+                val reader = RemoteMediaReader(
+                    file, request.key.size, headLimit = RemoteVideoLimits.headLimit(request.key.path)
+                )
+                calls.decodeVideo(reader) { decode(reader) }
             }
-            // Kegagalan baca lebih penting daripada keluhan retriever yang diakibatkannya.
-            reader.failure?.let { throw it }
-            result.getOrThrow()
+        } catch (e: VideoTimeoutException) {
+            if (retries.timedOut(request.key)) throw e
+            return PreparedDecode { null }
         }
+        retries.succeeded(request.key)
         return PreparedDecode { thumbnail }
     }
 

@@ -1,5 +1,6 @@
 package com.wantox86.kangfilex.presentation.ui.components
 
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -140,7 +141,15 @@ fun KangTopBar(
                     )
                     if (networkThumbnails != null) {
                         DropdownMenuItem(
-                            text = { Text("Thumbnail Jaringan") },
+                            text = {
+                                Column {
+                                    Text("Thumbnail Jaringan")
+                                    Text(
+                                        "Foto & video; video memakai lebih banyak data",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                            },
                             trailingIcon = {
                                 Checkbox(checked = networkThumbnails.enabled, onCheckedChange = null)
                             },

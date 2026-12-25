@@ -19,7 +19,7 @@ interface RemoteThumbnailSource {
 }
 
 /** Gagal karena kondisi koneksi, bukan sifat berkas: jangan di-cache sebagai gagal. */
-class ThumbnailTransientException(message: String, cause: Throwable? = null) : java.io.IOException(message, cause)
+open class ThumbnailTransientException(message: String, cause: Throwable? = null) : java.io.IOException(message, cause)
 
 /**
  * Pembaca hemat: hanya blok yang diminta yang diunduh, lalu disimpan sehingga tidak pernah diunduh dua kali.
