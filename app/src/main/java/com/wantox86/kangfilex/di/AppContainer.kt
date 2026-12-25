@@ -1,5 +1,6 @@
 package com.wantox86.kangfilex.di
 
+import android.app.ActivityManager
 import android.content.Context
 import com.wantox86.kangfilex.data.DefaultVfsProviderFactory
 import com.wantox86.kangfilex.data.db.AppDatabase
@@ -14,8 +15,12 @@ import com.wantox86.kangfilex.data.sftp.JschSftpConnector
 import com.wantox86.kangfilex.data.ssh.HostKeyPromptCoordinator
 import com.wantox86.kangfilex.data.ssh.KnownHostStore
 import com.wantox86.kangfilex.data.ssh.RoomKnownHostStore
+import com.wantox86.kangfilex.data.thumbnail.AndroidThumbnailDecoder
+import com.wantox86.kangfilex.data.thumbnail.Thumbnail
 import com.wantox86.kangfilex.data.transfer.FileTransferReportStore
 import com.wantox86.kangfilex.data.transfer.TransferReportStore
+import com.wantox86.kangfilex.domain.thumbnail.ImageDecodeLimits
+import com.wantox86.kangfilex.domain.thumbnail.ThumbnailRepository
 import com.wantox86.kangfilex.domain.vfs.VfsProviderFactory
 import com.wantox86.kangfilex.domain.vfs.VfsProviderRegistry
 import java.io.File
@@ -39,6 +44,23 @@ class AppContainer(context: Context) {
     val transferReportStore: TransferReportStore =
         FileTransferReportStore({ File(appContext.noBackupFilesDir, FileTransferReportStore.FILE_NAME) })
 
+    val thumbnailRepository: ThumbnailRepository<Thumbnail> by lazy {
+        val density = appContext.resources.displayMetrics.density
+        // Sama dengan kotak THUMBNAIL_WIDTH x THUMBNAIL_HEIGHT (56 x 44 dp) di baris daftar.
+        val activityManager = appContext.getSystemService(ActivityManager::class.java)
+        val memory = ActivityManager.MemoryInfo().also { activityManager.getMemoryInfo(it) }
+        val decoder = AndroidThumbnailDecoder(
+            maxWidthPx = (56 * density).toInt(),
+            maxHeightPx = (44 * density).toInt(),
+            bufferBudgetBytes = ImageDecodeLimits.bufferBudget(memory.totalMem, activityManager.isLowRamDevice)
+        )
+        ThumbnailRepository(
+            maxBytes = minOf(Runtime.getRuntime().maxMemory() / 8, THUMBNAIL_CACHE_MAX_BYTES),
+            sizeOf = { it.bitmap?.allocationByteCount?.toLong() ?: 64L },
+            prepare = decoder::prepare
+        )
+    }
+
     val serverRepository: ServerRepository by lazy {
         ServerRepository(database.serverDao(), credentialVault)
     }
@@ -55,6 +77,8 @@ class AppContainer(context: Context) {
     )
 
     companion object {
+        private const val THUMBNAIL_CACHE_MAX_BYTES = 24L * 1024 * 1024
+
         @Volatile
         var instance: AppContainer? = null
 

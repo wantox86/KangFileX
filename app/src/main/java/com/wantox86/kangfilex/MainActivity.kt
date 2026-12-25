@@ -15,6 +15,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
@@ -30,6 +31,7 @@ import com.wantox86.kangfilex.di.AppContainer
 import com.wantox86.kangfilex.domain.open.OpenCache
 import com.wantox86.kangfilex.util.ExternalFileOpener
 import com.wantox86.kangfilex.presentation.ui.DualPaneScreen
+import com.wantox86.kangfilex.presentation.ui.components.LocalThumbnailRepository
 import com.wantox86.kangfilex.presentation.ui.theme.KangFileXTheme
 import com.wantox86.kangfilex.presentation.viewmodel.DualPaneViewModel
 import com.wantox86.kangfilex.service.TransferForegroundService
@@ -111,10 +113,14 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                DualPaneScreen(
-                    viewModel = viewModel,
-                    onRequestStoragePermission = { requestStoragePermission() }
-                )
+                CompositionLocalProvider(
+                    LocalThumbnailRepository provides AppContainer.requireInstance().thumbnailRepository
+                ) {
+                    DualPaneScreen(
+                        viewModel = viewModel,
+                        onRequestStoragePermission = { requestStoragePermission() }
+                    )
+                }
             }
         }
     }
