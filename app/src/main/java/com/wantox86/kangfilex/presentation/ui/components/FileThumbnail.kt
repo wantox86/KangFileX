@@ -49,6 +49,8 @@ val LocalNetworkThumbnails = staticCompositionLocalOf<NetworkThumbnails?> { null
 
 /** Baris yang hanya lewat saat fling tidak sempat membuka berkas di server. */
 private const val NETWORK_SETTLE_MS = 150L
+private const val NETWORK_RETRY_MS = 15_000L
+private const val NETWORK_RETRIES = 3
 
 /** Lazy: coroutine hidup selama baris ada di komposisi, jadi otomatis batal saat baris tergulung. */
 @Composable
@@ -62,6 +64,14 @@ fun rememberThumbnail(request: ThumbnailRequest?): Thumbnail? {
         if (result == null) {
             if (request.remoteProviderId != null) delay(NETWORK_SETTLE_MS)
             result = repository.load(request)
+            // Gagal sementara (tidak masuk cache): baris yang masih terlihat mencoba lagi, terbatas.
+            var retries = 0
+            while (request.remoteProviderId != null && repository.peek(request.key) == null &&
+                retries++ < NETWORK_RETRIES
+            ) {
+                delay(NETWORK_RETRY_MS)
+                result = repository.load(request)
+            }
         }
     }
     return (result as? ThumbnailResult.Ready)?.value
