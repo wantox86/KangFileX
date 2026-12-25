@@ -105,6 +105,8 @@ object ImageHeaderSniffer {
                 if (data.readUnsignedByte() != 0xFF) return JPEG_WORST
                 var marker = data.readUnsignedByte()
                 while (marker == 0xFF) marker = data.readUnsignedByte()
+                // FF 00 bukan marker: libjpeg membuangnya sebagai sampah, jadi "length" sesudahnya tak bisa dipercaya.
+                if (marker == 0x00) return JPEG_WORST
                 if (marker == 0x01 || marker in 0xD0..0xD8) return@repeat
                 val length = data.readUnsignedShort() - 2
                 if (length < 0) return JPEG_WORST
