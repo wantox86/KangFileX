@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -48,12 +49,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.wantox86.kangfilex.R
+import com.wantox86.kangfilex.data.local.LocalVfsProvider
+import com.wantox86.kangfilex.domain.thumbnail.ThumbnailRules
 import com.wantox86.kangfilex.presentation.model.DisplayNames
 import com.wantox86.kangfilex.presentation.model.TreeNodeUiState
 import com.wantox86.kangfilex.presentation.ui.theme.KangColors
 import com.wantox86.kangfilex.util.Formatters
 
 private val INDENT_STEP = 18.dp
+
+/** Di bawah lebar ini resolusi pindah ke baris sendiri agar nama berkas tetap terbaca. */
+private val MIN_WIDTH_FOR_INLINE_RESOLUTION = 260.dp
 
 @Composable
 fun TreeNodeItem(
@@ -110,69 +116,63 @@ fun TreeNodeItem(
             }
         }
 
+    val thumbnailRequest = remember(node.file) {
+        ThumbnailRules.requestFor(node.file, LocalVfsProvider.DEFAULT_PROVIDER_ID)
+    }
+
     Row(
         modifier = baseModifier
             .padding(
                 start = (node.depth * 18 + 6).dp,
                 end = 4.dp,
-                top = 6.dp,
-                bottom = 6.dp
+                top = if (thumbnailRequest == null) 6.dp else 3.dp,
+                bottom = if (thumbnailRequest == null) 6.dp else 3.dp
             ),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // Expand / Collapse indicator
-        Box(
-            modifier = Modifier.size(20.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            when {
-                node.isLoadingChildren -> {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(14.dp),
-                        strokeWidth = 2.dp,
-                        color = KangColors.AccentOrange
-                    )
-                }
-                node.file.isDirectory -> {
-                    Icon(
-                        imageVector = if (node.isExpanded) {
-                            Icons.Default.KeyboardArrowDown
-                        } else {
-                            Icons.AutoMirrored.Filled.KeyboardArrowRight
-                        },
-                        contentDescription = if (node.isExpanded) "Collapse" else "Expand",
-                        tint = if (node.isExpanded) KangColors.AccentOrange else KangColors.TextSecondary,
-                        modifier = Modifier.size(18.dp)
-                    )
+        // Baris media tidak butuh ruang chevron (selalu berkas): thumbnail memakai ruang itu agar teks lega.
+        if (thumbnailRequest == null) {
+            // Expand / Collapse indicator
+            Box(
+                modifier = Modifier.size(20.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                when {
+                    node.isLoadingChildren -> {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp,
+                            color = KangColors.AccentOrange
+                        )
+                    }
+                    node.file.isDirectory -> {
+                        Icon(
+                            imageVector = if (node.isExpanded) {
+                                Icons.Default.KeyboardArrowDown
+                            } else {
+                                Icons.AutoMirrored.Filled.KeyboardArrowRight
+                            },
+                            contentDescription = if (node.isExpanded) "Collapse" else "Expand",
+                            tint = if (node.isExpanded) KangColors.AccentOrange else KangColors.TextSecondary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
             }
+
+            Spacer(modifier = Modifier.width(4.dp))
         }
 
-        Spacer(modifier = Modifier.width(4.dp))
-
-        // Node Icon (+ badge symlink kecil di pojok bawah-akhir; BottomEnd mengikuti arah layout/RTL)
+        // Thumbnail (gambar/video lokal) atau ikon node
         val (icon, iconTint) = remember(node.file.name, node.file.isDirectory, node.isExpanded, node.depth) {
             resolveNodeIcon(node)
         }
-        Box(modifier = Modifier.size(22.dp)) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                tint = iconTint,
-                modifier = Modifier.size(22.dp)
-            )
-            if (node.file.isSymlink) {
-                Icon(
-                    imageVector = Icons.Default.Link,
-                    // Subtitle sudah memuat label (R.string.symlink_label); null agar TalkBack tidak membaca dua kali.
-                    contentDescription = null,
-                    tint = KangColors.AccentOrange,
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .offset(x = 3.dp, y = 3.dp)
-                        .size(12.dp)
-                        .background(KangColors.Surface, RoundedCornerShape(6.dp))
-                )
+        val thumbnail = rememberThumbnail(thumbnailRequest)
+        if (thumbnailRequest == null) {
+            NodeIcon(icon, iconTint, node.file.isSymlink)
+        } else {
+            FileThumbnail(thumbnail, thumbnailRequest.kind) {
+                NodeIcon(icon, iconTint, node.file.isSymlink)
             }
         }
 
@@ -180,14 +180,26 @@ fun TreeNodeItem(
 
         // Name & Metadata subtitle
         Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = DisplayNames.safe(node.file.name),
-                style = MaterialTheme.typography.bodyMedium,
-                fontWeight = if (node.depth == 0 || node.isFocusedTarget) FontWeight.SemiBold else FontWeight.Normal,
-                color = if (node.depth == 0) KangColors.StorageCyan else KangColors.TextPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            val resolution = thumbnail?.let { ThumbnailRules.formatResolution(it.width, it.height) }.orEmpty()
+            if (thumbnailRequest == null) {
+                NodeName(node)
+            } else {
+                BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                    if (maxWidth >= MIN_WIDTH_FOR_INLINE_RESOLUTION) {
+                        Row(verticalAlignment = Alignment.Top) {
+                            NodeName(node, Modifier.weight(1f))
+                            ResolutionText(resolution, Modifier.padding(start = 6.dp))
+                        }
+                    } else {
+                        // Pane sempit: baris sendiri di kanan atas, nama dapat lebar penuh. Teks kosong tetap
+                        // memakan tinggi baris sehingga layout tidak melompat saat resolusi muncul.
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            ResolutionText(resolution, Modifier.align(Alignment.End))
+                            NodeName(node)
+                        }
+                    }
+                }
+            }
             val symlinkLabel = stringResource(R.string.symlink_label)
             val subtitle = remember(node.file, node.depth, symlinkLabel) { buildSubtitle(node, symlinkLabel) }
             if (subtitle.isNotEmpty()) {
@@ -217,6 +229,56 @@ fun TreeNodeItem(
     }
 }
 
+@Composable
+private fun NodeName(node: TreeNodeUiState, modifier: Modifier = Modifier) {
+    Text(
+        text = DisplayNames.safe(node.file.name),
+        style = MaterialTheme.typography.bodyMedium,
+        fontWeight = if (node.depth == 0 || node.isFocusedTarget) FontWeight.SemiBold else FontWeight.Normal,
+        color = if (node.depth == 0) KangColors.StorageCyan else KangColors.TextPrimary,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = modifier
+    )
+}
+
+@Composable
+private fun ResolutionText(resolution: String, modifier: Modifier = Modifier) {
+    Text(
+        text = resolution,
+        style = MaterialTheme.typography.labelSmall,
+        color = KangColors.TextMuted,
+        maxLines = 1,
+        modifier = modifier
+    )
+}
+
+/** Ikon node + badge symlink kecil di pojok bawah-akhir; BottomEnd mengikuti arah layout/RTL. */
+@Composable
+private fun NodeIcon(icon: ImageVector, tint: Color, isSymlink: Boolean) {
+    Box(modifier = Modifier.size(22.dp)) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(22.dp)
+        )
+        if (isSymlink) {
+            Icon(
+                imageVector = Icons.Default.Link,
+                // Subtitle sudah memuat label (R.string.symlink_label); null agar TalkBack tidak membaca dua kali.
+                contentDescription = null,
+                tint = KangColors.AccentOrange,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .offset(x = 3.dp, y = 3.dp)
+                    .size(12.dp)
+                    .background(KangColors.Surface, RoundedCornerShape(6.dp))
+            )
+        }
+    }
+}
+
 private fun resolveNodeIcon(node: TreeNodeUiState): Pair<ImageVector, Color> {
     if (node.depth == 0) {
         val isSd = node.file.name.contains("SD Card", ignoreCase = true)
@@ -228,8 +290,8 @@ private fun resolveNodeIcon(node: TreeNodeUiState): Pair<ImageVector, Color> {
     val ext = node.file.name.substringAfterLast('.', "").lowercase()
     return when (ext) {
         "apk", "aab" -> Icons.Default.Android to KangColors.NetworkGreen
-        "jpg", "jpeg", "png", "webp", "gif", "heic", "bmp" -> Icons.Default.Image to Color(0xFF4DD0E1)
-        "mp4", "mkv", "avi", "mov", "webm" -> Icons.Default.VideoFile to Color(0xFFBA68C8)
+        "jpg", "jpeg", "png", "webp", "gif", "heic", "heif", "bmp" -> Icons.Default.Image to Color(0xFF4DD0E1)
+        "mp4", "mkv", "avi", "mov", "webm", "3gp" -> Icons.Default.VideoFile to Color(0xFFBA68C8)
         "mp3", "wav", "flac", "ogg", "m4a", "aac" -> Icons.Default.AudioFile to Color(0xFFF06292)
         "zip", "rar", "7z", "tar", "gz", "xz" -> Icons.Default.FolderZip to Color(0xFFFFD54F)
         "pdf", "txt", "md", "json", "xml", "log", "csv", "kt", "java" -> Icons.Default.Description to Color(0xFF90CAF9)

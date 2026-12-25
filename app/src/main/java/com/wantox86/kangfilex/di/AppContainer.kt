@@ -14,8 +14,11 @@ import com.wantox86.kangfilex.data.sftp.JschSftpConnector
 import com.wantox86.kangfilex.data.ssh.HostKeyPromptCoordinator
 import com.wantox86.kangfilex.data.ssh.KnownHostStore
 import com.wantox86.kangfilex.data.ssh.RoomKnownHostStore
+import com.wantox86.kangfilex.data.thumbnail.AndroidThumbnailDecoder
+import com.wantox86.kangfilex.data.thumbnail.Thumbnail
 import com.wantox86.kangfilex.data.transfer.FileTransferReportStore
 import com.wantox86.kangfilex.data.transfer.TransferReportStore
+import com.wantox86.kangfilex.domain.thumbnail.ThumbnailRepository
 import com.wantox86.kangfilex.domain.vfs.VfsProviderFactory
 import com.wantox86.kangfilex.domain.vfs.VfsProviderRegistry
 import java.io.File
@@ -39,6 +42,17 @@ class AppContainer(context: Context) {
     val transferReportStore: TransferReportStore =
         FileTransferReportStore({ File(appContext.noBackupFilesDir, FileTransferReportStore.FILE_NAME) })
 
+    val thumbnailRepository: ThumbnailRepository<Thumbnail> by lazy {
+        val density = appContext.resources.displayMetrics.density
+        // Sama dengan kotak THUMBNAIL_WIDTH x THUMBNAIL_HEIGHT (56 x 44 dp) di baris daftar.
+        val decoder = AndroidThumbnailDecoder((56 * density).toInt(), (44 * density).toInt())
+        ThumbnailRepository(
+            maxBytes = minOf(Runtime.getRuntime().maxMemory() / 8, THUMBNAIL_CACHE_MAX_BYTES),
+            sizeOf = { it.bitmap.allocationByteCount.toLong() },
+            decode = decoder::decode
+        )
+    }
+
     val serverRepository: ServerRepository by lazy {
         ServerRepository(database.serverDao(), credentialVault)
     }
@@ -55,6 +69,8 @@ class AppContainer(context: Context) {
     )
 
     companion object {
+        private const val THUMBNAIL_CACHE_MAX_BYTES = 24L * 1024 * 1024
+
         @Volatile
         var instance: AppContainer? = null
 

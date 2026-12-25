@@ -8,4 +8,10 @@ class KangFileXApp : Application() {
         super.onCreate()
         AppContainer.instance = AppContainer(this)
     }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        // Cache thumbnail murah dibangun ulang; lepas begitu app ke background.
+        if (level >= TRIM_MEMORY_BACKGROUND) AppContainer.instance?.thumbnailRepository?.clear()
+    }
 }
