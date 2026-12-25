@@ -94,6 +94,20 @@ class ImageDecodeCostTest {
     }
 
     @Test
+    fun `FF 00 sebelum SOS tidak bisa menyembunyikan SOF progressive di balik SOF0 palsu`() {
+        val yuv420 = listOf(0x22, 0x11, 0x11)
+        val fake = jpeg(0xC0, yuv420, 3).drop(2).toByteArray()
+        val real = jpeg(0xC2, yuv420, 3).drop(2).toByteArray()
+        // Dibaca sebagai segmen ber-length, FF 00 akan melompati SOF2 asli lalu menemukan SOF0+SOS palsu.
+        val crafted = bytes {
+            writeShort(0xFFD8)
+            writeShort(0xFF00); writeShort(2 + real.size); write(real)
+            write(fake)
+        }
+        assertEquals(8.0, sniff(crafted), 0.0)
+    }
+
+    @Test
     fun `WebP lossy sederhana streaming, HEIC GIF dan sampah dianggap buffer penuh`() {
         fun riff(chunk: String) = bytes { writeBytes("RIFF"); writeInt(0); writeBytes("WEBP"); writeBytes(chunk) }
         assertEquals(0.0, sniff(riff("VP8 ")), 0.0)
