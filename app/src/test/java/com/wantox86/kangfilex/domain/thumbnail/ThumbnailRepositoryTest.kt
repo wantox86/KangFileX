@@ -38,6 +38,38 @@ class ThumbnailRepositoryTest {
     )
 
     @Test
+    fun `video antre satu per satu dan tidak menahan gambar`() = runTest {
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val started = mutableListOf<String>()
+        val repo = ThumbnailRepository(
+            maxBytes = 1_000L,
+            sizeOf = { _: String -> 1L },
+            prepare = { request ->
+                started += request.key.path
+                if (request.kind == MediaKind.VIDEO) gate.await()
+                PreparedDecode { request.key.path }
+            },
+            maxConcurrent = 1,
+            dispatcher = StandardTestDispatcher(testScheduler),
+            serialVideo = true
+        )
+        fun video(path: String) = ThumbnailRequest(ThumbnailKey(path, 1L, 1L), MediaKind.VIDEO)
+        val first = launch { repo.load(video("v1")) }
+        launch { repo.load(video("v2")) }
+        launch { repo.load(request("foto")) }
+        runCurrent()
+        assertEquals(listOf("v1", "foto"), started)
+        // Baris video pertama hilang: giliran berikutnya, tanpa meng-cache kegagalan.
+        first.cancel()
+        runCurrent()
+        assertEquals(listOf("v1", "foto", "v2"), started)
+        assertNull(repo.peek(video("v1").key))
+        gate.complete(Unit)
+        advanceUntilIdle()
+        assertEquals(ThumbnailResult.Ready("v2"), repo.peek(video("v2").key))
+    }
+
+    @Test
     fun `hasil di-cache, decode sekali`() = runTest {
         val repo = repository()
         assertNull(repo.peek(request("a").key))

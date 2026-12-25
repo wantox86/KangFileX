@@ -27,6 +27,7 @@ class PreparedDecode<T>(val heavy: Boolean = false, val run: () -> T?)
  *   baru dilepas setelah ia benar-benar selesai sehingga batas konkurensi tetap jujur.
  * - Decode berat ([PreparedDecode.heavy]) tidak pernah berjalan berbarengan; selama antre ia tidak memegang
  *   izin, sehingga berkas kecil tetap dilayani.
+ * - [serialVideo]: video berjalan satu per satu di jalur sendiri, tanpa memegang izin gambar.
  * - Kegagalan ikut di-cache (dibatasi [maxFailures]) agar berkas rusak tidak dicoba berulang saat scroll.
  */
 class ThumbnailRepository<T : Any>(
@@ -35,10 +36,12 @@ class ThumbnailRepository<T : Any>(
     private val prepare: suspend (ThumbnailRequest) -> PreparedDecode<T>,
     maxConcurrent: Int = 2,
     private val maxFailures: Int = 500,
-    private val dispatcher: CoroutineDispatcher = Dispatchers.IO
+    private val dispatcher: CoroutineDispatcher = Dispatchers.IO,
+    serialVideo: Boolean = false
 ) {
     private val permits = Semaphore(maxConcurrent)
     private val heavyLane = Mutex()
+    private val videoLane = if (serialVideo) Mutex() else null
     private val lock = Any()
     private val entries = LinkedHashMap<ThumbnailKey, T>(16, 0.75f, true)
     private val failures = LinkedHashMap<ThumbnailKey, Unit>(16, 0.75f, true)
@@ -52,6 +55,13 @@ class ThumbnailRepository<T : Any>(
 
     suspend fun load(request: ThumbnailRequest): ThumbnailResult<T> {
         peek(request.key)?.let { return it }
+        if (videoLane != null && request.kind == MediaKind.VIDEO) {
+            return videoLane.withLock {
+                peek(request.key) ?: withContext(dispatcher) {
+                    checkNotNull(attempt(request) { store(request.key, prepare(request).run()) })
+                }
+            }
+        }
         var heavy: PreparedDecode<T>? = null
         val result = permits.withPermit {
             // Pane lain bisa sudah men-decode berkas yang sama selagi antre.
