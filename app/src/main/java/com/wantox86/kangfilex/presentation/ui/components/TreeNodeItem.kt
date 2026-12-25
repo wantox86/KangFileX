@@ -166,7 +166,7 @@ fun TreeNodeItem(
             Spacer(modifier = Modifier.width(4.dp))
         }
 
-        // Thumbnail (gambar/video lokal, gambar SMB) atau ikon node
+        // Thumbnail (gambar/video lokal, gambar/video SMB) atau ikon node
         val (icon, iconTint) = remember(node.file.name, node.file.isDirectory, node.isExpanded, node.depth) {
             resolveNodeIcon(node)
         }
