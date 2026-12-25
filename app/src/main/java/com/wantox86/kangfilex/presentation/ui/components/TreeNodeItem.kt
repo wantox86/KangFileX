@@ -116,8 +116,11 @@ fun TreeNodeItem(
             }
         }
 
-    val thumbnailRequest = remember(node.file) {
+    val network = LocalNetworkThumbnails.current
+    val thumbnailRequest = remember(node.file, network) {
         ThumbnailRules.requestFor(node.file, LocalVfsProvider.DEFAULT_PROVIDER_ID)
+            ?: network?.takeIf { it.enabled }?.sourceIdFor?.invoke(node.file.providerId)
+                ?.let { ThumbnailRules.remoteRequestFor(node.file, it) }
     }
 
     Row(
@@ -163,7 +166,7 @@ fun TreeNodeItem(
             Spacer(modifier = Modifier.width(4.dp))
         }
 
-        // Thumbnail (gambar/video lokal) atau ikon node
+        // Thumbnail (gambar/video lokal, gambar SMB) atau ikon node
         val (icon, iconTint) = remember(node.file.name, node.file.isDirectory, node.isExpanded, node.depth) {
             resolveNodeIcon(node)
         }

@@ -5,9 +5,20 @@ import com.wantox86.kangfilex.domain.model.VfsFile
 enum class MediaKind { IMAGE, VIDEO }
 
 /** Kunci cache: berkas yang ditimpa (ukuran/mtime berubah) otomatis dianggap berkas baru. */
-data class ThumbnailKey(val path: String, val size: Long, val lastModified: Long)
+data class ThumbnailKey(
+    val path: String,
+    val size: Long,
+    val lastModified: Long,
+    /** Server + share untuk berkas jaringan; kosong = lokal. */
+    val source: String = ""
+)
 
-data class ThumbnailRequest(val key: ThumbnailKey, val kind: MediaKind)
+data class ThumbnailRequest(
+    val key: ThumbnailKey,
+    val kind: MediaKind,
+    /** `null` = berkas lokal. */
+    val remoteProviderId: String? = null
+)
 
 object ThumbnailRules {
     private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "gif", "heic", "heif")
@@ -21,13 +32,24 @@ object ThumbnailRules {
         }
 
     /**
-     * `null` = tampilkan ikon biasa. Hanya berkas LOKAL: thumbnail remote berarti mengunduh, yang tidak boleh
-     * terjadi diam-diam.
+     * `null` = tampilkan ikon biasa. Hanya berkas LOKAL; berkas jaringan lewat [remoteRequestFor].
      */
     fun requestFor(file: VfsFile, localProviderId: String): ThumbnailRequest? {
         if (file.providerId != localProviderId || file.isDirectory || file.size < 0L) return null
         val kind = mediaKind(file.name) ?: return null
         return ThumbnailRequest(ThumbnailKey(file.path, file.size, file.lastModified), kind)
+    }
+
+    /** Jaringan: hanya gambar, bukan symlink; non-JPEG besar tidak dibuka sama sekali. */
+    fun remoteRequestFor(file: VfsFile, sourceId: String): ThumbnailRequest? {
+        if (file.isDirectory || file.isSymlink || file.size <= 0L) return null
+        if (mediaKind(file.name) != MediaKind.IMAGE) return null
+        if (!RemoteImageRules.isJpegName(file.name) && !RemoteImageRules.canDownloadFully(file.size)) return null
+        return ThumbnailRequest(
+            ThumbnailKey(file.path, file.size, file.lastModified, sourceId),
+            MediaKind.IMAGE,
+            file.providerId
+        )
     }
 
     fun formatResolution(width: Int, height: Int): String =
