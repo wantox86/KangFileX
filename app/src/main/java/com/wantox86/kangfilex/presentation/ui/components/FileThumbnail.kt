@@ -60,11 +60,12 @@ fun FileThumbnail(
         modifier = modifier.size(THUMBNAIL_WIDTH, THUMBNAIL_HEIGHT),
         contentAlignment = Alignment.Center
     ) {
-        if (thumbnail == null) {
+        val bitmap = thumbnail?.bitmap
+        if (bitmap == null) {
             fallback()
         } else {
             Image(
-                bitmap = remember(thumbnail) { thumbnail.bitmap.asImageBitmap() },
+                bitmap = remember(bitmap) { bitmap.asImageBitmap() },
                 contentDescription = null,
                 contentScale = ContentScale.Fit,
                 modifier = Modifier

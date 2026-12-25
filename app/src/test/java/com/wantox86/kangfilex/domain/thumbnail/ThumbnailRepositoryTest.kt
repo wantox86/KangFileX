@@ -28,7 +28,10 @@ class ThumbnailRepositoryTest {
     ) = ThumbnailRepository(
         maxBytes = maxBytes,
         sizeOf = { _: String -> 40L },
-        decode = { decoded += it.key.path; decode(it.key.path) },
+        prepare = { request ->
+            val path = request.key.path
+            PreparedDecode(heavy = path.startsWith("big")) { decoded += path; decode(path) }
+        },
         maxConcurrent = 1,
         maxFailures = maxFailures,
         dispatcher = dispatcher
@@ -111,6 +114,50 @@ class ThumbnailRepositoryTest {
         assertEquals(listOf("a"), decoded)
         // Izin tidak bocor.
         assertEquals(ThumbnailResult.Ready("c"), repo.load(request("c")))
+    }
+
+    @Test
+    fun `decode berat antre satu per satu dan berkas kecil tetap dilayani`() = runTest {
+        val held = ArrayDeque<Pair<String, Runnable>>()
+        val started = mutableListOf<String>()
+        var label = ""
+        var holdRun = false
+        // Menahan coroutine yang baru masuk ke tahap decode berat.
+        val manual = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                if (holdRun) held.add(label to block) else block.run()
+            }
+        }
+        val repo = ThumbnailRepository(
+            maxBytes = 1000L,
+            sizeOf = { _: String -> 1L },
+            prepare = { request ->
+                val path = request.key.path
+                started += path
+                if (path.startsWith("big")) { label = path; holdRun = true }
+                PreparedDecode(heavy = path.startsWith("big")) { decoded += path; path }
+            },
+            maxConcurrent = 2,
+            dispatcher = manual
+        )
+        launch { repo.load(request("big1")) }
+        runCurrent()
+        assertEquals(1, held.size) // big1 tertahan tepat sebelum decode
+        holdRun = false
+        launch { repo.load(request("big2")) }
+        runCurrent()
+        holdRun = false
+        launch { repo.load(request("small")) }
+        advanceUntilIdle()
+        val beforeRelease = decoded.toList()
+        // Lepas semua yang tertahan sebelum assert, agar regresi gagal (bukan menggantung).
+        holdRun = false
+        while (held.isNotEmpty()) {
+            held.removeFirst().second.run()
+            advanceUntilIdle()
+        }
+        assertEquals(listOf("small"), beforeRelease) // big2 menunggu big1, small tidak terhalang
+        assertEquals(listOf("small", "big1", "big2"), decoded)
     }
 
     @Test

@@ -207,7 +207,8 @@ fun TreeNodeItem(
                     text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = KangColors.TextSecondary,
-                    maxLines = 1,
+                    // Baris media lebih sempit: di font besar tanggal turun baris, tidak dipotong.
+                    maxLines = if (thumbnailRequest == null) 1 else 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }
