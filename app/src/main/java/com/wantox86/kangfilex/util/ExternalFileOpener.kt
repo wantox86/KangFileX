@@ -20,12 +20,14 @@ object ExternalFileOpener {
     private fun authority(context: Context) = "${context.packageName}.fileprovider"
 
     fun open(context: Context, request: OpenRequest): OpenLaunchResult {
-        val uri = try {
+        val uri = request.streamUri?.let(android.net.Uri::parse) ?: try {
             FileProvider.getUriForFile(context, authority(context), File(request.path))
         } catch (_: IllegalArgumentException) {
             return OpenLaunchResult.FAILED
         }
-        OpenCache(File(context.cacheDir, OpenCache.DIR_NAME)).touch(File(request.path))
+        if (request.streamUri == null) {
+            OpenCache(File(context.cacheDir, OpenCache.DIR_NAME)).touch(File(request.path))
+        }
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, request.mime)
             clipData = ClipData.newRawUri(request.displayName, uri)

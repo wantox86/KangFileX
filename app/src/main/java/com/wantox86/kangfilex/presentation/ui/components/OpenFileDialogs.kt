@@ -21,7 +21,9 @@ fun OpenFileDialogHost(
     onConfirmLarge: () -> Unit,
     onCancelDownload: () -> Unit,
     onShare: (OpenFileUiState.NoApp) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onStream: () -> Unit = {},
+    onStreamDownload: () -> Unit = {}
 ) {
     when (state) {
         null -> Unit
@@ -36,6 +38,15 @@ fun OpenFileDialogHost(
             },
             confirmButton = { TextButton(onClick = onConfirmLarge) { Text("Unduh & Buka") } },
             dismissButton = { TextButton(onClick = onDismiss) { Text("Batal") } }
+        )
+        is OpenFileUiState.ChooseStream -> AlertDialog(
+            onDismissRequest = onDismiss,
+            title = { Text("Buka video") },
+            text = {
+                Text("${state.file.name} (${Formatters.formatFileSize(state.file.size)})")
+            },
+            confirmButton = { TextButton(onClick = onStream) { Text("Putar langsung") } },
+            dismissButton = { TextButton(onClick = onStreamDownload) { Text("Unduh dulu") } }
         )
         is OpenFileUiState.Downloading -> AlertDialog(
             onDismissRequest = {},

@@ -3,6 +3,7 @@ package com.wantox86.kangfilex.data.smb
 import com.wantox86.kangfilex.domain.model.ServerConfig
 import com.wantox86.kangfilex.domain.model.VfsFile
 import com.wantox86.kangfilex.domain.model.displayUri
+import com.wantox86.kangfilex.domain.stream.RemoteStreamSource
 import com.wantox86.kangfilex.domain.thumbnail.RemoteFile
 import com.wantox86.kangfilex.domain.thumbnail.RemoteThumbnailSource
 import com.wantox86.kangfilex.domain.thumbnail.ThumbnailTransientException
@@ -30,8 +31,41 @@ class SmbVfsProvider(
     @Volatile private var secret: String?,
     private val connector: SmbSessionConnector = SmbjSessionConnector(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    thumbnailConnector: SmbThumbnailConnector = SmbjThumbnailConnector()
-) : VfsProvider, RemoteThumbnailSource {
+    thumbnailConnector: SmbThumbnailConnector = SmbjThumbnailConnector(),
+    private val streamConnector: SmbThumbnailConnector = SmbjThumbnailConnector(soTimeoutSeconds = 0)
+) : VfsProvider, RemoteThumbnailSource, RemoteStreamSource {
+
+    private val streams = java.util.Collections.synchronizedSet(HashSet<SmbThumbnailSession>())
+
+    /** Koneksi baru per stream, terpisah dari transfer dan thumbnail; [RemoteFile.close] menutup koneksinya. */
+    override fun openStream(path: String): RemoteFile {
+        ensureOpen()
+        val relPath = toRelativePath(path)
+        require(relPath.isNotEmpty()) { "Path tidak valid" }
+        val session = streamConnector.connect(config, secret)
+        val file = try {
+            session.open(relPath)
+        } catch (e: Exception) {
+            runCatching { session.close() }
+            throw e
+        }
+        streams.add(session)
+        if (closed.get()) {
+            streams.remove(session)
+            runCatching { session.close() }
+            throw IOException("Koneksi server sudah ditutup")
+        }
+        return object : RemoteFile {
+            override fun read(fileOffset: Long, buffer: ByteArray, offset: Int, length: Int): Int =
+                file.read(fileOffset, buffer, offset, length)
+
+            // Tutup koneksinya langsung: close handle bisa menunggu server yang mati.
+            override fun close() {
+                streams.remove(session)
+                session.close()
+            }
+        }
+    }
 
     override val providerId: String = config.id
 
@@ -80,6 +114,10 @@ class SmbVfsProvider(
     override suspend fun disconnect() {
         closed.set(true)
         thumbnails.close()
+        val openStreams = synchronized(streams) { streams.toList().also { streams.clear() } }
+        if (openStreams.isNotEmpty()) {
+            kotlin.concurrent.thread(isDaemon = true) { openStreams.forEach { runCatching { it.close() } } }
+        }
         withContext(ioDispatcher) {
             sessionMutex.withLock {
                 val old = currentSession

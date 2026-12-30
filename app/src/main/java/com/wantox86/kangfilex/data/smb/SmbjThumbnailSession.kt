@@ -19,14 +19,17 @@ import java.util.concurrent.TimeUnit
 import javax.net.SocketFactory
 
 /** Timeout lebih pendek dari sesi utama: thumbnail boleh gagal, tidak boleh mengantre lama. */
-class SmbjThumbnailConnector : SmbThumbnailConnector {
+class SmbjThumbnailConnector(
+    /** 0 = tanpa batas idle (streaming: player yang di-pause tidak boleh memutus koneksi). */
+    private val soTimeoutSeconds: Long = SO_TIMEOUT_SECONDS
+) : SmbThumbnailConnector {
 
     override fun connect(config: ServerConfig, secret: String?): SmbThumbnailSession {
         var stage = SmbConnectStage.CONNECT
         val client = SMBClient(
             SmbConfig.builder()
                 .withTimeout(IO_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-                .withSoTimeout(SO_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+                .withSoTimeout(soTimeoutSeconds, TimeUnit.SECONDS)
                 .withMultiProtocolNegotiate(true)
                 .withSocketFactory(ConnectTimeoutSocketFactory(CONNECT_TIMEOUT_MS))
                 .build()

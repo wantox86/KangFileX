@@ -264,7 +264,9 @@ fun DualPaneScreen(
                 viewModel.onOpenShareFailed(noApp.request)
             }
         },
-        onDismiss = viewModel::onOpenDialogDismiss
+        onDismiss = viewModel::onOpenDialogDismiss,
+        onStream = viewModel::onOpenStream,
+        onStreamDownload = viewModel::onOpenStreamDownload
     )
 
     uiState.serverForm?.let { formState ->

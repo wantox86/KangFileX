@@ -8,7 +8,9 @@ import java.io.File
 data class OpenRequest(
     val path: String,
     val displayName: String,
-    val mime: String
+    val mime: String,
+    /** Terisi = putar langsung dari server lewat [path] yang tidak dipakai. */
+    val streamUri: String? = null
 ) {
     val extension: String get() = MimeResolver.extensionOf(displayName)
 }

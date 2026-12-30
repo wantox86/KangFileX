@@ -7,6 +7,9 @@ import com.wantox86.kangfilex.domain.open.OpenRequest
 sealed interface OpenFileUiState {
     data class ConfirmLarge(val file: VfsFile) : OpenFileUiState
 
+    /** Video di server yang bisa di-stream (KF-45): putar langsung atau unduh dulu. */
+    data class ChooseStream(val file: VfsFile) : OpenFileUiState
+
     /** [totalBytes] < 0 = ukuran tak diketahui (progres tak tentu). */
     data class Downloading(val fileName: String, val bytesDone: Long, val totalBytes: Long) : OpenFileUiState
 

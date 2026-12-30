@@ -1,5 +1,8 @@
 package com.wantox86.kangfilex.presentation.viewmodel
 
+import com.wantox86.kangfilex.domain.thumbnail.ThumbnailRules
+import com.wantox86.kangfilex.domain.thumbnail.MediaKind
+import com.wantox86.kangfilex.domain.stream.RemoteStreamSource
 import com.wantox86.kangfilex.presentation.model.DisplayNames
 import com.wantox86.kangfilex.presentation.model.ServerTestState
 import com.wantox86.kangfilex.data.net.DiscoveredSmbServer
@@ -122,6 +125,8 @@ class DualPaneViewModel(
     private val providerFactory: VfsProviderFactory? = null,
     private val hostKeyCoordinator: HostKeyPromptCoordinator? = null,
     private val knownHostStore: KnownHostStore? = null,
+    /** KF-45: URI stream untuk video di server, `null` = sumber tidak mendukung. */
+    private val createStreamUri: ((VfsProvider, VfsFile, String) -> String?)? = null,
     private val openCache: OpenCache? = null,
     /** Root penyimpanan utama yang dicakup FileProvider; file lokal di bawahnya dibuka langsung. */
     private val primaryStorageRoot: String? = null,
@@ -295,6 +300,17 @@ class DualPaneViewModel(
 
     private fun requestOpen(file: VfsFile) {
         if (_uiState.value.openFile != null || _uiState.value.pendingLaunch != null) return
+        if (createStreamUri != null && file.size > 0L &&
+            ThumbnailRules.mediaKind(file.name) == MediaKind.VIDEO &&
+            providerRegistry?.findProvider(file.providerId) is RemoteStreamSource
+        ) {
+            _uiState.update { it.copy(openFile = OpenFileUiState.ChooseStream(file)) }
+            return
+        }
+        requestOpenByCopy(file)
+    }
+
+    private fun requestOpenByCopy(file: VfsFile) {
         val plan = OpenPlanner.plan(file, vfsProvider.providerId, primaryStorageRoot, largeFileThreshold)
         when (plan) {
             OpenPlan.DirectLocal -> _uiState.update {
@@ -307,6 +323,29 @@ class DualPaneViewModel(
                     startOpenDownload(file)
                 }
         }
+    }
+
+    private var streamFile: VfsFile? = null
+
+    fun onOpenStream() {
+        val pending = _uiState.value.openFile as? OpenFileUiState.ChooseStream ?: return
+        val file = pending.file
+        val mime = MimeResolver.resolve(file.name, mimeLookup)
+        val provider = providerRegistry?.findProvider(file.providerId)
+        val uri = provider?.let { createStreamUri?.invoke(it, file, mime) }
+        _uiState.update { it.copy(openFile = null) }
+        if (uri == null) {
+            requestOpenByCopy(file)
+            return
+        }
+        streamFile = file
+        _uiState.update { it.copy(pendingLaunch = OpenRequest("", file.name, mime, uri)) }
+    }
+
+    fun onOpenStreamDownload() {
+        val pending = _uiState.value.openFile as? OpenFileUiState.ChooseStream ?: return
+        _uiState.update { it.copy(openFile = null) }
+        startOpenDownload(pending.file)
     }
 
     fun onOpenLargeConfirm() {
@@ -329,6 +368,12 @@ class DualPaneViewModel(
     }
 
     fun onOpenLaunchResult(request: OpenRequest, result: OpenLaunchResult) {
+        if (request.streamUri != null && result != OpenLaunchResult.LAUNCHED) {
+            // Player tidak menerima stream: kembali ke jalur unduh.
+            _uiState.update { if (it.pendingLaunch == request) it.copy(pendingLaunch = null) else it }
+            streamFile?.let(::requestOpenByCopy)
+            return
+        }
         _uiState.update {
             if (it.pendingLaunch != request) it
             else it.copy(
@@ -1703,7 +1748,8 @@ class DualPaneViewModel(
         private val primaryStorageRoot: String? = null,
         private val mimeLookup: (String) -> String? = { null },
         private val smbDiscovery: SmbDiscovery? = null,
-        private val smbShareLister: SmbShareLister? = null
+        private val smbShareLister: SmbShareLister? = null,
+        private val createStreamUri: ((VfsProvider, VfsFile, String) -> String?)? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1721,7 +1767,8 @@ class DualPaneViewModel(
                 primaryStorageRoot = primaryStorageRoot,
                 mimeLookup = mimeLookup,
                 smbDiscovery = smbDiscovery,
-                smbShareLister = smbShareLister
+                smbShareLister = smbShareLister,
+                createStreamUri = createStreamUri
             ) as T
         }
     }

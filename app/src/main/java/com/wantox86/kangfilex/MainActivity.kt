@@ -36,10 +36,12 @@ import com.wantox86.kangfilex.data.transfer.TransferQueueManager
 import com.wantox86.kangfilex.di.AppContainer
 import com.wantox86.kangfilex.domain.open.OpenCache
 import com.wantox86.kangfilex.util.ExternalFileOpener
+import com.wantox86.kangfilex.util.SmbStreamProvider
 import com.wantox86.kangfilex.presentation.ui.DualPaneScreen
 import com.wantox86.kangfilex.presentation.ui.components.LocalThumbnailRepository
 import com.wantox86.kangfilex.presentation.ui.theme.KangFileXTheme
 import com.wantox86.kangfilex.presentation.viewmodel.DualPaneViewModel
+import com.wantox86.kangfilex.service.StreamKeepAliveService
 import com.wantox86.kangfilex.service.TransferForegroundService
 import com.wantox86.kangfilex.service.TransferNotificationIntents
 
@@ -60,6 +62,12 @@ class MainActivity : ComponentActivity() {
             openCache = OpenCache(java.io.File(cacheDir, OpenCache.DIR_NAME)),
             primaryStorageRoot = Environment.getExternalStorageDirectory().path,
             mimeLookup = ExternalFileOpener::mimeFromExtension,
+            createStreamUri = { _, file, mime ->
+                val uri = SmbStreamProvider.register(applicationContext, file.providerId, file.path, file.name, file.size, mime)
+                // Dimulai selagi app masih di depan (FGS tidak boleh dimulai dari background).
+                StreamKeepAliveService.start(applicationContext)
+                uri.toString()
+            },
             smbDiscovery = AndroidSmbDiscovery(applicationContext),
             smbShareLister = SmbjShareLister()
         )
