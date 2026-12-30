@@ -21,6 +21,9 @@ import com.wantox86.kangfilex.data.thumbnail.RemoteVideoDecoder
 import com.wantox86.kangfilex.data.thumbnail.Thumbnail
 import com.wantox86.kangfilex.data.transfer.FileTransferReportStore
 import com.wantox86.kangfilex.data.transfer.TransferReportStore
+import com.wantox86.kangfilex.domain.stream.ReadAheadReader
+import com.wantox86.kangfilex.domain.stream.StreamHub
+import com.wantox86.kangfilex.domain.stream.StreamPreference
 import com.wantox86.kangfilex.domain.thumbnail.ImageDecodeLimits
 import com.wantox86.kangfilex.domain.thumbnail.MediaKind
 import com.wantox86.kangfilex.domain.thumbnail.RemoteThumbnailSource
@@ -109,6 +112,22 @@ class AppContainer(context: Context) {
         _networkThumbnailsEnabled.value = enabled
     }
 
+    val streamPreference: StreamPreference = object : StreamPreference {
+        private val state by lazy { MutableStateFlow(preferences.getBoolean(KEY_ALWAYS_STREAM, false)) }
+        override val alwaysStream: StateFlow<Boolean> get() = state
+
+        override fun setAlwaysStream(value: Boolean) {
+            preferences.edit().putBoolean(KEY_ALWAYS_STREAM, value).apply()
+            state.value = value
+        }
+    }
+
+    val streamHub: StreamHub by lazy {
+        // Cache semua stream dibatasi seperempat heap, maksimal 48 MiB.
+        val budget = minOf(Runtime.getRuntime().maxMemory() / 4, STREAM_CACHE_MAX_BYTES)
+        StreamHub(budgetBlocks = (budget / ReadAheadReader.DEFAULT_BLOCK_SIZE).toInt())
+    }
+
     val serverRepository: ServerRepository by lazy {
         ServerRepository(database.serverDao(), credentialVault)
     }
@@ -127,6 +146,8 @@ class AppContainer(context: Context) {
     companion object {
         private const val THUMBNAIL_CACHE_MAX_BYTES = 24L * 1024 * 1024
         private const val KEY_NETWORK_THUMBNAILS = "network_thumbnails"
+        private const val KEY_ALWAYS_STREAM = "always_stream_video"
+        private const val STREAM_CACHE_MAX_BYTES = 48L * 1024 * 1024
 
         @Volatile
         var instance: AppContainer? = null

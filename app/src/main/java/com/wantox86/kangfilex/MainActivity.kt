@@ -35,6 +35,8 @@ import com.wantox86.kangfilex.data.smb.SmbjShareLister
 import com.wantox86.kangfilex.data.transfer.TransferQueueManager
 import com.wantox86.kangfilex.di.AppContainer
 import com.wantox86.kangfilex.domain.open.OpenCache
+import com.wantox86.kangfilex.domain.stream.HubStreamGateway
+import com.wantox86.kangfilex.util.SmbStreamProvider
 import com.wantox86.kangfilex.util.ExternalFileOpener
 import com.wantox86.kangfilex.presentation.ui.DualPaneScreen
 import com.wantox86.kangfilex.presentation.ui.components.LocalThumbnailRepository
@@ -61,7 +63,14 @@ class MainActivity : ComponentActivity() {
             primaryStorageRoot = Environment.getExternalStorageDirectory().path,
             mimeLookup = ExternalFileOpener::mimeFromExtension,
             smbDiscovery = AndroidSmbDiscovery(applicationContext),
-            smbShareLister = SmbjShareLister()
+            smbShareLister = SmbjShareLister(),
+            streamGateway = HubStreamGateway(
+                hub = container.streamHub,
+                registry = container.providerRegistry,
+                preference = container.streamPreference,
+                uriFor = { token, name -> SmbStreamProvider.uriFor(packageName, token, name) }
+            ),
+            onStreamStarting = { ensureNotificationPermission() }
         )
     }
 
@@ -78,6 +87,11 @@ class MainActivity : ComponentActivity() {
     }
 
     fun ensureNotificationPermissionAndStartService() {
+        ensureNotificationPermission()
+        TransferForegroundService.start(this)
+    }
+
+    private fun ensureNotificationPermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
                 this,
@@ -87,7 +101,6 @@ class MainActivity : ComponentActivity() {
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
-        TransferForegroundService.start(this)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {

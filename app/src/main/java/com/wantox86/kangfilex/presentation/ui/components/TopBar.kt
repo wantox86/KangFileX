@@ -48,7 +48,9 @@ fun KangTopBar(
     onRefreshBothClick: () -> Unit,
     onCollapseAllClick: () -> Unit,
     onAboutClick: () -> Unit,
-    onKnownHostsClick: () -> Unit = {}
+    onKnownHostsClick: () -> Unit = {},
+    alwaysStream: Boolean? = null,
+    onAlwaysStreamChange: (Boolean) -> Unit = {}
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     val networkThumbnails = LocalNetworkThumbnails.current
@@ -156,6 +158,24 @@ fun KangTopBar(
                             onClick = {
                                 menuExpanded = false
                                 networkThumbnails.onEnabledChange(!networkThumbnails.enabled)
+                            }
+                        )
+                    }
+                    if (alwaysStream != null) {
+                        DropdownMenuItem(
+                            text = {
+                                Column {
+                                    Text("Selalu Putar Langsung")
+                                    Text(
+                                        "Video server diputar tanpa bertanya",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                            },
+                            trailingIcon = { Checkbox(checked = alwaysStream, onCheckedChange = null) },
+                            onClick = {
+                                menuExpanded = false
+                                onAlwaysStreamChange(!alwaysStream)
                             }
                         )
                     }
