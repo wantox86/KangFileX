@@ -40,14 +40,18 @@ object ThumbnailRules {
         return ThumbnailRequest(ThumbnailKey(file.path, file.size, file.lastModified), kind)
     }
 
-    /** Jaringan: hanya gambar, bukan symlink; non-JPEG besar tidak dibuka sama sekali. */
+    /** Jaringan: gambar dan video, bukan symlink; gambar non-JPEG besar tidak dibuka sama sekali. */
     fun remoteRequestFor(file: VfsFile, sourceId: String): ThumbnailRequest? {
         if (file.isDirectory || file.isSymlink || file.size <= 0L) return null
-        if (mediaKind(file.name) != MediaKind.IMAGE) return null
-        if (!RemoteImageRules.isJpegName(file.name) && !RemoteImageRules.canDownloadFully(file.size)) return null
+        val kind = mediaKind(file.name) ?: return null
+        if (kind == MediaKind.IMAGE && !RemoteImageRules.isJpegName(file.name) &&
+            !RemoteImageRules.canDownloadFully(file.size)
+        ) {
+            return null
+        }
         return ThumbnailRequest(
             ThumbnailKey(file.path, file.size, file.lastModified, sourceId),
-            MediaKind.IMAGE,
+            kind,
             file.providerId
         )
     }

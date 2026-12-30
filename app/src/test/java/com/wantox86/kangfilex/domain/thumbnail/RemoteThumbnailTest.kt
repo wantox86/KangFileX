@@ -186,8 +186,12 @@ class RemoteRequestRulesTest {
     }
 
     @Test
-    fun `video symlink dan bukan gambar diabaikan, sumber masuk kunci`() {
-        assertNull(ThumbnailRules.remoteRequestFor(file("a.mp4", 10), "x"))
+    fun `video diterima tanpa batas ukuran, symlink dan bukan media diabaikan, sumber masuk kunci`() {
+        listOf("a.mp4", "a.MKV", "a.webm", "a.3gp", "a.mov").forEach {
+            assertEquals(MediaKind.VIDEO, ThumbnailRules.remoteRequestFor(file(it, 5L shl 30), "x")!!.kind)
+        }
+        assertNull(ThumbnailRules.remoteRequestFor(file("a.mp4", 0), "x"))
+        assertNull(ThumbnailRules.remoteRequestFor(file("a.mp4", 10, symlink = true), "x"))
         assertNull(ThumbnailRules.remoteRequestFor(file("a.txt", 10), "x"))
         assertNull(ThumbnailRules.remoteRequestFor(file("a.jpg", 10, symlink = true), "x"))
         assertEquals("x", ThumbnailRules.remoteRequestFor(file("a.jpg", 10), "x")!!.key.source)

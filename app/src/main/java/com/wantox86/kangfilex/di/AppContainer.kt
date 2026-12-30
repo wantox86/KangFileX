@@ -17,10 +17,12 @@ import com.wantox86.kangfilex.data.ssh.KnownHostStore
 import com.wantox86.kangfilex.data.ssh.RoomKnownHostStore
 import com.wantox86.kangfilex.data.thumbnail.AndroidThumbnailDecoder
 import com.wantox86.kangfilex.data.thumbnail.RemoteThumbnailDecoder
+import com.wantox86.kangfilex.data.thumbnail.RemoteVideoDecoder
 import com.wantox86.kangfilex.data.thumbnail.Thumbnail
 import com.wantox86.kangfilex.data.transfer.FileTransferReportStore
 import com.wantox86.kangfilex.data.transfer.TransferReportStore
 import com.wantox86.kangfilex.domain.thumbnail.ImageDecodeLimits
+import com.wantox86.kangfilex.domain.thumbnail.MediaKind
 import com.wantox86.kangfilex.domain.thumbnail.RemoteThumbnailSource
 import com.wantox86.kangfilex.domain.thumbnail.ThumbnailRepository
 import com.wantox86.kangfilex.domain.vfs.VfsProviderFactory
@@ -77,13 +79,21 @@ class AppContainer(context: Context) {
             bufferBudgetBytes = ImageDecodeLimits.bufferBudget(memory.totalMem, activityManager.isLowRamDevice),
             sourceFor = { providerRegistry.findProvider(it) as? RemoteThumbnailSource }
         )
+        val videoDecoder = RemoteVideoDecoder(
+            maxWidthPx = (56 * density).toInt(),
+            maxHeightPx = (44 * density).toInt(),
+            sourceFor = { providerRegistry.findProvider(it) as? RemoteThumbnailSource }
+        )
         ThumbnailRepository(
             maxBytes = minOf(Runtime.getRuntime().maxMemory() / 16, THUMBNAIL_CACHE_MAX_BYTES / 2),
             sizeOf = { it.bitmap?.allocationByteCount?.toLong() ?: 64L },
-            prepare = decoder::prepare,
+            prepare = { request ->
+                if (request.kind == MediaKind.VIDEO) videoDecoder.prepare(request) else decoder.prepare(request)
+            },
             maxConcurrent = 2,
+            serialVideo = true,
             // Utas sendiri agar baca yang macet tidak menghabiskan Dispatchers.IO milik transfer.
-            dispatcher = Dispatchers.IO.limitedParallelism(2)
+            dispatcher = Dispatchers.IO.limitedParallelism(3)
         )
     }
 
