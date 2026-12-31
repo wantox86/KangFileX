@@ -10,6 +10,7 @@ Spesifikasi lengkap ada di [docs/SPEC.md](docs/SPEC.md) dan rencana detail Phase
   - **Landscape / Tablet**: Side-by-side `Pane Kiri (45%) | Center Action Bar (10%) | Pane Kanan (45%)`.
 - **Inline Tree-View Explorer**: Expand/collapse folder secara inline dengan garis hierarki, indentasi kedalaman, highlight border oranye untuk folder tujuan aktif, dan checkbox 1 sentuhan di sisi kanan untuk multi-select.
 - **Breadcrumb & Storage Header**: Breadcrumb horizontal clickable + info kapasitas penyimpanan (`StatFs`) dan jumlah subfolder/file.
+- **Putar Video SMB Langsung**: video di server SMB bisa diputar di player lain tanpa unduh penuh (bisa di-seek); FTP/SFTP tetap unduh dulu.
 - **Abstraksi VFS (Virtual File System)**: Interface seragam `VfsProvider` untuk Local Storage, SMB, FTP/FTPS, dan SSH/SFTP.
 
 ## Roadmap 4 Phase (MVP)

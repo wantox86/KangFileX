@@ -44,16 +44,23 @@ import com.wantox86.kangfilex.presentation.ui.theme.KangFileXTheme
 import com.wantox86.kangfilex.presentation.viewmodel.DualPaneViewModel
 import com.wantox86.kangfilex.service.TransferForegroundService
 import com.wantox86.kangfilex.service.TransferNotificationIntents
+import java.lang.ref.WeakReference
 
 class MainActivity : ComponentActivity() {
 
     private val viewModel: DualPaneViewModel by viewModels {
         val container = AppContainer.requireInstance()
+        // ViewModel hidup lebih lama dari Activity: lambda di bawah tidak boleh memegang instance ini.
+        val appContext = applicationContext
+        val appPackage = packageName
         DualPaneViewModel.Factory(
             storageVolumeProvider = StorageVolumeDetector(applicationContext),
             vfsProvider = container.providerRegistry.getProvider(LocalVfsProvider.DEFAULT_PROVIDER_ID),
             transferQueueManager = TransferQueueManager.getInstance(),
-            startTransferService = { ensureNotificationPermissionAndStartService() },
+            startTransferService = {
+                current?.get()?.ensureNotificationPermission()
+                TransferForegroundService.start(appContext)
+            },
             providerRegistry = container.providerRegistry,
             serverRepository = container.serverRepository,
             providerFactory = container.providerFactory,
@@ -68,9 +75,9 @@ class MainActivity : ComponentActivity() {
                 hub = container.streamHub,
                 registry = container.providerRegistry,
                 preference = container.streamPreference,
-                uriFor = { token, name -> SmbStreamProvider.uriFor(packageName, token, name) }
+                uriFor = { token, name -> SmbStreamProvider.uriFor(appPackage, token, name) }
             ),
-            onStreamStarting = { ensureNotificationPermission() }
+            onStreamStarting = { current?.get()?.ensureNotificationPermission() }
         )
     }
 
@@ -84,11 +91,6 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission()
     ) {
         // Hasil diabaikan; transfer tetap berjalan tanpa notifikasi bila ditolak
-    }
-
-    fun ensureNotificationPermissionAndStartService() {
-        ensureNotificationPermission()
-        TransferForegroundService.start(this)
     }
 
     private fun ensureNotificationPermission() {
@@ -105,6 +107,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        current = WeakReference(this)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
@@ -155,6 +158,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onDestroy() {
+        if (current?.get() === this) current = null
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -213,5 +221,10 @@ class MainActivity : ComponentActivity() {
                 )
             )
         }
+    }
+
+    private companion object {
+        /** Activity yang sedang hidup; hanya dia yang punya ActivityResultLauncher terdaftar. */
+        var current: WeakReference<MainActivity>? = null
     }
 }

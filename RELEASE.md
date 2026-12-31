@@ -95,6 +95,9 @@ Cek `adb logcat` bebas `FATAL EXCEPTION` kangfilex, `ClassNotFoundException`, `N
 - [ ] Room: simpan server → force-stop → buka lagi → server masih ada; `known_hosts` (TOFU) tetap ada tanpa prompt ulang.
 - [ ] Vault (Tink/Android Keystore): kredensial tersimpan terenkripsi; connect tanpa mengetik ulang setelah restart.
 - [ ] Foreground service transfer + notifikasi progres/hasil tampil; notifikasi hasil memakai teks publik aman.
+- [ ] Streaming video SMB (release): dialog "Putar langsung"/"Unduh dulu", seek, jeda lama, server di-`docker pause`,
+      dua player sekaligus, tombol Stop di notifikasi, putus server. Ulangi "Putar langsung" setelah layar diputar
+      (Activity dibuat ulang) dengan izin notifikasi belum diberikan.
 - [ ] **Jalur kegagalan (bandingkan debug vs release, pesan harus SAMA dan spesifik)**. R8 me-rename kelas pustaka, jadi kode yang
       mengklasifikasi error lewat NAMA kelas hanya rusak di release. Wajib dicoba (Edit server -> Test Connection, dan salin berkas besar):
   - SMB: password salah (`Login gagal, cek username dan password`), port tertutup (`Server tidak terjangkau...`), server di-`docker pause`
@@ -130,7 +133,11 @@ $ANDROID_HOME/cmdline-tools/latest/bin/retrace mapping-1.0.0-<sha7>.txt stacktra
   harus tetap berjalan ketika app di background dan menampilkan notifikasi progres; dimulai oleh aksi pengguna, berhenti
   saat transfer selesai/dibatalkan. Siapkan video yang menunjukkan transfer + notifikasi. Catatan Android 15: batas waktu
   `dataSync` (timeout FGS) belum diuji khusus; lihat bagian keterbatasan.
-- **`POST_NOTIFICATIONS`** — runtime permission (API 33+) untuk notifikasi progres/hasil transfer; app tetap berfungsi bila ditolak.
+- **`FOREGROUND_SERVICE_MEDIA_PLAYBACK`** — service `StreamKeepAliveService` bertipe `mediaPlayback` menahan proses
+  selama player eksternal memutar video langsung dari server SMB pengguna (notifikasi dengan tombol Stop). Pemutarnya
+  aplikasi lain, bukan KangFileX, jadi Play bisa mempertanyakan tipe ini; siapkan penjelasan + video, atau ganti tipe
+  bila ditolak.
+- **`POST_NOTIFICATIONS`** — runtime permission (API 33+) untuk notifikasi progres/hasil transfer dan streaming; app tetap berfungsi bila ditolak.
 - **Data safety (draf jawaban):** kredensial server (password, private key, passphrase) disimpan terenkripsi di perangkat
   (Tink AEAD dengan kunci di Android Keystore); tidak dikirim ke developer maupun pihak ketiga; tidak ada analytics/iklan/SDK pelacak;
   app hanya membuat koneksi langsung ke server yang dimasukkan pengguna (SFTP/SMB/FTP/FTPS). Data tidak dibagikan; enkripsi saat transit
