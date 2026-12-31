@@ -8,6 +8,10 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.IOException
 import java.util.Collections
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.concurrent.thread
 
 class ReadAheadReaderTest {
     private val block = 64
@@ -158,5 +162,73 @@ class ReadAheadReaderTest {
         r.close()
         assertThrows(IOException::class.java) { r.bytes(0, 10) }
         assertEquals(0, opens)
+    }
+
+    @Test
+    fun closeDoesNotInterruptReadInFlightAndWakesWaiter() {
+        val started = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val finished = CountDownLatch(1)
+        val interrupted = AtomicBoolean(false)
+        val remote = object : RemoteFile {
+            override fun read(fileOffset: Long, buffer: ByteArray, offset: Int, length: Int): Int {
+                started.countDown()
+                try {
+                    release.await()
+                } catch (e: InterruptedException) {
+                    interrupted.set(true)
+                }
+                finished.countDown()
+                return length
+            }
+
+            override fun close() = Unit
+        }
+        val reader = ReadAheadReader(
+            size = content.size.toLong(), open = { remote }, pool = BlockPool(block), threads = 1,
+            closeAsync = { it.close() }
+        )
+        var error: Throwable? = null
+        val waiter = thread { error = runCatching { reader.read(0, ByteArray(10), 0, 10) }.exceptionOrNull() }
+        assertTrue(started.await(5, TimeUnit.SECONDS))
+        reader.close()
+        // read() yang menunggu gagal segera, bukan setelah batas waktu baca.
+        waiter.join(5_000)
+        assertTrue(error is IOException)
+        release.countDown()
+        assertTrue(finished.await(5, TimeUnit.SECONDS))
+        assertEquals(false, interrupted.get())
+    }
+
+    @Test
+    fun reconnectBudgetRecoversAfterProgress() {
+        val small = 4
+        val data = ByteArray(small * 16 * 40) { it.toByte() }
+        var reads = 0
+        var connections = 0
+        val reader = ReadAheadReader(
+            size = data.size.toLong(),
+            open = {
+                connections++
+                object : RemoteFile {
+                    override fun read(fileOffset: Long, buffer: ByteArray, offset: Int, length: Int): Int {
+                        // Putus sekali tiap 20 blok, lebih sering daripada jatah tetap.
+                        if (++reads % 20 == 0) throw IOException("putus")
+                        data.copyInto(buffer, offset, fileOffset.toInt(), fileOffset.toInt() + length)
+                        return length
+                    }
+
+                    override fun close() = Unit
+                }
+            },
+            pool = BlockPool(small), threads = 1, prefetchBlocks = 0, maxReconnects = 2,
+            closeAsync = { it.close() }
+        )
+        reader.use {
+            val buffer = ByteArray(data.size)
+            assertEquals(data.size, it.read(0, buffer, 0, data.size))
+            assertArrayEquals(data, buffer)
+        }
+        assertTrue(connections > 10)
     }
 }

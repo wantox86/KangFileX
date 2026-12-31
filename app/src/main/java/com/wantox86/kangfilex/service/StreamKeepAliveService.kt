@@ -24,6 +24,7 @@ class StreamKeepAliveService : Service() {
 
     private val handler = Handler(Looper.getMainLooper())
     private var shownLost = false
+    private var lastStartId = 0
 
     private val tick = object : Runnable {
         override fun run() {
@@ -46,6 +47,7 @@ class StreamKeepAliveService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        lastStartId = startId
         if (intent?.action == ACTION_STOP) {
             AppContainer.instance?.streamHub?.stopAll()
             finish()
@@ -63,7 +65,7 @@ class StreamKeepAliveService : Service() {
             )
         } catch (_: RuntimeException) {
             // Sistem menolak FGS (dimulai dari background).
-            stopSelf()
+            stopSelf(startId)
             return START_NOT_STICKY
         }
         handler.removeCallbacks(tick)
@@ -97,7 +99,8 @@ class StreamKeepAliveService : Service() {
     private fun finish() {
         handler.removeCallbacks(tick)
         stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        // Dengan startId: start() yang sedang antre tidak ikut dimatikan.
+        stopSelf(lastStartId)
     }
 
     override fun onDestroy() {

@@ -11,6 +11,9 @@ import com.wantox86.kangfilex.domain.model.ProtocolType
 import com.wantox86.kangfilex.domain.model.ServerConfig
 import com.wantox86.kangfilex.domain.model.StorageVolumeInfo
 import com.wantox86.kangfilex.domain.model.VfsFile
+import com.wantox86.kangfilex.domain.stream.RemoteStreamSource
+import com.wantox86.kangfilex.domain.stream.StreamHub
+import com.wantox86.kangfilex.domain.thumbnail.RemoteFile
 import com.wantox86.kangfilex.domain.vfs.VfsProvider
 import com.wantox86.kangfilex.domain.vfs.VfsProviderFactory
 import com.wantox86.kangfilex.domain.vfs.VfsProviderRegistry
@@ -25,6 +28,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -87,6 +91,24 @@ class DualPaneViewModelPendingServerActionTest {
         override suspend fun delete(path: String, recursive: Boolean): Result<Unit> = Result.success(Unit)
         override suspend fun rename(oldPath: String, newPath: String): Result<Unit> = Result.success(Unit)
         override suspend fun exists(path: String): Boolean = false
+    }
+
+    private class FakeStreamProvider(private val base: FakeVfsProvider) : VfsProvider by base, RemoteStreamSource {
+        private val listeners = ArrayList<() -> Unit>()
+        override var streamsClosed = false
+            private set
+
+        override fun openStream(path: String): RemoteFile = throw UnsupportedOperationException()
+
+        override fun addStreamsClosedListener(listener: () -> Unit) {
+            listeners.add(listener)
+        }
+
+        override suspend fun disconnect() {
+            base.disconnect()
+            streamsClosed = true
+            listeners.forEach { it() }
+        }
     }
 
     private class FakeServerDao : ServerDao {
@@ -330,6 +352,33 @@ class DualPaneViewModelPendingServerActionTest {
             advanceUntilIdle()
 
             assertEquals(before, vm.uiState.value)
+        } finally {
+            env.close()
+        }
+    }
+
+    @Test
+    fun editingServerStopsItsStreams() = runTest { assertStreamStops { vm -> vm.saveServer(smbConfig, "pw2") } }
+
+    @Test
+    fun deletingServerStopsItsStreams() = runTest { assertStreamStops { vm -> vm.deleteServer(smbConfig.id) } }
+
+    private suspend fun TestScope.assertStreamStops(action: (DualPaneViewModel) -> Unit) {
+        val env = createEnv(StandardTestDispatcher(testScheduler))
+        try {
+            env.viewModel.saveServer(smbConfig, "pw")
+            advanceUntilIdle()
+            val source = FakeStreamProvider(FakeVfsProvider(smbConfig.id).also { it.connect() })
+            env.registry.register(source)
+            val hub = StreamHub()
+            val token = hub.register(source, "/a.mp4", "a.mp4", 10, "video/mp4")
+            assertNotNull(hub.entry(token))
+
+            action(env.viewModel)
+            advanceUntilIdle()
+
+            assertTrue(source.streamsClosed)
+            assertNull(hub.entry(token))
         } finally {
             env.close()
         }

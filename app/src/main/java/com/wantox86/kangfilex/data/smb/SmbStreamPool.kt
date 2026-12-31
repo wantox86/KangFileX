@@ -97,7 +97,11 @@ class SmbStreamPool(
     }
 
     private fun isBroken(shared: Shared, error: Throwable): Boolean =
-        !shared.session.isConnected || SmbThumbnailChannel.isChannelError(error)
+        !shared.session.isConnected || (!isInterrupt(error) && SmbThumbnailChannel.isChannelError(error))
+
+    /** smbj membungkus interrupt menjadi error transport; itu bukan tanda koneksinya rusak. */
+    private fun isInterrupt(error: Throwable): Boolean =
+        generateSequence(error) { it.cause }.take(16).any { it is InterruptedException }
 
     private fun acquire(): Shared {
         val generation = synchronized(stateLock) {
@@ -154,6 +158,8 @@ class SmbStreamPool(
         val kind = (error as? VfsConnectionException)?.kind
         val failure = error as? VfsConnectionException
             ?: IOException("Gagal menyambung untuk streaming", error)
+        // Dibatalkan, bukan ditolak: tidak dihitung, tidak permanen, yang antre boleh mencoba sendiri.
+        if (isInterrupt(error)) return failure
         failureGeneration++
         lastError = failure
         if (kind == ConnectionErrorKind.TIMEOUT || kind == ConnectionErrorKind.UNREACHABLE) {

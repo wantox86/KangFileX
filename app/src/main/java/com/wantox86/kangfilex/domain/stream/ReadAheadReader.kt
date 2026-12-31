@@ -3,6 +3,7 @@ package com.wantox86.kangfilex.domain.stream
 import com.wantox86.kangfilex.domain.thumbnail.RemoteFile
 import java.io.Closeable
 import java.io.IOException
+import java.util.concurrent.CancellationException
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
 import java.util.concurrent.LinkedBlockingQueue
@@ -54,6 +55,7 @@ class ReadAheadReader(
     private val connectionLock = Any()
     @Volatile private var file: RemoteFile? = null
     private var reconnects = 0
+    private var bytesSinceOpen = 0L
 
     private val meterLock = Any()
     private var activeFetches = 0
@@ -113,6 +115,8 @@ class ReadAheadReader(
             die()
             close()
             throw IOException("waktu baca habis")
+        } catch (e: CancellationException) {
+            throw IOException("stream sudah ditutup")
         } catch (e: ExecutionException) {
             throw IOException("baca dari server gagal")
         }
@@ -211,7 +215,12 @@ class ReadAheadReader(
                 }
                 if (count <= 0) throw IOException("akhir berkas lebih awal")
                 filled += count
-                synchronized(connectionLock) { bytesFetched += count }
+                synchronized(connectionLock) {
+                    bytesFetched += count
+                    bytesSinceOpen += count
+                    // Koneksi ini terbukti jalan: jatah sambung ulang pulih (film panjang di WiFi jelek).
+                    if (bytesSinceOpen >= RECOVERY_BLOCKS.toLong() * blockSize) reconnects = 1
+                }
             }
             measured = length
             return Block(buffer, length)
@@ -239,6 +248,7 @@ class ReadAheadReader(
             throw e
         }
         reconnects++
+        bytesSinceOpen = 0
         file = fresh
         // close() tidak memegang lock ini; periksa lagi setelah dipasang.
         if (closed) {
@@ -256,13 +266,23 @@ class ReadAheadReader(
         }
     }
 
-    /** Tanpa [connectionLock]: tidak boleh ikut menunggu connect yang sedang macet. */
+    /**
+     * Tanpa [connectionLock]: tidak boleh ikut menunggu connect yang sedang macet.
+     *
+     * Thread pembaca TIDAK di-interrupt: smbj mengubah interrupt menjadi error transport, padahal koneksinya
+     * dipakai bersama fd lain. Baca/connect yang sedang jalan dibiarkan selesai, hasilnya dibuang.
+     */
     override fun close() {
         synchronized(blocks) {
             if (closed) return
             closed = true
-            executor.shutdownNow()
-            blocks.values.forEach(::recycle)
+            executor.shutdown()
+            executor.queue.clear()
+            blocks.values.forEach {
+                recycle(it)
+                // Bangunkan read() yang menunggu; untuk task yang sudah selesai tidak berefek.
+                it.cancel(false)
+            }
             blocks.clear()
             runs.clear()
         }
@@ -275,5 +295,7 @@ class ReadAheadReader(
 
         /** 24 MiB: player membaca audio dan video di posisi berjarak beberapa MB; cache kecil = unduh dobel. */
         const val MAX_CACHED_BLOCKS = 48
+
+        private const val RECOVERY_BLOCKS = 16
     }
 }

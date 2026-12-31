@@ -1,5 +1,6 @@
 package com.wantox86.kangfilex.data.smb
 
+import com.hierynomus.protocol.transport.TransportException
 import com.wantox86.kangfilex.domain.thumbnail.RemoteFile
 import com.wantox86.kangfilex.domain.vfs.ConnectionErrorKind
 import com.wantox86.kangfilex.domain.vfs.VfsConnectionException
@@ -18,11 +19,13 @@ class SmbStreamPoolTest {
         var closed = false
         var filesClosed = 0
         var failOpen: Exception? = null
+        var failRead: Exception? = null
 
         override fun open(path: String): RemoteFile {
             failOpen?.let { throw it }
             return object : RemoteFile {
                 override fun read(fileOffset: Long, buffer: ByteArray, offset: Int, length: Int): Int {
+                    failRead?.let { throw it }
                     if (!isConnected) throw IOException("putus")
                     return length
                 }
@@ -191,5 +194,33 @@ class SmbStreamPoolTest {
         opening.join(5_000)
         assertEquals(true, error is IOException)
         assertEquals(true, sessions[0].closed)
+    }
+
+    /** Seperti smbj: InterruptedException dibungkus TransportException. */
+    private fun smbjInterrupt() = TransportException(InterruptedException())
+
+    @Test
+    fun interruptedReadKeepsSharedSession() {
+        val pool = pool()
+        val first = pool.open("a.mp4")
+        val second = pool.open("a.mp4")
+        sessions[0].failRead = smbjInterrupt()
+        assertThrows(TransportException::class.java) { first.read(0, ByteArray(1), 0, 1) }
+        first.close()
+        sessions[0].failRead = null
+        assertEquals(1, second.read(0, ByteArray(1), 0, 1))
+        pool.open("a.mp4")
+        assertEquals(1, connects)
+        assertEquals(false, sessions[0].closed)
+    }
+
+    @Test
+    fun interruptedConnectIsNotPermanent() {
+        val pool = pool()
+        failWith = VfsConnectionException(ConnectionErrorKind.UNKNOWN, cause = smbjInterrupt())
+        repeat(4) { assertThrows(IOException::class.java) { pool.open("a.mp4") } }
+        failWith = null
+        pool.open("a.mp4")
+        assertEquals(5, connects)
     }
 }
