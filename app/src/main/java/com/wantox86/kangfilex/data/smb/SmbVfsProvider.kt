@@ -3,6 +3,7 @@ package com.wantox86.kangfilex.data.smb
 import com.wantox86.kangfilex.domain.model.ServerConfig
 import com.wantox86.kangfilex.domain.model.VfsFile
 import com.wantox86.kangfilex.domain.model.displayUri
+import com.wantox86.kangfilex.domain.stream.RemoteStreamSource
 import com.wantox86.kangfilex.domain.thumbnail.RemoteFile
 import com.wantox86.kangfilex.domain.thumbnail.RemoteThumbnailSource
 import com.wantox86.kangfilex.domain.thumbnail.ThumbnailTransientException
@@ -30,8 +31,9 @@ class SmbVfsProvider(
     @Volatile private var secret: String?,
     private val connector: SmbSessionConnector = SmbjSessionConnector(),
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    thumbnailConnector: SmbThumbnailConnector = SmbjThumbnailConnector()
-) : VfsProvider, RemoteThumbnailSource {
+    thumbnailConnector: SmbThumbnailConnector = SmbjThumbnailConnector(),
+    streamConnector: SmbThumbnailConnector = SmbjThumbnailConnector(soTimeoutSeconds = 0)
+) : VfsProvider, RemoteThumbnailSource, RemoteStreamSource {
 
     override val providerId: String = config.id
 
@@ -45,6 +47,19 @@ class SmbVfsProvider(
     private var currentSession: SmbShareSession? = null
 
     private val thumbnails = SmbThumbnailChannel({ thumbnailConnector.connect(config, secret) })
+
+    private val streams = SmbStreamPool({ streamConnector.connect(config, secret) })
+
+    override fun openStream(path: String): RemoteFile {
+        ensureOpen()
+        val relPath = toRelativePath(path)
+        require(relPath.isNotEmpty()) { "Path tidak valid" }
+        return streams.open(relPath)
+    }
+
+    override val streamsClosed: Boolean get() = streams.isClosed
+
+    override fun addStreamsClosedListener(listener: () -> Unit) = streams.addCloseListener(listener)
 
     override val thumbnailSourceId: String =
         "smb://${config.host.trim()}:${config.port}/${config.shareName?.trim().orEmpty()}#${config.id}"
@@ -80,6 +95,7 @@ class SmbVfsProvider(
     override suspend fun disconnect() {
         closed.set(true)
         thumbnails.close()
+        streams.close()
         withContext(ioDispatcher) {
             sessionMutex.withLock {
                 val old = currentSession

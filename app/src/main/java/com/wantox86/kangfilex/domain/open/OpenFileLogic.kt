@@ -8,10 +8,15 @@ import java.io.File
 data class OpenRequest(
     val path: String,
     val displayName: String,
-    val mime: String
+    val mime: String,
+    /** Terisi = putar langsung dari server; [path] tidak dipakai. */
+    val stream: StreamTarget? = null
 ) {
     val extension: String get() = MimeResolver.extensionOf(displayName)
 }
+
+/** URI stream dan berkas asalnya (untuk jatuh kembali ke jalur unduh). */
+data class StreamTarget(val uri: String, val file: VfsFile)
 
 /** Resolver MIME murni dari ekstensi nama file; pencarian sebenarnya (MimeTypeMap) disuntikkan agar bisa dites. */
 object MimeResolver {

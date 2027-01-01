@@ -166,6 +166,8 @@ fun DualPaneScreen(
         }
     }
 
+    val alwaysStream = viewModel.alwaysStream?.collectAsStateWithLifecycle()?.value
+
     Scaffold(
         containerColor = KangColors.Background,
         snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
@@ -179,7 +181,9 @@ fun DualPaneScreen(
                 onRefreshBothClick = { viewModel.onRefreshBoth() },
                 onCollapseAllClick = { viewModel.onCollapseAll() },
                 onAboutClick = { viewModel.onAboutClick() },
-                onKnownHostsClick = { viewModel.onKnownHostsClick() }
+                onKnownHostsClick = { viewModel.onKnownHostsClick() },
+                alwaysStream = alwaysStream,
+                onAlwaysStreamChange = viewModel::setAlwaysStream
             )
         }
     ) { innerPadding ->
@@ -264,7 +268,9 @@ fun DualPaneScreen(
                 viewModel.onOpenShareFailed(noApp.request)
             }
         },
-        onDismiss = viewModel::onOpenDialogDismiss
+        onDismiss = viewModel::onOpenDialogDismiss,
+        onStream = viewModel::onOpenStream,
+        onStreamDownload = viewModel::onOpenStreamDownload
     )
 
     uiState.serverForm?.let { formState ->

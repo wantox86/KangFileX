@@ -1,6 +1,8 @@
 package com.wantox86.kangfilex.presentation.viewmodel
 
 import com.wantox86.kangfilex.presentation.model.DisplayNames
+import com.wantox86.kangfilex.domain.open.StreamTarget
+import com.wantox86.kangfilex.domain.stream.StreamGateway
 import com.wantox86.kangfilex.presentation.model.ServerTestState
 import com.wantox86.kangfilex.data.net.DiscoveredSmbServer
 import com.wantox86.kangfilex.data.net.SmbDiscovery
@@ -130,8 +132,19 @@ class DualPaneViewModel(
     /** Ambang konfirmasi unduh file besar (default 100MB); bisa disuntikkan untuk tes. */
     private val largeFileThreshold: Long = OpenPlanner.LARGE_FILE_BYTES,
     private val smbDiscovery: SmbDiscovery? = null,
-    private val smbShareLister: SmbShareLister? = null
+    private val smbShareLister: SmbShareLister? = null,
+    /** `null` = tidak ada streaming; video server selalu diunduh dulu. */
+    private val streamGateway: StreamGateway? = null,
+    /** Dipanggil saat pengguna mulai memutar langsung (mis. minta izin notifikasi). */
+    private val onStreamStarting: () -> Unit = {}
 ) : ViewModel() {
+
+    /** `null` = streaming tidak tersedia (menu disembunyikan). */
+    val alwaysStream: StateFlow<Boolean>? = streamGateway?.alwaysStream
+
+    fun setAlwaysStream(value: Boolean) {
+        streamGateway?.setAlwaysStream(value)
+    }
 
     private val leftTree = TreeStateManager(vfsProvider.providerId)
     private val rightTree = TreeStateManager(vfsProvider.providerId)
@@ -295,6 +308,16 @@ class DualPaneViewModel(
 
     private fun requestOpen(file: VfsFile) {
         if (_uiState.value.openFile != null || _uiState.value.pendingLaunch != null) return
+        val gateway = streamGateway
+        if (gateway != null && gateway.canStream(file)) {
+            if (gateway.alwaysStream.value) startStream(file)
+            else _uiState.update { it.copy(openFile = OpenFileUiState.ChooseStream(file)) }
+            return
+        }
+        requestOpenByCopy(file)
+    }
+
+    private fun requestOpenByCopy(file: VfsFile) {
         val plan = OpenPlanner.plan(file, vfsProvider.providerId, primaryStorageRoot, largeFileThreshold)
         when (plan) {
             OpenPlan.DirectLocal -> _uiState.update {
@@ -309,6 +332,47 @@ class DualPaneViewModel(
         }
     }
 
+    fun onOpenStream(always: Boolean = false) {
+        val pending = _uiState.value.openFile as? OpenFileUiState.ChooseStream ?: return
+        if (always) setAlwaysStream(true)
+        startStream(pending.file)
+    }
+
+    fun onOpenStreamDownload() {
+        val pending = _uiState.value.openFile as? OpenFileUiState.ChooseStream ?: return
+        _uiState.update { it.copy(openFile = null) }
+        startOpenDownload(pending.file)
+    }
+
+    private fun startStream(file: VfsFile) {
+        val gateway = streamGateway ?: return
+        val mime = MimeResolver.resolve(file.name, mimeLookup)
+        _uiState.update { it.copy(openFile = OpenFileUiState.PreparingStream(file.name)) }
+        onStreamStarting()
+        openJob = viewModelScope.launch(mainDispatcher) {
+            var issued: String? = null
+            try {
+                withContext(ioDispatcher) { issued = gateway.prepare(file, mime) }
+                val uri = issued ?: return@launch
+                _uiState.update {
+                    it.copy(
+                        openFile = null,
+                        pendingLaunch = OpenRequest("", file.name, mime, StreamTarget(uri, file))
+                    )
+                }
+            } catch (ce: CancellationException) {
+                issued?.let(gateway::discard)
+                throw ce
+            } catch (e: Exception) {
+                if (!isActive) throw CancellationException("Streaming dibatalkan")
+                _uiState.update { it.copy(openFile = null) }
+                // Hanya pesan milik app; pesan pustaka bisa memuat host/path.
+                val reason = (e as? VfsConnectionException)?.message ?: "file tidak bisa dibaca dari server"
+                _events.tryEmit(UiEvent.ShowSnackbar("Gagal memutar ${file.name}: $reason"))
+            }
+        }
+    }
+
     fun onOpenLargeConfirm() {
         val pending = _uiState.value.openFile as? OpenFileUiState.ConfirmLarge ?: return
         _uiState.update { it.copy(openFile = null) }
@@ -318,17 +382,28 @@ class DualPaneViewModel(
     /** Dipakai untuk menutup dialog konfirmasi besar maupun dialog "tidak ada aplikasi". */
     fun onOpenDialogDismiss() {
         val current = _uiState.value.openFile
-        if (current is OpenFileUiState.Downloading) return
+        if (current is OpenFileUiState.Downloading || current is OpenFileUiState.PreparingStream) return
         _uiState.update { it.copy(openFile = null) }
     }
 
     fun onOpenDownloadCancel() {
-        if (_uiState.value.openFile !is OpenFileUiState.Downloading) return
+        val current = _uiState.value.openFile
+        if (current !is OpenFileUiState.Downloading && current !is OpenFileUiState.PreparingStream) return
         _uiState.update { it.copy(openFile = null) }
         openJob?.cancel()
     }
 
     fun onOpenLaunchResult(request: OpenRequest, result: OpenLaunchResult) {
+        val stream = request.stream
+        if (stream != null && result != OpenLaunchResult.LAUNCHED) {
+            if (_uiState.value.pendingLaunch != request) return
+            // Tidak ada player yang menerima stream: kembali ke jalur unduh.
+            streamGateway?.discard(stream.uri)
+            _uiState.update { it.copy(pendingLaunch = null) }
+            _events.tryEmit(UiEvent.ShowSnackbar("Tidak bisa memutar langsung, file diunduh dulu"))
+            requestOpenByCopy(stream.file)
+            return
+        }
         _uiState.update {
             if (it.pendingLaunch != request) it
             else it.copy(
@@ -1703,7 +1778,9 @@ class DualPaneViewModel(
         private val primaryStorageRoot: String? = null,
         private val mimeLookup: (String) -> String? = { null },
         private val smbDiscovery: SmbDiscovery? = null,
-        private val smbShareLister: SmbShareLister? = null
+        private val smbShareLister: SmbShareLister? = null,
+        private val streamGateway: StreamGateway? = null,
+        private val onStreamStarting: () -> Unit = {}
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -1721,7 +1798,9 @@ class DualPaneViewModel(
                 primaryStorageRoot = primaryStorageRoot,
                 mimeLookup = mimeLookup,
                 smbDiscovery = smbDiscovery,
-                smbShareLister = smbShareLister
+                smbShareLister = smbShareLister,
+                streamGateway = streamGateway,
+                onStreamStarting = onStreamStarting
             ) as T
         }
     }

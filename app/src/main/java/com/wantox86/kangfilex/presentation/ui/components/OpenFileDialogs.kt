@@ -1,6 +1,16 @@
 package com.wantox86.kangfilex.presentation.ui.components
 
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.material3.Checkbox
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -21,7 +31,9 @@ fun OpenFileDialogHost(
     onConfirmLarge: () -> Unit,
     onCancelDownload: () -> Unit,
     onShare: (OpenFileUiState.NoApp) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onStream: (always: Boolean) -> Unit = {},
+    onStreamDownload: () -> Unit = {}
 ) {
     when (state) {
         null -> Unit
@@ -36,6 +48,43 @@ fun OpenFileDialogHost(
             },
             confirmButton = { TextButton(onClick = onConfirmLarge) { Text("Unduh & Buka") } },
             dismissButton = { TextButton(onClick = onDismiss) { Text("Batal") } }
+        )
+        is OpenFileUiState.ChooseStream -> {
+            var always by rememberSaveable { mutableStateOf(false) }
+            AlertDialog(
+                onDismissRequest = onDismiss,
+                title = { Text("Buka video") },
+                text = {
+                    Column {
+                        Text("${state.file.name} (${Formatters.formatFileSize(state.file.size)})")
+                        Spacer(Modifier.height(12.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .toggleable(value = always, role = Role.Checkbox, onValueChange = { always = it }),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(checked = always, onCheckedChange = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text("Selalu putar langsung")
+                        }
+                    }
+                },
+                confirmButton = { TextButton(onClick = { onStream(always) }) { Text("Putar langsung") } },
+                dismissButton = { TextButton(onClick = onStreamDownload) { Text("Unduh dulu") } }
+            )
+        }
+        is OpenFileUiState.PreparingStream -> AlertDialog(
+            onDismissRequest = {},
+            title = { Text("Menyiapkan streaming") },
+            text = {
+                Column {
+                    Text(state.fileName, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    Spacer(Modifier.height(12.dp))
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                }
+            },
+            confirmButton = { TextButton(onClick = onCancelDownload) { Text("Batal") } }
         )
         is OpenFileUiState.Downloading -> AlertDialog(
             onDismissRequest = {},

@@ -35,6 +35,8 @@ import com.wantox86.kangfilex.data.smb.SmbjShareLister
 import com.wantox86.kangfilex.data.transfer.TransferQueueManager
 import com.wantox86.kangfilex.di.AppContainer
 import com.wantox86.kangfilex.domain.open.OpenCache
+import com.wantox86.kangfilex.domain.stream.HubStreamGateway
+import com.wantox86.kangfilex.util.SmbStreamProvider
 import com.wantox86.kangfilex.util.ExternalFileOpener
 import com.wantox86.kangfilex.presentation.ui.DualPaneScreen
 import com.wantox86.kangfilex.presentation.ui.components.LocalThumbnailRepository
@@ -42,16 +44,23 @@ import com.wantox86.kangfilex.presentation.ui.theme.KangFileXTheme
 import com.wantox86.kangfilex.presentation.viewmodel.DualPaneViewModel
 import com.wantox86.kangfilex.service.TransferForegroundService
 import com.wantox86.kangfilex.service.TransferNotificationIntents
+import java.lang.ref.WeakReference
 
 class MainActivity : ComponentActivity() {
 
     private val viewModel: DualPaneViewModel by viewModels {
         val container = AppContainer.requireInstance()
+        // ViewModel hidup lebih lama dari Activity: lambda di bawah tidak boleh memegang instance ini.
+        val appContext = applicationContext
+        val appPackage = packageName
         DualPaneViewModel.Factory(
             storageVolumeProvider = StorageVolumeDetector(applicationContext),
             vfsProvider = container.providerRegistry.getProvider(LocalVfsProvider.DEFAULT_PROVIDER_ID),
             transferQueueManager = TransferQueueManager.getInstance(),
-            startTransferService = { ensureNotificationPermissionAndStartService() },
+            startTransferService = {
+                current?.get()?.ensureNotificationPermission()
+                TransferForegroundService.start(appContext)
+            },
             providerRegistry = container.providerRegistry,
             serverRepository = container.serverRepository,
             providerFactory = container.providerFactory,
@@ -61,7 +70,14 @@ class MainActivity : ComponentActivity() {
             primaryStorageRoot = Environment.getExternalStorageDirectory().path,
             mimeLookup = ExternalFileOpener::mimeFromExtension,
             smbDiscovery = AndroidSmbDiscovery(applicationContext),
-            smbShareLister = SmbjShareLister()
+            smbShareLister = SmbjShareLister(),
+            streamGateway = HubStreamGateway(
+                hub = container.streamHub,
+                registry = container.providerRegistry,
+                preference = container.streamPreference,
+                uriFor = { token, name -> SmbStreamProvider.uriFor(appPackage, token, name) }
+            ),
+            onStreamStarting = { current?.get()?.ensureNotificationPermission() }
         )
     }
 
@@ -77,7 +93,7 @@ class MainActivity : ComponentActivity() {
         // Hasil diabaikan; transfer tetap berjalan tanpa notifikasi bila ditolak
     }
 
-    fun ensureNotificationPermissionAndStartService() {
+    private fun ensureNotificationPermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
                 this,
@@ -87,11 +103,11 @@ class MainActivity : ComponentActivity() {
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
         }
-        TransferForegroundService.start(this)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        current = WeakReference(this)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
@@ -142,6 +158,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onDestroy() {
+        if (current?.get() === this) current = null
+        super.onDestroy()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -200,5 +221,10 @@ class MainActivity : ComponentActivity() {
                 )
             )
         }
+    }
+
+    private companion object {
+        /** Activity yang sedang hidup; hanya dia yang punya ActivityResultLauncher terdaftar. */
+        var current: WeakReference<MainActivity>? = null
     }
 }
